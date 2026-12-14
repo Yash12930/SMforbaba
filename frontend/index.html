@@ -46,6 +46,7 @@
         <button class="tab" data-view="strategy">Strategy Builder</button>
         <button class="tab" data-view="algos">Algos</button>
         <button class="tab" data-view="orders">Orders &amp; Positions</button>
+        <button class="tab" data-view="holdings">Holdings</button>
       </nav>
 
       <!-- chart -->
@@ -161,6 +162,19 @@
           <div class="scroll"><table class="grid" id="pos-table"></table></div>
           <div class="panel-head"><h3>Order book</h3><div class="spacer"></div><button class="btn small" id="ord-refresh">Refresh</button></div>
           <div class="scroll"><table class="grid" id="ord-table"></table></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-holdings">
+        <div class="holdings">
+          <div class="hold-sum" id="hold-sum"></div>
+          <div class="panel-head" style="border-top:0">
+            <h3>Holdings</h3>
+            <span class="muted" id="hold-src" style="font-size:12px"></span>
+            <div class="spacer"></div>
+            <button class="btn small" id="hold-refresh">Refresh</button>
+          </div>
+          <div class="scroll"><table class="grid" id="hold-table"></table></div>
         </div>
       </section>
     </main>

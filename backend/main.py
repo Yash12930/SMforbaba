@@ -442,6 +442,20 @@ def get_positions():
         raise HTTPException(502, str(e))
 
 
+@app.get("/api/holdings")
+def get_holdings():
+    # Paper trading has no demat account, so show the real account's holdings from the data provider (read-only).
+    source = data if broker is paper else broker
+    if not source.ready:
+        raise HTTPException(503, f"{source.name}: {source.message}")
+    try:
+        rows = source.holdings()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    data.subscribe([int(h["token"]) for h in rows if h.get("token")])
+    return {"source": source.name, "can_sell": broker is not paper, "rows": rows}
+
+
 @app.post("/api/paper/reset")
 def paper_reset():
     paper.reset()

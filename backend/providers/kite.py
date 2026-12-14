@@ -185,3 +185,10 @@ class KiteProvider(Provider):
             "product": p["product"], "qty": p["quantity"], "avg_price": p["average_price"],
             "ltp": p["last_price"], "pnl": p["pnl"],
         } for p in self.kite.positions().get("net", [])]
+
+    def holdings(self) -> list[dict]:
+        return [{
+            "symbol": h["tradingsymbol"], "exchange": h["exchange"], "token": h["instrument_token"],
+            "qty": (h.get("quantity") or 0) + (h.get("t1_quantity") or 0), "t1_qty": h.get("t1_quantity") or 0,
+            "avg_price": h["average_price"], "ltp": h["last_price"], "close": h.get("close_price") or h["last_price"],
+        } for h in self.kite.holdings()]

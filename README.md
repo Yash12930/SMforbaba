@@ -7,6 +7,7 @@ A browser-based trading terminal for NIFTY and NSE F&O, built on Zerodha Kite Co
 - **Multiple watchlists**: create, rename, delete and search, stored by instrument rather than broker token, so they survive a provider switch
 - **F&O watchlist**: every F&O underlying with spot, near-month future and lot size
 - **Order book and positions**: live P&L, cancel, one-click exit
+- **Holdings**: your demat stocks with invested value, current value, total and day's P&L, updated live. While paper trading, it reads your real Kite holdings read-only and offers no Sell button
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, and one-click basket orders
 - **Algos**: group a few legs (positions you already hold, or new trades) and give them rules, such as "square everything off when the combined profit reaches ₹1,000". The server watches them and places the orders itself. Rules can be target, stop loss, trailing stop, time, price level, per-leg stop, or a custom condition written with a function library (`RSI("NIFTY","5m") > 70`, `CROSSUP(EMA("NIFTY","5m",9), EMA("NIFTY","5m",21))` …)
 - **Data provider**: **Zerodha Kite Connect** (`kiteconnect`), plus a **mock** feed that works with no keys
@@ -119,6 +120,7 @@ frontend/          plain HTML/CSS/ES modules, no build step
   js/chain.js      option chain
   js/strategy.js   strategy builder and payoff chart
   js/orders.js     order ticket, order book, positions
+  js/holdings.js   holdings tab
   js/watchlist.js  watchlists, F&O list, search
   js/algos.js      algos tab: legs, rules, live P&L, activity log
 ```

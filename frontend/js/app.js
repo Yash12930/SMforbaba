@@ -7,6 +7,7 @@ import { initChain, setChainActive } from "./chain.js";
 import { initStrategy } from "./strategy.js";
 import { initOrders, setOrderMode, refreshAll } from "./orders.js";
 import { initAlgos } from "./algos.js";
+import { initHoldings, refreshHoldings } from "./holdings.js";
 
 let started = false;
 let status = null;
@@ -80,6 +81,7 @@ async function start(s) {
   await initChain();
   await initStrategy();
   await initAlgos();
+  initHoldings();
 }
 
 function initTabs() {
@@ -88,6 +90,7 @@ function initTabs() {
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${t.dataset.view}`));
     setChainActive(t.dataset.view === "chain");
     if (t.dataset.view === "orders" && started) refreshAll();
+    if (t.dataset.view === "holdings" && started) refreshHoldings();
     if (t.dataset.view === "strategy") window.dispatchEvent(new Event("resize"));
   }));
 }

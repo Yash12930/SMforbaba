@@ -115,6 +115,10 @@ class Provider:
     def positions(self) -> list[dict]:
         return []
 
+    def holdings(self) -> list[dict]:
+        """Delivery holdings: {symbol, exchange, token, qty, t1_qty, avg_price, ltp, close}. Read-only."""
+        return []
+
     # -- token persistence --------------------------------------------------
     def _session_file(self):
         return DATA_DIR / f"session_{self.name}.json"

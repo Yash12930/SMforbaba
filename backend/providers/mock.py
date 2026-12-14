@@ -119,6 +119,18 @@ class MockProvider(Provider):
                             "low": min(px, close), "vol": vol, "volume": 0}
         self._name_token[name] = tok
 
+    def holdings(self) -> list[dict]:
+        """A fixed, simulated demat portfolio so the Holdings tab can be tried without keys."""
+        rng = random.Random(7)
+        out = []
+        for name, qty in (("RELIANCE", 40), ("HDFCBANK", 25), ("INFY", 30), ("TCS", 10), ("ITC", 200), ("SBIN", 60)):
+            tok = self._name_token[name]
+            st = self._state[tok]
+            out.append({"symbol": name, "exchange": "NSE", "token": tok, "qty": qty, "t1_qty": 0,
+                        "avg_price": round(st["close"] * rng.uniform(0.85, 1.12), 2),
+                        "ltp": round(st["price"], 2), "close": round(st["close"], 2)})
+        return out
+
     def start_feed(self) -> None:
         threading.Thread(target=self._loop, daemon=True, name="mock-feed").start()
 
