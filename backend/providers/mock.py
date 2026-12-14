@@ -26,26 +26,30 @@ STOCKS = [
     ("NTPC", 352.0, 1500), ("POWERGRID", 298.0, 1900), ("ONGC", 251.0, 2250), ("TATASTEEL", 172.0, 5500),
     ("ADANIENT", 2480.0, 300), ("COALINDIA", 395.0, 1350), ("JSWSTEEL", 1150.0, 675), ("DRREDDY", 1310.0, 625),
 ]
+# BSE indices with BFO derivatives: name, spot symbol, price, lot size, annual vol, weekly options?
+BSE_INDEX_SPECS = [("SENSEX", "SENSEX", 85600.0, 20, 0.13, True), ("BANKEX", "BANKEX", 66400.0, 30, 0.16, False)]
+BSE_STEP = 100
 NIFTY_STEP = 50
 NIFTY_STRIKES_EACH_SIDE = 60
 SPEEDUP = 6.0  # exaggerate movement so the demo visibly ticks
 
 
-def _tuesdays_from(d: date, n: int) -> list[date]:
-    d = d + timedelta(days=(1 - d.weekday()) % 7)
+def _tuesdays_from(d: date, n: int, weekday: int = 1) -> list[date]:
+    d = d + timedelta(days=(weekday - d.weekday()) % 7)
     return [d + timedelta(weeks=i) for i in range(n)]
 
 
-def _last_tuesday(year: int, month: int) -> date:
+def _last_tuesday(year: int, month: int, weekday: int = 1) -> date:
     nxt = date(year + (month == 12), month % 12 + 1, 1)
     d = nxt - timedelta(days=1)
-    return d - timedelta(days=(d.weekday() - 1) % 7)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
 
 
-def _monthlies(today: date, n: int) -> list[date]:
+def _monthlies(today: date, n: int, weekday: int = 1) -> list[date]:
+    """NSE expiries fall on Tuesdays (weekday=1), BSE ones on Thursdays (weekday=3)."""
     out, y, m = [], today.year, today.month
     while len(out) < n:
-        d = _last_tuesday(y, m)
+        d = _last_tuesday(y, m, weekday)
         if d >= today:
             out.append(d)
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
@@ -110,6 +114,27 @@ class MockProvider(Provider):
                     items.append(Instrument(tok, f"NIFTY{e:%y%m%d}{int(k)}{kind}", "NFO", "NIFTY", kind,
                                             expiry=e, strike=k, lot_size=65))
                     tok += 1
+        # BSE, added after the NSE set so existing tokens (paper positions) keep their meaning
+        bse_months = _monthlies(today, 3, weekday=3)
+        for name, sym, px, lot, vol, weekly in BSE_INDEX_SPECS:
+            items.append(Instrument(tok, sym, "INDEX", name, "IDX", lot_size=1))
+            self._register(tok, name, px, vol)
+            tok += 1
+            for e in bse_months:
+                items.append(Instrument(tok, f"{name}{e:%y%b}FUT".upper(), "BFO", name, "FUT", expiry=e, lot_size=lot))
+                tok += 1
+            exps = sorted(set((_tuesdays_from(today, 4, weekday=3) if weekly else []) + bse_months))
+            atm = round(px / BSE_STEP) * BSE_STEP
+            for e in exps:
+                for i in range(-NIFTY_STRIKES_EACH_SIDE, NIFTY_STRIKES_EACH_SIDE + 1):
+                    k = float(atm + i * BSE_STEP)
+                    for kind in ("CE", "PE"):
+                        items.append(Instrument(tok, f"{name}{e:%y%m%d}{int(k)}{kind}", "BFO", name, kind,
+                                                expiry=e, strike=k, lot_size=lot))
+                        tok += 1
+        for name, px, lot in STOCKS:  # BSE listing of the same companies; price follows the NSE one
+            items.append(Instrument(tok, name, "BSE", name, "EQ"))
+            tok += 1
         return items
 
     def _register(self, tok: int, name: str, px: float, vol: float) -> None:

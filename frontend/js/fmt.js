@@ -32,6 +32,7 @@ export function instLabel(i) {
   if (!i) return "?";
   if (i.kind === "CE" || i.kind === "PE") return `${i.name} ${expiryLabel(i.expiry)} ${i.strike} ${i.kind}`;
   if (i.kind === "FUT") return `${i.name} ${expiryLabel(i.expiry)} FUT`;
+  if (i.kind === "EQ" && i.exchange === "BSE") return `${i.name} (BSE)`;
   return i.kind === "IDX" ? i.symbol : i.name;
 }
 

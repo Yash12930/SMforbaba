@@ -1,6 +1,6 @@
 # NIFTY Terminal
 
-A browser-based trading terminal for NIFTY and NSE F&O, built on Zerodha Kite Connect, with a Python (FastAPI) backend.
+A browser-based trading terminal for NSE and BSE (NIFTY, SENSEX, BANKEX, cash and F&O), built on Zerodha Kite Connect, with a Python (FastAPI) backend.
 
 - **Live NIFTY chart**: candlesticks with volume (1m / 5m / 15m / 1h / 1D) that update from the live feed
 - **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (Black-Scholes, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain and ATM IV
@@ -93,7 +93,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 | Time | `TIME()` (compare as text, e.g. `TIME()>="09:20"`), `TODAY WEEKDAY MARKETOPEN` |
 | Logic / math | `IF IFERROR ISERROR AND OR NOT SUM AVERAGE MIN MAX COUNT ABS ROUND MROUND FLOOR CEILING MOD SQRT LN EXP CONCAT TEXT` |
 
-Instruments can be written as `"NIFTY"`, `"RELIANCE"`, `"NIFTY FUT"`, `"NIFTY 26000 CE"` (nearest expiry) or an exact Kite symbol such as `"NFO:NIFTY26DEC26000CE"`.
+Instruments can be written as `"NIFTY"`, `"SENSEX"`, `"RELIANCE"` (NSE), `"BSE:RELIANCE"`, `"NIFTY FUT"`, `"SENSEX 85000 CE"` (nearest expiry) or an exact Kite symbol such as `"NFO:NIFTY26DEC26000CE"` or `"BFO:SENSEX..."`.
 
 Safety model:
 - **Start refuses** if no exit rule is ticked, if a rule would already trigger (for example, profit is already past the target), or if the exit or entry time has passed. In monitor mode it also refuses if a leg doesn't match what you hold (wrong side, or more lots than you have).
@@ -101,6 +101,12 @@ Safety model:
 - Before exiting, the algo re-reads your positions and skips any leg you already closed by hand, so it never reverses a position. Shorts are bought back before longs are sold.
 - A failed exit order is retried up to 3 times. After that the algo stops and the log says **EXIT FAILED**: close those legs yourself.
 - Orders take the same path as manual orders. They are paper trades by default, and real only with `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`. The Start confirmation says which mode is on.
+
+## Exchanges
+
+- **NSE**: indices, cash stocks, and NFO futures and options.
+- **BSE**: SENSEX, BANKEX and SENSEX 50 indices; BSE cash stocks; and BFO futures and options on those three indices. BSE stock derivatives aren't loaded.
+- A stock listed on both exchanges shows up twice in search. The BSE one is labelled "(BSE)". Plain `RELIANCE` means the NSE listing.
 
 ## How it works
 

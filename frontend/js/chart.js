@@ -16,8 +16,10 @@ let lastCumVol = null;
 let defaultInst = null;
 let loadSeq = 0;
 
-export function initChart(niftyInst) {
+export function initChart(niftyInst, sensexInst = null) {
   defaultInst = niftyInst;
+  const sx = document.getElementById("chart-sensex");
+  if (sensexInst) { sx.classList.remove("hidden"); sx.addEventListener("click", () => showInstrument(sensexInst)); }
   const box = document.getElementById("chart");
   chart = LightweightCharts.createChart(box, {
     autoSize: true,

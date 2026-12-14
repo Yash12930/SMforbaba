@@ -58,8 +58,8 @@ async function poll() {
 async function start(s) {
   setOrderMode(s);
   const spot = await api(`/api/spot?underlying=${encodeURIComponent(s.underlying)}`);
-  const nifty = spot.spot, vix = spot.vix;
-  const hdr = [[nifty, "hdr-nifty"], [vix, "hdr-vix"]].filter(([i]) => i);
+  const nifty = spot.spot, vix = spot.vix, sensex = spot.sensex;
+  const hdr = [[nifty, "hdr-nifty"], [sensex, "hdr-sensex"], [vix, "hdr-vix"]].filter(([i]) => i);
   Feed.subscribe(hdr.map(([i]) => i.token));
   Feed.onTicks((batch) => {
     for (const [inst, id] of hdr) {
@@ -75,7 +75,7 @@ async function start(s) {
     Feed.seed(await api(`/api/quotes?tokens=${hdr.map(([i]) => i.token).join(",")}`));
   } catch { /* websocket will fill in */ }
 
-  initChart(nifty);
+  initChart(nifty, sensex);
   initOrders();
   await initWatchlists();
   await initChain();

@@ -17,8 +17,25 @@ INDEX_ALIASES = {
     "MIDCPNIFTY": "MIDCPNIFTY", "NIFTYMIDSELECT": "MIDCPNIFTY", "NIFTYMIDCAPSELECT": "MIDCPNIFTY",
     "NIFTYNXT50": "NIFTYNXT50", "NIFTYNEXT50": "NIFTYNXT50",
     "INDIAVIX": "INDIAVIX", "VIX": "INDIAVIX",
-    "SENSEX": "SENSEX",
+    "SENSEX": "SENSEX", "BSESENSEX": "SENSEX",
+    "BANKEX": "BANKEX", "BSEBANKEX": "BANKEX",
+    "SENSEX50": "SENSEX50", "SNSX50": "SENSEX50", "BSESENSEX50": "SENSEX50",
 }
+
+# BSE indices with listed derivatives on BFO
+BSE_INDICES = ("SENSEX", "BANKEX", "SENSEX50")
+
+# Index underlyings listed first (in this order) in pickers; everything else follows alphabetically.
+INDEX_ORDER = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX", "SENSEX50"]
+
+
+def underlying_rank(name: str) -> tuple:
+    return (INDEX_ORDER.index(name) if name in INDEX_ORDER else len(INDEX_ORDER), name)
+
+
+def _spot_rank(inst: Instrument) -> int:
+    # an index wins over an equity of the same name; the NSE listing wins over the BSE one
+    return 0 if inst.kind == "IDX" else 1 if inst.exchange == "NSE" else 2
 
 
 def canonical_index_name(raw: str) -> str:
@@ -52,8 +69,8 @@ class InstrumentStore:
             elif inst.kind == "FUT":
                 self._futures[inst.name].append(inst)
             elif inst.kind in ("IDX", "EQ"):
-                # an index wins over an equity of the same name
-                if inst.kind == "IDX" or inst.name not in self._spot:
+                cur = self._spot.get(inst.name)
+                if cur is None or _spot_rank(inst) < _spot_rank(cur):
                     self._spot[inst.name] = inst
         for futs in self._futures.values():
             futs.sort(key=lambda i: i.expiry)
@@ -72,7 +89,7 @@ class InstrumentStore:
         return self._futures.get(name, [])
 
     def option_underlyings(self) -> list[str]:
-        return sorted(self._options.keys())
+        return sorted(self._options.keys(), key=underlying_rank)
 
     def expiries(self, name: str) -> list[date]:
         return sorted(self._options.get(name, {}).keys())
@@ -92,24 +109,24 @@ class InstrumentStore:
                 "lot_size": futs[0].lot_size if futs else None,
                 "is_index": bool(spot and spot.kind == "IDX"),
             })
-        out.sort(key=lambda r: (not r["is_index"], r["name"] != "NIFTY", r["name"]))
+        out.sort(key=lambda r: (not r["is_index"], underlying_rank(r["name"])))
         return out
 
     def resolve(self, text: str) -> Optional[Instrument]:
         """Turn what a person types into one instrument. Accepts:
-        NSE:RELIANCE / NFO:<tradingsymbol> / any exact trading symbol / NIFTY (index spot) /
+        NSE:RELIANCE / BSE:RELIANCE / NFO: or BFO:<tradingsymbol> / BSE:SENSEX / any exact trading symbol / NIFTY (index spot) /
         RELIANCE (equity) / NIFTY FUT [n] (n-th future) / NIFTY 26000 CE [n | YYYY-MM-DD] (nearest expiry by default)."""
         t = " ".join(str(text).strip().upper().split())
         if not t:
             return None
         if ":" in t:
             exch, sym = t.split(":", 1)
-            for ex in [exch] + (["INDEX"] if exch == "NSE" else []):
+            for ex in [exch] + (["INDEX"] if exch in ("NSE", "BSE") else []):
                 hit = self.by_symbol.get((ex, sym))
                 if hit:
                     return hit
             return None
-        for ex in ("INDEX", "NSE", "NFO"):
+        for ex in ("INDEX", "NSE", "NFO", "BSE", "BFO"):
             hit = self.by_symbol.get((ex, t))
             if hit:
                 return hit
@@ -152,6 +169,7 @@ class InstrumentStore:
         nums = [float(t) for t in terms[1:] if re.fullmatch(r"\d+(\.\d+)?", t)]
         kinds = {t for t in terms[1:] if t in ("CE", "PE", "FUT", "EQ", "IDX")}
         rank_kind = {"IDX": 0, "EQ": 1, "FUT": 2, "CE": 3, "PE": 3}
+        rank_exch = {"INDEX": 0, "NSE": 0, "NFO": 0, "BSE": 1, "BFO": 1}
         hits: list[tuple] = []
         for inst in self.by_token.values():
             name, sym = inst.name.upper(), inst.symbol.upper()
@@ -170,6 +188,6 @@ class InstrumentStore:
             if inst.kind in ("CE", "PE") and not (nums or kinds):
                 continue  # options only show up when a strike or CE/PE is typed
             exp = inst.expiry.toordinal() if inst.expiry else 0
-            hits.append((score, rank_kind.get(inst.kind, 9), exp, inst.strike or 0, sym, inst))
-        hits.sort(key=lambda h: h[:5])
+            hits.append((score, rank_kind.get(inst.kind, 9), rank_exch.get(inst.exchange, 2), exp, inst.strike or 0, sym, inst))
+        hits.sort(key=lambda h: h[:6])
         return [h[-1] for h in hits[:limit]]

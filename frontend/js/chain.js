@@ -3,7 +3,7 @@ import { api, emit } from "./api.js";
 import { px, pct, cls, compact, fixed, el, expiryLabel, toast } from "./fmt.js";
 import { openTicket } from "./orders.js";
 
-const state = { underlying: null, expiry: null, strikes: 20, clickMode: "ticket", data: null, sig: "", rows: new Map(), timer: null, busy: false, active: false };
+const state = { underlying: null, expiry: null, strikes: 20, clickMode: "ticket", data: null, sig: "", rows: new Map(), timer: null, busy: false, active: false, seq: 0 };
 
 // CE columns from the outside in toward the strike, PE mirrored
 const COLS = [
@@ -54,12 +54,15 @@ export async function fetchChain(underlying, expiry) {
 }
 
 async function load(force) {
-  if (state.busy || !state.underlying) return;
+  // a forced load (new underlying / expiry / strikes) supersedes one in flight; a background refresh never does
+  if (!state.underlying || (state.busy && !force)) return;
+  const seq = ++state.seq;
   state.busy = true;
   try {
     const q = new URLSearchParams({ underlying: state.underlying, strikes: state.strikes });
     if (state.expiry) q.set("expiry", state.expiry);
     const d = await api(`/api/optionchain?${q}`);
+    if (seq !== state.seq) return; // stale: the selection changed while this was loading
     state.data = d;
     if (!state.expiry || force) {
       state.expiry = d.expiry;
@@ -69,8 +72,8 @@ async function load(force) {
     render(d);
     emit("chain", d);
   } catch (e) {
-    if (force) toast(`Option chain: ${e.message}`, "err");
-  } finally { state.busy = false; }
+    if (force && seq === state.seq) toast(`Option chain: ${e.message}`, "err");
+  } finally { if (seq === state.seq) state.busy = false; }
 }
 
 function stat(k, v, c = "") {
@@ -155,7 +158,7 @@ function act(side, kind, strike) {
   const row = d.rows.find((r) => r.strike === strike);
   const leg = row && row[kind.toLowerCase()];
   if (!leg) return;
-  const inst = { token: leg.token, symbol: leg.symbol, exchange: "NFO", name: d.underlying, kind, strike, expiry: d.expiry, lot_size: d.lot_size, tick_size: 0.05, tradable: true };
+  const inst = { token: leg.token, symbol: leg.symbol, exchange: d.exchange || "NFO", name: d.underlying, kind, strike, expiry: d.expiry, lot_size: d.lot_size, tick_size: 0.05, tradable: true };
   if (state.clickMode === "strategy") {
     emit("strategy:add", { side, kind, strike, expiry: d.expiry, chain: d });
     toast(`${side} ${strike} ${kind} added to strategy`, "ok");

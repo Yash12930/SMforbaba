@@ -34,6 +34,25 @@ const TEMPLATES = {
 };
 
 // ---------- data ----------
+function currentChain() {
+  const g = getChain();
+  return st.chains.get(st.expiry) || (g && g.underlying === st.underlying ? g : null);
+}
+
+async function setUnderlying(name) {
+  st.underlying = name;
+  st.chains = new Map();
+  st.legs = [];
+  st.expiry = null;
+  document.getElementById("st-underlying").value = name;
+  try {
+    const c = await chainFor(null);
+    st.expiry = c.expiry;
+    fillExpiries(c);
+  } catch (e) { toast(e.message, "err"); }
+  renderAll();
+}
+
 async function chainFor(expiry) {
   if (st.chains.has(expiry)) return st.chains.get(expiry);
   const c = await fetchChain(st.underlying, expiry);
@@ -42,7 +61,7 @@ async function chainFor(expiry) {
 }
 
 function spot() {
-  const c = st.chains.get(st.expiry) || getChain();
+  const c = currentChain();
   if (!c) return null;
   const t = c.spot_token != null ? Feed.get(c.spot_token) : null;
   return t ? t.ltp : c.spot;
@@ -69,7 +88,7 @@ function makeLeg(chain, side, kind, strike, lots = 1) {
 }
 
 function lotSize() {
-  const c = st.chains.get(st.expiry) || getChain();
+  const c = currentChain();
   return c ? c.lot_size : 1;
 }
 
@@ -105,7 +124,7 @@ function analyse() {
   const S0 = spot();
   const legs = st.legs.filter((l) => l.on);
   if (!S0 || !legs.length) return null;
-  const c = st.chains.get(st.expiry) || getChain();
+  const c = currentChain();
   const r = c ? c.rate : 0.065;
   const firstExp = legs.map((l) => l.expiry).sort()[0];
   const expMs = BS.expiryTime(firstExp);
@@ -163,6 +182,15 @@ export async function initStrategy() {
   tpl.replaceChildren(...Object.keys(TEMPLATES).map((name) => el("button", { class: "btn", onclick: () => applyTemplate(name) }, name)));
 
   document.getElementById("st-expiry").addEventListener("change", async (e) => { st.expiry = e.target.value; await chainFor(st.expiry); renderAll(); });
+  const uSel = document.getElementById("st-underlying");
+  try {
+    const names = await api("/api/underlyings");
+    uSel.replaceChildren(...names.map((n) => el("option", { value: n, selected: n === st.underlying }, n)));
+  } catch { /* filled in once the feed is ready */ }
+  uSel.addEventListener("change", () => {
+    if (st.legs.length && !confirm("Switching the underlying clears the current legs. Continue?")) { uSel.value = st.underlying; return; }
+    setUnderlying(uSel.value);
+  });
   document.getElementById("st-add-ce").addEventListener("click", () => addAtm("CE"));
   document.getElementById("st-add-pe").addEventListener("click", () => addAtm("PE"));
   document.getElementById("st-add-fut").addEventListener("click", () => addAtm("FUT"));
@@ -191,6 +219,10 @@ export async function initStrategy() {
     if (document.getElementById("view-strategy").classList.contains("active")) renderAll(false);
   });
   on("strategy:add", async ({ side, kind, strike, expiry, chain }) => {
+    if (chain.underlying !== st.underlying) {
+      if (st.legs.length) toast(`Strategy switched to ${chain.underlying}; the ${st.underlying} legs were cleared`);
+      await setUnderlying(chain.underlying);
+    }
     st.chains.set(expiry, chain);
     if (!st.expiry) { st.expiry = expiry; fillExpiries(chain); }
     const leg = makeLeg(chain, side, kind, strike);

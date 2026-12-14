@@ -17,6 +17,11 @@
       <span class="chg num" id="hdr-nifty-chg"></span>
     </div>
     <div class="ticker">
+      <span class="label">SENSEX</span>
+      <span class="px num" id="hdr-sensex">-</span>
+      <span class="chg num" id="hdr-sensex-chg"></span>
+    </div>
+    <div class="ticker">
       <span class="label">INDIA VIX</span>
       <span class="px num" id="hdr-vix" style="font-size:13px">-</span>
       <span class="chg num" id="hdr-vix-chg"></span>
@@ -30,7 +35,7 @@
   <div class="layout">
     <aside>
       <div class="wl-search">
-        <input id="search" placeholder="Search: RELIANCE · NIFTY FUT · NIFTY 26000 CE" autocomplete="off">
+        <input id="search" placeholder="Search: RELIANCE · SENSEX · NIFTY FUT · NIFTY 26000 CE" autocomplete="off">
         <div class="search-results hidden" id="search-results"></div>
       </div>
       <div class="wl-tabs" id="wl-tabs"></div>
@@ -59,6 +64,7 @@
           </div>
           <div class="spacer"></div>
           <button class="btn small" id="chart-nifty">NIFTY 50</button>
+          <button class="btn small hidden" id="chart-sensex">SENSEX</button>
           <button class="btn small buy hidden" id="chart-buy">Buy</button>
           <button class="btn small sell hidden" id="chart-sell">Sell</button>
         </div>
@@ -92,6 +98,7 @@
             <div class="section">
               <h3>Templates</h3>
               <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center">
+                <select class="field" id="st-underlying" style="width:auto"></select>
                 <select class="field" id="st-expiry" style="width:auto"></select>
                 <span class="muted" style="font-size:12px">Spot <b class="num" id="st-spot">-</b></span>
                 <span class="muted" style="font-size:12px">Lot <b class="num" id="st-lot">-</b></span>

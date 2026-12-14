@@ -9,7 +9,7 @@ from kiteconnect import KiteConnect, KiteTicker
 
 from .. import config
 from ..hub import normalize_tick
-from ..instruments import canonical_index_name
+from ..instruments import BSE_INDICES, canonical_index_name
 from ..models import Instrument
 from .base import Provider, ProviderError
 
@@ -71,6 +71,27 @@ class KiteProvider(Provider):
                 expiry=row["expiry"], strike=float(row["strike"]) if kind != "FUT" else None,
                 lot_size=int(row["lot_size"]), tick_size=row["tick_size"] or 0.05,
                 extra={"q": f"NFO:{row['tradingsymbol']}"},
+            ))
+        for row in self.kite.instruments("BSE"):
+            seg, sym = row["segment"], row["tradingsymbol"]
+            if seg == "INDICES":
+                name = canonical_index_name(sym)
+                if name in BSE_INDICES:
+                    items.append(Instrument(row["instrument_token"], sym, "INDEX", name, "IDX",
+                                            tick_size=row["tick_size"] or 0.05, extra={"q": f"BSE:{sym}"}))
+            elif seg == "BSE" and row["instrument_type"] == "EQ":
+                items.append(Instrument(row["instrument_token"], sym, "BSE", sym, "EQ",
+                                        lot_size=row["lot_size"] or 1, tick_size=row["tick_size"] or 0.05,
+                                        extra={"q": f"BSE:{sym}"}))
+        for row in self.kite.instruments("BFO"):
+            kind, name = row["instrument_type"], canonical_index_name(row["name"] or "")
+            if kind not in ("CE", "PE", "FUT") or name not in BSE_INDICES:
+                continue  # index derivatives only (SENSEX, BANKEX, SENSEX 50)
+            items.append(Instrument(
+                row["instrument_token"], row["tradingsymbol"], "BFO", name, kind,
+                expiry=row["expiry"], strike=float(row["strike"]) if kind != "FUT" else None,
+                lot_size=int(row["lot_size"]), tick_size=row["tick_size"] or 0.05,
+                extra={"q": f"BFO:{row['tradingsymbol']}"},
             ))
         return items
 
@@ -142,14 +163,14 @@ class KiteProvider(Provider):
         return out
 
     def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
-        rows = self.kite.historical_data(inst.token, start, end, KITE_INTERVAL[interval], oi=inst.kind != "IDX" and inst.exchange == "NFO")
+        rows = self.kite.historical_data(inst.token, start, end, KITE_INTERVAL[interval], oi=inst.exchange in ("NFO", "BFO"))
         return [{"time": int(r["date"].timestamp()), "open": r["open"], "high": r["high"], "low": r["low"],
                  "close": r["close"], "volume": r.get("volume", 0)} for r in rows]
 
     # -- broker -----------------------------------------------------------
     def place_order(self, inst, side, qty, order_type, price, trigger_price, product) -> str:
         params = dict(
-            variety=self.kite.VARIETY_REGULAR, exchange="NFO" if inst.exchange == "NFO" else "NSE",
+            variety=self.kite.VARIETY_REGULAR, exchange=inst.exchange,
             tradingsymbol=inst.symbol, transaction_type=side, quantity=int(qty), product=product,
             order_type=ORDER_TYPE[order_type], validity=self.kite.VALIDITY_DAY,
         )

@@ -24,7 +24,7 @@ export function openTicket(inst, side = "BUY", opts = {}) {
   if (!inst || !inst.tradable) { toast("Indices are not tradable. Trade the future or options.", "err"); return; }
   document.querySelector(".modal-bg")?.remove();
   Feed.subscribe([inst.token]);
-  const isFO = inst.exchange === "NFO";
+  const isFO = inst.exchange === "NFO" || inst.exchange === "BFO";
   let s = side;
 
   const head = el("div", { class: `mh ${s}` });

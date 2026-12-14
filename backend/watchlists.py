@@ -10,7 +10,7 @@ from .config import DATA_DIR
 FILE = DATA_DIR / "watchlists.json"
 
 DEFAULT = [
-    {"id": "indices", "name": "Indices", "keys": ["NIFTY|IDX", "BANKNIFTY|IDX", "FINNIFTY|IDX", "INDIAVIX|IDX"]},
+    {"id": "indices", "name": "Indices", "keys": ["NIFTY|IDX", "BANKNIFTY|IDX", "FINNIFTY|IDX", "SENSEX|IDX", "BANKEX|IDX", "INDIAVIX|IDX"]},
     {"id": "favourites", "name": "Favourites",
      "keys": ["RELIANCE|EQ", "HDFCBANK|EQ", "ICICIBANK|EQ", "INFY|EQ", "TCS|EQ", "SBIN|EQ", "BHARTIARTL|EQ", "LT|EQ"]},
 ]

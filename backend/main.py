@@ -20,6 +20,7 @@ from .hub import Client, TickHub
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
 from .algos import AlgoEngine, AlgoError
+from .instruments import underlying_rank
 from .expr.evaluator import Evaluator
 from .expr.functions import reference as function_reference
 
@@ -62,6 +63,15 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="NIFTY Terminal", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def no_stale_frontend(request, call_next):
+    # make browsers revalidate the page and its scripts, so an update is picked up on a normal reload
+    resp = await call_next(request)
+    if not request.url.path.startswith(("/api/", "/ws")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 def _require_ready() -> None:
@@ -149,7 +159,8 @@ def spot(underlying: str = config.UNDERLYING):
     if not inst:
         raise HTTPException(404, f"no spot instrument for {underlying}")
     vix = data.instruments.spot("INDIAVIX")
-    return {"spot": inst.to_dict(), "vix": vix.to_dict() if vix else None}
+    sensex = data.instruments.spot("SENSEX")
+    return {"spot": inst.to_dict(), "vix": vix.to_dict() if vix else None, "sensex": sensex.to_dict() if sensex else None}
 
 
 @app.get("/api/quotes")
@@ -184,7 +195,7 @@ def candles(token: int, interval: str = "5m"):
 def underlyings():
     _require_ready()
     names = data.instruments.option_underlyings()
-    return sorted(names, key=lambda n: (n != config.UNDERLYING, n))
+    return sorted(names, key=lambda n: (n != config.UNDERLYING, underlying_rank(n)))
 
 
 @app.get("/api/expiries")
@@ -258,7 +269,7 @@ def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = No
     ivs = [x for x in ((atm_row.get("ce") or {}).get("iv"), (atm_row.get("pe") or {}).get("iv")) if x]
     lot = next(iter(chain[atm].values())).lot_size
     return {
-        "underlying": underlying, "expiry": exp.isoformat(), "expiries": [e.isoformat() for e in exps],
+        "underlying": underlying, "exchange": legs[0].exchange if legs else None, "expiry": exp.isoformat(), "expiries": [e.isoformat() for e in exps],
         "spot": spot, "spot_token": spot_inst.token if spot_inst else None,
         "future": {"token": futs[0].token, "symbol": futs[0].symbol, "ltp": hub.ltp(futs[0].token)} if futs else None,
         "atm": atm, "lot_size": lot, "dte": round(t * 365, 2), "years": t, "rate": config.RISK_FREE_RATE,
@@ -368,9 +379,9 @@ def _place(o: OrderIn) -> str:
         raise HTTPException(400, "limit price required")
     if otype in ("SL", "SL-M") and o.trigger_price <= 0:
         raise HTTPException(400, "trigger price required")
-    if product == "CNC" and inst.exchange != "NSE":
+    if product == "CNC" and inst.exchange not in ("NSE", "BSE"):
         product = "NRML"
-    if product == "NRML" and inst.exchange == "NSE":
+    if product == "NRML" and inst.exchange in ("NSE", "BSE"):
         product = "CNC"
 
     if broker is paper:

@@ -75,7 +75,7 @@ function renderList(w) {
         el("span"), el("button", { class: "act", title: "Remove", onclick: () => removeItem(w, it.key) }, "×"));
     }
     tokens.push(i.token);
-    const sub = i.kind === "IDX" ? "INDEX" : i.kind === "EQ" ? "NSE" : `NFO · lot ${i.lot_size}`;
+    const sub = i.kind === "IDX" ? "INDEX" : i.kind === "EQ" ? i.exchange : `${i.exchange} · lot ${i.lot_size}`;
     return row(i, instLabel(i), sub, [
       ...(i.tradable ? [el("button", { class: "act b", title: "Buy", onclick: (e) => { e.stopPropagation(); openTicket(i, "BUY"); } }, "B"),
         el("button", { class: "act s", title: "Sell", onclick: (e) => { e.stopPropagation(); openTicket(i, "SELL"); } }, "S")] : []),

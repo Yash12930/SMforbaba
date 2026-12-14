@@ -10,7 +10,7 @@ from typing import Optional
 class Instrument:
     token: int                 # provider's instrument token (unique within a provider)
     symbol: str                # provider's trading symbol
-    exchange: str              # NSE | NFO | INDEX
+    exchange: str              # NSE | BSE (cash) | NFO | BFO (derivatives) | INDEX
     name: str                  # underlying / company short name, e.g. NIFTY, RELIANCE
     kind: str                  # IDX | EQ | FUT | CE | PE
     expiry: Optional[date] = None
@@ -27,6 +27,8 @@ class Instrument:
             return f"{self.name}|{self.kind}|{self.expiry.isoformat()}|{self.strike:g}"
         if self.kind == "FUT":
             return f"{self.name}|FUT|{self.expiry.isoformat()}"
+        if self.kind == "EQ" and self.exchange == "BSE":
+            return f"{self.name}|EQ|BSE"
         return f"{self.name}|{self.kind}"
 
     def to_dict(self) -> dict:
