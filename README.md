@@ -1,4 +1,4 @@
-# NIFTY Terminal
+# Gamma Desk
 
 A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, stocks, F&O and commodities), built on Zerodha Kite Connect, with a Python (FastAPI) backend.
 
@@ -66,9 +66,13 @@ Folders named `data-*` are git-ignored.
 
 To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`.
 
+### Layout
+
+Drag the thin lines between panels to resize them: the watchlist sidebar, the Positions / Order book split, the Algos list, and the Strategy Builder's two halves. Sizes are remembered in the browser. Double-click a line to reset it.
+
 ### Paper desk on port 8001
 
-With `BROKER=kite`, the same server also serves a paper desk at http://127.0.0.1:8001. You log in to Kite once, on 8000, and both pages use that login, the same live prices, the same instrument list and the same watchlists, with no second Kite connection. Orders placed on 8001 are simulated, and the paper desk has its own orders, positions and algos (`data/paper_state.json`, `data/algos_paper.json`). Each page has a link to the other in the header, and the paper tab is titled "PAPER · NIFTY Terminal". If port 8001 is taken, the server starts without the paper desk and says so.
+With `BROKER=kite`, the same server also serves a paper desk at http://127.0.0.1:8001. You log in to Kite once, on 8000, and both pages use that login, the same live prices, the same instrument list and the same watchlists, with no second Kite connection. Orders placed on 8001 are simulated, and the paper desk has its own orders, positions and algos (`data/paper_state.json`, `data/algos_paper.json`). Each page has a link to the other in the header, and the paper tab is titled "PAPER · Gamma Desk". If port 8001 is taken, the server starts without the paper desk and says so.
 
 ### Zerodha Kite Connect
 

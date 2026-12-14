@@ -9,13 +9,15 @@ import { initOrders, setOrderMode, refreshAll } from "./orders.js";
 import { initAlgos } from "./algos.js";
 import { initHoldings, refreshHoldings } from "./holdings.js";
 import { initMovers, setMoversActive } from "./movers.js";
+import { initSplitters } from "./split.js";
 
 let started = false;
 let status = null;
 
 function setBadge(id, text, kind) {
   const b = document.getElementById(id);
-  b.className = `badge ${kind}`;
+  // the feed badge only shows up when something is wrong (connecting, reconnecting, offline, login needed)
+  b.className = `badge ${kind}${id === "hdr-feed" && kind === "live" ? " hidden" : ""}`;
   b.querySelector(".txt").textContent = text;
 }
 
@@ -25,7 +27,7 @@ function renderStatus(s) {
   setBadge("hdr-feed", `${d.name.toUpperCase()} · ${d.ready ? (Feed.connected ? "LIVE" : "RECONNECTING") : d.message}`,
     d.ready && Feed.connected ? "live" : d.ready ? "warn" : "bad");
 
-  document.title = s.desk === "paper" ? "PAPER · NIFTY Terminal" : "NIFTY Terminal";
+  document.title = s.desk === "paper" ? "PAPER · Gamma Desk" : "Gamma Desk";
   const mode = document.getElementById("hdr-mode");
   if (s.order_mode === "paper") { mode.className = "badge paper"; mode.textContent = "PAPER TRADING"; }
   else if (s.order_mode === "live") { mode.className = "badge real"; mode.textContent = `LIVE ORDERS · ${s.broker.name.toUpperCase()}`; }
@@ -114,6 +116,7 @@ function clock() {
 }
 
 initTabs();
+initSplitters();
 clock();
 setInterval(clock, 1000);
 Feed.onEvent((ev) => { if (ev.type === "feed" && status) renderStatus(status); });

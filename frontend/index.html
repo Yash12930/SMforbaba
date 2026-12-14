@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NIFTY Terminal</title>
+  <title>Gamma Desk</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23338ced'/><path d='M3 11l3-4 3 2 4-5' stroke='white' stroke-width='1.6' fill='none'/></svg>">
   <link rel="stylesheet" href="/css/app.css">
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
   <header>
-    <div class="brand">NIFTY<span>·</span>TERMINAL</div>
+    <div class="brand">GAMMA<span>·</span>DESK</div>
     <div class="ticker">
       <span class="label">NIFTY 50</span>
       <span class="px num" id="hdr-nifty">-</span>
@@ -43,6 +43,7 @@
       <div class="wl-tools" id="wl-tools"></div>
       <div class="wl-body" id="wl-body"></div>
     </aside>
+    <div class="splitter" data-split="sidebar" data-var="--side-w" data-min="220" data-min-after="480"></div>
 
     <main>
       <div class="banner hidden" id="banner"></div>
@@ -132,6 +133,7 @@
               <button class="btn primary" id="st-place">Place basket</button>
             </div>
           </div>
+          <div class="splitter" data-split="strategy" data-var="--st-left" data-min="380" data-min-after="320"></div>
           <div class="strat-right">
             <div class="sliders">
               <label>Target date <input type="range" id="st-days" min="0" max="0" value="0"> <span class="num" id="st-days-v">T+0</span></label>
@@ -154,6 +156,7 @@
         </div>
         <div class="algo-split">
           <div class="algo-list" id="al-list"></div>
+          <div class="splitter" data-split="algos" data-var="--al-list-w" data-min="200" data-min-after="420"></div>
           <div class="algo-detail" id="al-detail"></div>
         </div>
       </section>
@@ -169,6 +172,7 @@
             <button class="btn small" id="pos-refresh">Refresh</button>
           </div>
           <div class="scroll"><table class="grid" id="pos-table"></table></div>
+          <div class="splitter h" data-split="orders" data-var="--pos-h" data-min="60" data-min-after="140"></div>
           <div class="panel-head"><h3>Order book</h3><div class="spacer"></div><button class="btn small" id="ord-refresh">Refresh</button></div>
           <div class="scroll"><table class="grid" id="ord-table"></table></div>
         </div>

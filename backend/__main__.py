@@ -20,7 +20,7 @@ if __name__ == "__main__":
     from .main import app, desks  # after config, so the desks are set up from .env
 
     sockets = [_listen(config.HOST, config.PORT)]
-    lines = [f"NIFTY Terminal on http://{config.HOST}:{config.PORT}  (data={config.DATA_PROVIDER}, broker={config.BROKER})"]
+    lines = [f"Gamma Desk on    http://{config.HOST}:{config.PORT}  (data={config.DATA_PROVIDER}, broker={config.BROKER})"]
     if "paper" in desks:
         try:
             sockets.append(_listen(config.HOST, config.PAPER_PORT))

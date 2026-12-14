@@ -94,7 +94,7 @@ async def lifespan(_app: FastAPI):
     task.cancel()
 
 
-app = FastAPI(title="NIFTY Terminal", lifespan=lifespan)
+app = FastAPI(title="Gamma Desk", lifespan=lifespan)
 
 
 @app.middleware("http")
