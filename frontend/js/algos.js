@@ -19,25 +19,33 @@ const blankExits = () => ({
   compare: { on: false, op: "above", margin: 0, action: "A" },
 });
 
-// ready-made starting points: they only pre-fill the form; you still pick the legs and press Start
-const TEMPLATES = {
-  blank: { label: "Blank algo" },
-  sellA: { label: "Sell group A when it goes above group B", name: "Sell A when it beats B", compare: { action: "A" } },
-  sellAll: { label: "Sell all legs when group A goes above group B", name: "Sell all when A beats B", compare: { action: "all" } },
-};
-
 export async function initAlgos() {
-  const tpl = document.getElementById("al-template");
-  tpl.replaceChildren(...Object.entries(TEMPLATES).map(([k, t]) => el("option", { value: k }, t.label)));
-  document.getElementById("al-new").addEventListener("click", () => newAlgo(tpl.value));
+  document.getElementById("al-new").addEventListener("click", newAlgo);
   document.getElementById("al-panic").addEventListener("click", panic);
   Feed.onEvent((ev) => {
     if (ev.type === "algos") { A.list = ev.algos; renderList(); patchLive(); }
     else if (ev.type === "algo_log" && ev.entry.level === "error") toast(`${ev.name}: ${ev.entry.msg}`, "err");
+    else if (ev.type === "algo_log" && ev.entry.level === "alert") alertUser(ev.name, ev.entry.msg);
   });
   try { A.list = await api("/api/algos"); } catch (e) { toast(`Algos: ${e.message}`, "err"); }
   renderList();
   if (A.list.length) select(A.list[0].id); else renderEmpty();
+}
+
+// A watch-only algo hit a rule: on-screen message that stays until clicked, a beep, and a desktop
+// notification when the tab is in the background (if the browser allows it).
+function alertUser(name, msg) {
+  const t = el("div", { class: "toast alert", title: "Click to dismiss", onclick: () => t.remove() }, el("b", {}, name), el("div", {}, msg));
+  document.getElementById("toasts").append(t);
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.25, 0.5].forEach((at) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = 880; g.gain.value = 0.15;
+      o.connect(g).connect(ctx.destination); o.start(ctx.currentTime + at); o.stop(ctx.currentTime + at + 0.15);
+    });
+  } catch { /* no audio */ }
+  if (document.hidden && "Notification" in window && Notification.permission === "granted") new Notification(name, { body: msg });
 }
 
 const current = () => A.list.find((a) => a.id === A.sel);
@@ -57,7 +65,7 @@ function renderList() {
   const cards = A.list.map((a) => {
     const open = a.legs.filter((l) => l.status === "open").length;
     const sub = a.state === "waiting" ? entryText(a.entry) : a.state === "done" ? (a.exit_reason || "finished") :
-      `${a.mode === "monitor" ? "Monitoring" : "Trading"} ${a.legs.length} leg(s)${open && open !== a.legs.length ? ` · ${open} open` : ""}`;
+      `${a.mode === "monitor" ? "Monitoring" : a.mode === "watch" ? "Watching" : "Trading"} ${a.legs.length} leg(s)${open && open !== a.legs.length ? ` · ${open} open` : ""}`;
     const showPnl = !["draft", "waiting"].includes(a.state);
     return el("div", { class: `algo-card ${a.id === A.sel ? "sel" : ""}`, onclick: () => select(a.id) },
       el("div", { class: "row" }, el("span", { class: "nm" }, a.name), el("span", { class: `st ${a.state}` }, STATE_TEXT[a.state] || a.state)),
@@ -95,14 +103,11 @@ function select(id) {
   if (A.form) renderDetail(); else renderEmpty();
 }
 
-function newAlgo(template = "blank") {
+function newAlgo() {
   if (A.dirty && !confirm("Discard unsaved changes?")) return;
-  const t = TEMPLATES[template] || TEMPLATES.blank;
   A.sel = null; A.dirty = true; A.picker = null;
-  const exits = blankExits();
-  if (t.compare) Object.assign(exits.compare, { on: true }, t.compare);
-  A.form = { id: null, name: t.name || "New algo", mode: "monitor", product: "NRML", legs: [],
-    entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits };
+  A.form = { id: null, name: "New algo", mode: "monitor", product: "NRML", legs: [],
+    entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits: blankExits() };
   renderList();
   renderDetail();
 }
@@ -140,13 +145,18 @@ async function action(kind) {
   if (kind === "start") {
     const mode = getOrderMode();
     const f = A.form;
-    const what = f.mode === "monitor"
-      ? `watch ${f.legs.length} position leg(s) and square them off when an exit rule is met`
-      : `place ${f.legs.length} entry order(s) (${entryText(f.entry).toLowerCase()}) and exit by the rules`;
-    const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
-    if (!confirm(`Start "${f.name}"?\n\nIt will ${what}, using ${where}.`)) return;
+    if (f.mode === "watch") {
+      if (!confirm(`Start watching "${f.name}"?\n\nIt tracks ${f.legs.length} leg(s) from their prices right now and alerts you when a rule is met. No orders are sent.`)) return;
+      if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
+    } else {
+      const what = f.mode === "monitor"
+        ? `watch ${f.legs.length} position leg(s) and square them off when an exit rule is met`
+        : `place ${f.legs.length} entry order(s) (${entryText(f.entry).toLowerCase()}) and exit by the rules`;
+      const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
+      if (!confirm(`Start "${f.name}"?\n\nIt will ${what}, using ${where}.`)) return;
+    }
   }
-  if (kind === "exit" && !confirm(`Square off all open legs of "${a.name}" at market now?`)) return;
+  if (kind === "exit" && !confirm(a.mode === "watch" ? `Stop watching "${a.name}" and mark its legs closed at the last price? No orders are sent.` : `Square off all open legs of "${a.name}" at market now?`)) return;
   if (kind === "delete") {
     if (!confirm(`Delete "${a.name}"?`)) return;
     try { await api(`/api/algos/${a.id}`, { method: "DELETE" }); } catch (e) { toast(e.message, "err"); return; }
@@ -182,7 +192,7 @@ function renderDetail() {
   if (!a || ["draft", "done", "stopped"].includes(state))
     btns.push(el("button", { class: "btn small primary", onclick: () => action("start") }, state === "stopped" && hasOpen ? "Resume" : "Start"));
   if (["waiting", "running"].includes(state)) btns.push(el("button", { class: "btn small", onclick: () => action("stop") }, state === "running" ? "Stop monitoring" : "Stop"));
-  if (hasOpen && !busy) btns.push(el("button", { class: "btn small sell", onclick: () => action("exit") }, "Exit now"));
+  if (hasOpen && !busy) btns.push(el("button", { class: "btn small sell", onclick: () => action("exit") }, f.mode === "watch" ? "Close now" : "Exit now"));
   if (a && !ACTIVE.includes(state)) btns.push(el("button", { class: "btn small", onclick: () => action("delete") }, "Delete"));
 
   const parts = [
@@ -207,12 +217,14 @@ function secMode(f, a) {
   return el("div", { class: "ad-sec" },
     el("h3", {}, "Type"),
     el("div", { style: "display:flex; gap:14px; align-items:center; flex-wrap:wrap" },
-      seg([["monitor", "Monitor positions I hold"], ["enter", "Enter new trades"]], f.mode, (v) => { f.mode = v; touch(); renderDetail(); }, locked),
+      seg([["monitor", "Monitor positions I hold"], ["enter", "Enter new trades"], ["watch", "Watch only (no orders)"]], f.mode, (v) => { f.mode = v; touch(); renderDetail(); }, locked),
       el("label", { class: "muted", style: "font-size:12px" }, "Product ",
         el("select", { onchange: (e) => { f.product = e.target.value; touch(); } }, ...["NRML", "MIS", "CNC"].map((p) => el("option", { selected: p === f.product }, p))))),
     el("div", { class: "help", style: "margin:8px 0 0" }, f.mode === "monitor"
       ? "Pick legs from your open positions. Entry prices come from your positions; the algo only exits."
-      : "The algo places the entry orders itself when the entry condition is met, then exits by the rules."));
+      : f.mode === "watch"
+        ? "Track any instruments or groups without holding them. P&L counts from the prices when you press Start. When a rule is met you get an alert and the legs are marked closed. Nothing is ever sent to the broker."
+        : "The algo places the entry orders itself when the entry condition is met, then exits by the rules."));
 }
 
 function secLegs(f, a) {
@@ -243,7 +255,7 @@ function secLegs(f, a) {
   });
   const tools = editable ? el("div", { style: "display:flex; gap:8px; margin-top:10px" },
     el("button", { class: "btn small", onclick: () => openPicker("positions") }, "+ From my positions"),
-    f.mode === "enter" ? el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument") : null) : null;
+    f.mode !== "monitor" ? el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument") : null) : null;
   const sec = el("div", { class: "ad-sec" },
     el("h3", {}, "Legs", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.legs.length ? `${f.legs.length} leg(s)` : "")),
     grouped && editable ? el("div", { class: "help" }, "Each batch of legs you add goes into the next group: the first batch is A, later ones B. Change any leg's group in the Group column.") : null,
@@ -304,7 +316,7 @@ function searchPicker(f) {
     t = setTimeout(async () => {
       if (!q.value.trim()) { out.replaceChildren(); return; }
       try {
-        const res = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=20`)).filter((i) => i.tradable);
+        const res = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=60&options=true`)).filter((i) => f.mode === "watch" || i.tradable);
         out.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "pr", style: "grid-template-columns:1fr auto auto" },
           el("span", {}, instLabel(i)),
           el("button", { class: "act b", title: "Add as BUY", onclick: () => add(i, "BUY") }, "B"),
@@ -318,62 +330,10 @@ function searchPicker(f) {
     f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, group: A.batchGroup || "A" });
     touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
   }
-  return el("div", { class: "picker" },
-    optionRow(add),
-    el("div", { class: "ph" }, el("span", { class: "muted" }, "or search"), q, el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")),
-    el("div", { class: "help", style: "margin:6px 10px 0" }, "Search shows indices, stocks and futures by name. Options appear once you type a strike or CE/PE (NIFTY 26000 CE) or the trading symbol (NIFTY26D16...)."),
+  setTimeout(() => q.focus(), 0);
+  return el("div", { class: "picker" }, el("div", { class: "ph" }, q, el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")),
+    el("div", { class: "help", style: "margin:6px 10px 0" }, "A name alone (NIFTY, SENSEX, CRUDEOIL) lists its futures, then options of the nearest expiry closest to the money. Add a strike or CE/PE to narrow it (NIFTY 26000 PE); type the trading symbol for another expiry (NIFTY26D22...)."),
     out);
-}
-
-// Options by dropdown: underlying -> expiry -> strike -> CE/PE, like picking from the option chain.
-// The choice survives re-renders (adding a leg redraws the panel).
-function optionRow(add) {
-  const st = A.opt || (A.opt = { und: null, exp: null, strike: null, side: "CE", chain: null });
-  const uSel = el("select", { onchange: () => { st.und = uSel.value; st.exp = null; st.strike = null; load(); } });
-  const eSel = el("select", { onchange: () => { st.exp = eSel.value; st.strike = null; load(); } });
-  const kSel = el("select", { style: "min-width:190px", onchange: () => { st.strike = Number(kSel.value); show(); } });
-  const sSel = el("select", { onchange: () => { st.side = sSel.value; show(); } },
-    el("option", { value: "CE", selected: st.side === "CE" }, "CE"), el("option", { value: "PE", selected: st.side === "PE" }, "PE"));
-  const info = el("span", { class: "muted", style: "min-width:120px" });
-  const leg = () => {
-    const c = st.chain, row = c && c.rows.find((r) => r.strike === st.strike);
-    return row && row[st.side.toLowerCase()];
-  };
-  const pick = (side) => {
-    const c = st.chain, l = leg();
-    if (!l) { toast("Pick a strike first", "err"); return; }
-    add({ token: l.token, symbol: l.symbol, lot_size: c.lot_size, kind: st.side, exchange: c.exchange, strike: st.strike, name: c.underlying, expiry: c.expiry }, side);
-  };
-  function show() {
-    const c = st.chain;
-    if (!c) return;
-    kSel.replaceChildren(...c.rows.map((r) => {
-      const x = r[st.side.toLowerCase()];
-      return el("option", { value: r.strike, selected: r.strike === st.strike },
-        `${r.strike}${r.strike === c.atm ? "  · ATM" : ""}${x && x.ltp != null ? `  · ${px(x.ltp)}` : ""}`);
-    }));
-    const l = leg();
-    info.textContent = l ? `${l.symbol} · lot ${c.lot_size}` : "";
-  }
-  async function load() {
-    info.textContent = "loading…";
-    try {
-      A.unds = A.unds || await api("/api/underlyings");
-      if (!st.und || !A.unds.includes(st.und)) st.und = A.unds[0];
-      uSel.replaceChildren(...A.unds.map((n) => el("option", { value: n, selected: n === st.und }, n)));
-      const fresh = st.chain && st.chain.underlying === st.und && (!st.exp || st.chain.expiry === st.exp);
-      if (!fresh) st.chain = await api(`/api/optionchain?underlying=${encodeURIComponent(st.und)}${st.exp ? `&expiry=${st.exp}` : ""}&strikes=30`);
-      st.exp = st.chain.expiry;
-      eSel.replaceChildren(...st.chain.expiries.map((e) => el("option", { value: e, selected: e === st.exp }, e)));
-      if (st.strike == null || !st.chain.rows.some((r) => r.strike === st.strike)) st.strike = st.chain.atm;
-      show();
-    } catch (e) { st.chain = null; info.textContent = e.message; }
-  }
-  load();
-  return el("div", { class: "ph", style: "flex-wrap:wrap" },
-    el("b", {}, "Option"), uSel, eSel, kSel, sSel,
-    el("button", { class: "act b", title: "Add as BUY", onclick: () => pick("BUY") }, "B"),
-    el("button", { class: "act s", title: "Add as SELL", onclick: () => pick("SELL") }, "S"), info);
 }
 
 function numIn(obj, key, attrs = {}) {
@@ -449,7 +409,7 @@ function exprBox(obj, key, legs = []) {
     t = setTimeout(async () => {
       if (!search.value.trim()) { results.classList.add("hidden"); return; }
       try {
-        const res = await api(`/api/search?q=${encodeURIComponent(search.value)}&limit=12`);
+        const res = await api(`/api/search?q=${encodeURIComponent(search.value)}&limit=30&options=true`);
         results.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "xp-hit", onclick: () => { insert(wrap(instRef(i))); search.value = ""; results.classList.add("hidden"); } },
           el("span", {}, instLabel(i)), el("span", { class: "muted" }, `${i.exchange} · ${i.symbol}`))) : [el("div", { class: "muted", style: "padding:6px 10px" }, "No match")]));
         results.classList.remove("hidden");
@@ -510,7 +470,9 @@ function secExits(f) {
   const x = f.exits;
   return el("div", { class: "ad-sec" },
     el("h3", {}, "Exit rules"),
-    el("div", { class: "help" }, "When any ticked rule is met, every open leg is squared off at market (shorts are bought back first)."),
+    el("div", { class: "help" }, f.mode === "watch"
+      ? "When any ticked rule is met you get an alert and the legs are marked closed at their last price. No orders are sent."
+      : "When any ticked rule is met, every open leg is squared off at market (shorts are bought back first)."),
     rule(f, "expr", "Custom", [exprBox(x.expr, "expr", f.legs)]),
     rule(f, "target", "Target", ["combined profit reaches ₹", numIn(x.target, "value", { min: "0", step: "100" })]),
     rule(f, "stoploss", "Stop loss", ["combined loss reaches ₹", numIn(x.stoploss, "value", { min: "0", step: "100" })]),
@@ -520,7 +482,7 @@ function secExits(f) {
     rule(f, "leg_sl", "Per-leg stop", ["exit a single leg if it loses", numIn(x.leg_sl, "pct", { min: "1", step: "5", class: "w60" }), "% of its entry premium (other legs keep running)"]),
     rule(f, "compare", "Group A vs B", ["when group A's combined premium goes",
       selIn(x.compare, "op", [["above", "above"], ["below", "below"]]), "group B's",
-      el("span", {}, "by more than"), numIn(x.compare, "margin", { min: "0", step: "0.5", class: "w60" }), "points, sell",
+      el("span", {}, "by more than"), numIn(x.compare, "margin", { min: "0", step: "0.5", class: "w60" }), f.mode === "watch" ? "points, alert and close" : "points, sell",
       selIn(x.compare, "action", [["A", "group A"], ["B", "group B"], ["all", "all legs"]]),
       el("div", { style: "flex-basis:100%; font-size:11px" }, "Combined premium = sum of each leg's price × lots. Selling one group keeps the algo running for the other."),
     ], () => renderDetail()));

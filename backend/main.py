@@ -145,9 +145,19 @@ def kite_callback(request: Request):
 
 # -- instruments & quotes -----------------------------------------------------
 @app.get("/api/search")
-def search(q: str, limit: int = 30):
+def search(q: str, limit: int = 30, options: bool = False):
+    """options=true also lists options for a bare name (NIFTY), nearest expiry and closest to the money first."""
     _require_ready()
-    return [i.to_dict() for i in data.instruments.search(q, limit)]
+    store = data.instruments
+
+    def ref(name: str) -> Optional[float]:
+        und = store.spot(name) or next(iter(store.futures(name)), None)
+        if not und:
+            return None
+        _ensure_quotes([und.token])  # a name nobody has looked at yet has no live price
+        return hub.ltp(und.token)
+
+    return [i.to_dict() for i in store.search(q, min(limit, 100), options=options, ref=ref)]
 
 
 @app.get("/api/instrument/{token}")

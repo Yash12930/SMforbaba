@@ -2,7 +2,9 @@
 
 An algo is either
 - monitor: legs are positions you already hold (entry price = position average), or
-- enter:   the algo places the entry orders itself when its entry condition is met.
+- enter:   the algo places the entry orders itself when its entry condition is met, or
+- watch:   no orders at all. Legs are any instruments, priced from the moment you press Start; when a rule is
+           met you get an alert and the legs are marked closed at the last price.
 
 While running it tracks combined P&L and exits all open legs when an exit rule triggers:
 target, stop loss, trailing stop, time, underlying level, per-leg stop loss, or a custom condition.
@@ -125,7 +127,7 @@ class AlgoEngine:
             inst = store.get(int(l["token"]))
             if not inst:
                 raise AlgoError(f"unknown instrument {l.get('symbol') or l['token']}")
-            if inst.kind == "IDX":
+            if inst.kind == "IDX" and mode != "watch":
                 raise AlgoError(f"{inst.symbol} is an index and can't be traded")
             side = str(l.get("side", "BUY")).upper()
             if side not in ("BUY", "SELL"):
@@ -144,7 +146,7 @@ class AlgoEngine:
                 "entry_price": None, "exit_price": None, "status": "pending",
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
             }
-            if mode == "monitor":
+            if mode in ("monitor", "watch"):
                 leg["entry_price"] = float(l["entry_price"]) if l.get("entry_price") not in (None, "") else None
             out.append(leg)
         return out
@@ -157,8 +159,8 @@ class AlgoEngine:
         }
         a["name"] = str(body.get("name") or a.get("name") or "Algo")[:60]
         mode = str(body.get("mode") or a.get("mode") or "monitor")
-        if mode not in ("monitor", "enter"):
-            raise AlgoError("mode must be monitor or enter")
+        if mode not in ("monitor", "enter", "watch"):
+            raise AlgoError("mode must be monitor, enter or watch")
         product = str(body.get("product") or a.get("product") or "NRML").upper()
         if product not in ("NRML", "MIS", "CNC"):
             raise AlgoError("product must be NRML, MIS or CNC")
@@ -268,7 +270,9 @@ class AlgoEngine:
             resuming = a["state"] == "stopped" and open_legs
             if a["mode"] == "monitor" and not resuming:
                 self._adopt_positions(a)
-            if a["mode"] == "monitor" or resuming:
+            if a["mode"] == "watch" and not resuming:
+                self._watch_legs(a)
+            if a["mode"] in ("monitor", "watch") or resuming:
                 why = self._exit_reason(a, dry=True)
                 if why:
                     raise AlgoError(f"an exit rule is already met: {why}")
@@ -287,7 +291,8 @@ class AlgoEngine:
             for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
                 self.ev.reset(owner)
             self.data.subscribe([l["token"] for l in a["legs"]])
-            self._log(a, "Started" + (" (monitoring)" if a["state"] == "running" else " (waiting for entry)"))
+            how = "watching; no orders will be sent" if a["mode"] == "watch" else "monitoring" if a["state"] == "running" else "waiting for entry"
+            self._log(a, f"Started ({how})")
             return self.view(a)
 
     def stop(self, algo_id: str) -> dict:
@@ -348,6 +353,16 @@ class AlgoEngine:
         a["realised"] = 0.0
         a["pnl"] = self._pnl(a)
         a["peak"] = None
+
+    def _watch_legs(self, a: dict) -> None:
+        """Watch mode: every leg is 'open' from now, priced at its last price (filled in once a price arrives)."""
+        self.data.subscribe([l["token"] for l in a["legs"]])
+        for l in a["legs"]:
+            l.update(status="open", entry_price=self._ltp(l["token"]), exit_price=None, entry_order=None,
+                     exit_order=None, exit_tries=0, note="")
+            l.pop("exit_qty", None)
+        a.update(realised=0.0, exit_reason=None, peak=None)
+        a["pnl"] = self._pnl(a)
 
     def _ltp(self, token: int) -> Optional[float]:
         t = self.hub.latest.get(token)
@@ -501,7 +516,10 @@ class AlgoEngine:
             else:
                 l.update(status="error", note="entry order failed")
 
-    def _do_exit(self, a: dict, legs: list[dict]) -> None:
+    def _do_exit(self, a: dict, legs: list[dict], why: Optional[str] = None) -> None:
+        if a.get("mode") == "watch":
+            self._watch_close(a, legs, why or a.get("exit_reason"))
+            return
         held = {}
         for p in self.ev.positions(max_age=0):
             if p.get("token"):
@@ -525,7 +543,19 @@ class AlgoEngine:
             else:
                 l["note"] = "exit order failed"
 
-    def _partial_exit(self, a: dict, legs: list[dict]) -> None:
+    def _watch_close(self, a: dict, legs: list[dict], why: Optional[str]) -> None:
+        """Watch mode: no orders. Alert, and mark the legs closed at their last price."""
+        names = []
+        for l in legs:
+            ltp = self._ltp(l["token"])
+            l.update(status="closed", exit_price=ltp, note="closed at last price (watch only, no order)")
+            if ltp is not None and l["entry_price"] is not None:
+                a["realised"] += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
+            names.append(f"{'SELL' if l['qty'] > 0 else 'BUY'} {l['symbol']}" + (f" @ {ltp:.2f}" if ltp is not None else ""))
+        self._log(a, f"ALERT: {why or 'rule met'}. Watch only, nothing sent. "
+                     f"You would now: {', '.join(names)}", "alert")
+
+    def _partial_exit(self, a: dict, legs: list[dict], why: Optional[str] = None) -> None:
         """Exit some legs while the algo keeps running (per-leg stop, group rule). Gives up after MAX_EXIT_RETRIES."""
         ok = [l for l in legs if l["exit_tries"] < MAX_EXIT_RETRIES]
         for l in legs:
@@ -533,7 +563,7 @@ class AlgoEngine:
                 l["note"] = "EXIT FAILED; close it manually"
                 self._log(a, f"EXIT FAILED for {l['symbol']} after {MAX_EXIT_RETRIES} tries. Close it manually.", "error")
         if ok:
-            self._do_exit(a, ok)
+            self._do_exit(a, ok, why)
             self._orders_at = 0
 
     def _track(self, a: dict) -> None:
@@ -608,13 +638,17 @@ class AlgoEngine:
 
         if st == "running":
             ex = a["exits"]
+            if a["mode"] == "watch":  # a leg with no price at Start is priced from its first tick
+                for l in a["legs"]:
+                    if l["status"] == "open" and l["entry_price"] is None:
+                        l["entry_price"] = self._ltp(l["token"])
             if ex["leg_sl"]["on"] and ex["leg_sl"]["pct"] > 0:
                 hit = [l for l in a["legs"] if l["status"] == "open"
                        and (self._leg_loss_pct(l) or 0) >= ex["leg_sl"]["pct"]]
                 if hit:
                     for l in hit:
                         self._log(a, f"Leg stop loss: {l['symbol']} lost ≥{ex['leg_sl']['pct']:g}% of entry premium", "warn")
-                    self._partial_exit(a, hit)
+                    self._partial_exit(a, hit, f"per-leg stop ({ex['leg_sl']['pct']:g}% of entry premium)")
             if ex["compare"]["on"] and ex["compare"]["action"] in ("A", "B"):
                 why = self._compare_met(a)
                 if why:
@@ -622,7 +656,7 @@ class AlgoEngine:
                     legs = [l for l in a["legs"] if l.get("group", "A") == g and l["status"] == "open"]
                     if legs:
                         self._log(a, f"Group rule: {why}. Selling group {g} ({len(legs)} leg(s))", "warn")
-                        self._partial_exit(a, legs)
+                        self._partial_exit(a, legs, f"{why}; group {g}")
                         if not a.get("exit_reason"):
                             a["exit_reason"] = f'group {g} sold: {why}'
             reason = self._exit_reason(a)

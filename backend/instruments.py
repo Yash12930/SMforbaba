@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from datetime import date
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from .models import Instrument
 
@@ -211,7 +211,14 @@ class InstrumentStore:
                     return leg
         return None
 
-    def search(self, q: str, limit: int = 30) -> list[Instrument]:
+    def search(self, q: str, limit: int = 30, options: bool = False,
+               ref: Optional[Callable[[str], Optional[float]]] = None) -> list[Instrument]:
+        """Instruments matching q ("NIFTY", "NIFTY 26000 CE", "RELIANCE FUT", "NIFTY26D16...").
+
+        Options normally show up only once a strike or CE/PE is typed. With options=True they also show for a
+        bare name, after everything else. ref(name) gives the underlying's price, so options closest to the money
+        come first; nearest expiry first either way.
+        """
         q = q.strip().upper()
         if not q:
             return []
@@ -221,6 +228,7 @@ class InstrumentStore:
         kinds = {t for t in terms[1:] if t in ("CE", "PE", "FUT", "EQ", "IDX")}
         rank_kind = {"IDX": 0, "EQ": 1, "FUT": 2, "CE": 3, "PE": 3}
         rank_exch = {"INDEX": 0, "NSE": 0, "NFO": 0, "MCX": 0, "BSE": 1, "BFO": 1}
+        refs: dict[str, Optional[float]] = {}
         hits: list[tuple] = []
         for inst in self.by_token.values():
             name, sym = inst.name.upper(), inst.symbol.upper()
@@ -236,11 +244,18 @@ class InstrumentStore:
                 continue
             if nums and (inst.strike is None or inst.strike not in nums):
                 continue
-            if inst.kind in ("CE", "PE") and not (nums or kinds) and len(head) <= len(name):
-                # thousands of options per name: they show up once a strike or CE/PE is typed,
-                # or when the query goes past the name into the trading symbol (NIFTY26D16...)
+            is_opt = inst.kind in ("CE", "PE")
+            # thousands of options per name: shown when asked for (strike, CE/PE, trading symbol, options=True)
+            implicit = is_opt and not (nums or kinds) and len(head) <= len(name)
+            if implicit and not options:
                 continue
+            order = inst.strike or 0
+            if is_opt and ref and score == 0:  # only the name typed, so a short query doesn't price dozens
+                if inst.name not in refs:
+                    refs[inst.name] = ref(inst.name)
+                if refs[inst.name]:
+                    order = abs(inst.strike - refs[inst.name])
             exp = inst.expiry.toordinal() if inst.expiry else 0
-            hits.append((score, rank_kind.get(inst.kind, 9), rank_exch.get(inst.exchange, 2), exp, inst.strike or 0, sym, inst))
-        hits.sort(key=lambda h: h[:6])
+            hits.append((implicit, score, rank_kind.get(inst.kind, 9), rank_exch.get(inst.exchange, 2), exp, order, sym, inst))
+        hits.sort(key=lambda h: h[:7])
         return [h[-1] for h in hits[:limit]]
