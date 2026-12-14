@@ -194,8 +194,10 @@ class KiteProvider(Provider):
             params["price"] = price
         if order_type in ("SL", "SL-M"):
             params["trigger_price"] = trigger_price
-        if order_type == "MARKET":
-            params["market_protection"] = -1  # let Kite apply its automatic protection band
+        if order_type in ("MARKET", "SL-M"):
+            # Since April 2026 Kite rejects API market and SL-M orders without market protection;
+            # -1 lets Kite apply its automatic protection band
+            params["market_protection"] = -1
         return str(self.kite.place_order(**params))
 
     def orders(self) -> list[dict]:
