@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from ..config import RISK_FREE_RATE
 from ..greeks import IST, bs_price, now_ist, years_to_expiry
 from ..hub import normalize_tick
+from ..instruments import mcx_multiplier
 from ..models import Instrument
 from .base import Provider
 
@@ -29,6 +30,10 @@ STOCKS = [
 # BSE indices with BFO derivatives: name, spot symbol, price, lot size, annual vol, weekly options?
 BSE_INDEX_SPECS = [("SENSEX", "SENSEX", 85600.0, 20, 0.13, True), ("BANKEX", "BANKEX", 66400.0, 30, 0.16, False)]
 BSE_STEP = 100
+# MCX commodities: name, price (per quoted unit), annual vol, option strike step (None = futures only)
+MCX_SPECS = [("CRUDEOIL", 5450.0, 0.35, 50), ("NATURALGAS", 330.0, 0.60, 5), ("GOLD", 132000.0, 0.15, 500),
+             ("SILVER", 165000.0, 0.25, 1000), ("COPPER", 1010.0, 0.22, None)]
+MCX_STRIKES_EACH_SIDE = 30
 NIFTY_STEP = 50
 NIFTY_STRIKES_EACH_SIDE = 60
 SPEEDUP = 6.0  # exaggerate movement so the demo visibly ticks
@@ -52,6 +57,26 @@ def _monthlies(today: date, n: int, weekday: int = 1) -> list[date]:
         d = _last_tuesday(y, m, weekday)
         if d >= today:
             out.append(d)
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def _mcx_expiries(today: date, n: int) -> list[tuple[date, date]]:
+    """(option expiry, future expiry) per month: futures around the 19th, options two business days earlier."""
+    def biz_back(d: date, k: int) -> date:
+        while d.weekday() > 4:
+            d -= timedelta(days=1)
+        for _ in range(k):
+            d -= timedelta(days=1)
+            while d.weekday() > 4:
+                d -= timedelta(days=1)
+        return d
+    out, y, m = [], today.year, today.month
+    while len(out) < n:
+        fut = biz_back(date(y, m, 19), 0)
+        opt = biz_back(fut, 2)
+        if opt >= today:
+            out.append((opt, fut))
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     return out
 
@@ -135,6 +160,26 @@ class MockProvider(Provider):
         for name, px, lot in STOCKS:  # BSE listing of the same companies; price follows the NSE one
             items.append(Instrument(tok, name, "BSE", name, "EQ"))
             tok += 1
+        # MCX: futures (+ options on most), lot_size 1 and a per-lot multiplier like Kite
+        mcx_months = _mcx_expiries(today, 3)
+        for name, px, vol, step in MCX_SPECS:
+            self._register(tok, name, px, vol)   # hidden underlying the futures and options follow
+            tok += 1
+            mult = mcx_multiplier(name, 1)
+            for _, fe in mcx_months:
+                items.append(Instrument(tok, f"{name}{fe:%y%b}FUT".upper(), "MCX", name, "FUT", expiry=fe, lot_size=1,
+                                        tick_size=1.0 if px > 1000 else 0.1, multiplier=mult))
+                tok += 1
+            if step is None:
+                continue
+            atm = round(px / step) * step
+            for oe, _ in mcx_months[:2]:
+                for i in range(-MCX_STRIKES_EACH_SIDE, MCX_STRIKES_EACH_SIDE + 1):
+                    k = float(atm + i * step)
+                    for kind in ("CE", "PE"):
+                        items.append(Instrument(tok, f"{name}{oe:%y%b}{int(k)}{kind}".upper(), "MCX", name, kind,
+                                                expiry=oe, strike=k, lot_size=1, tick_size=0.1, multiplier=mult))
+                        tok += 1
         return items
 
     def _register(self, tok: int, name: str, px: float, vol: float) -> None:
@@ -143,6 +188,14 @@ class MockProvider(Provider):
         self._state[tok] = {"price": px, "close": close, "open": close * (1 + drift / 3), "high": max(px, close),
                             "low": min(px, close), "vol": vol, "volume": 0}
         self._name_token[name] = tok
+
+    def snapshot(self, tokens: list[int]) -> dict[int, dict]:
+        out = {}
+        for t in tokens:
+            inst = self.instruments.get(t)
+            if inst:
+                out[t] = {"ltp": round(self._price(inst), 2), "close": round(self._price(inst, "close"), 2)}
+        return out
 
     def holdings(self) -> list[dict]:
         """A fixed, simulated demat portfolio so the Holdings tab can be tried without keys."""
@@ -180,8 +233,11 @@ class MockProvider(Provider):
     def _underlying(self, inst: Instrument) -> dict:
         return self._state[self._name_token[inst.name]]
 
-    def _option_iv(self, strike: float, spot: float, t: float) -> float:
-        atm = self._state[self._name_token["INDIAVIX"]]["price"] / 100.0
+    def _option_iv(self, strike: float, spot: float, t: float, inst: Instrument | None = None) -> float:
+        if inst is not None and inst.exchange == "MCX":
+            atm = self._underlying(inst)["vol"]
+        else:
+            atm = self._state[self._name_token["INDIAVIX"]]["price"] / 100.0
         x = math.log(strike / spot) / math.sqrt(max(t, 1 / 365))
         return min(max(atm * (1 - 0.6 * x + 2.5 * x * x), atm * 0.6), atm * 3)
 
@@ -190,11 +246,11 @@ class MockProvider(Provider):
         s = u[which]
         if inst.kind in ("IDX", "EQ"):
             return s
-        t = years_to_expiry(inst.expiry)
+        t = years_to_expiry(inst.expiry, exchange=inst.exchange)
         if inst.kind == "FUT":
             return s * math.exp(RISK_FREE_RATE * t)
         t_close = t + 1 / 365 if which == "close" else t
-        iv = self._option_iv(inst.strike, s, t_close)
+        iv = self._option_iv(inst.strike, s, t_close, inst)
         return max(bs_price(s, inst.strike, t_close, RISK_FREE_RATE, iv, inst.kind == "CE"), 0.05)
 
     def _oi(self, inst: Instrument, spot: float) -> int:

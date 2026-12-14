@@ -134,7 +134,7 @@ class AlgoEngine:
             units = lots * inst.lot_size
             leg = {
                 "token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange, "kind": inst.kind,
-                "lot_size": inst.lot_size, "side": side, "lots": lots,
+                "lot_size": inst.lot_size, "multiplier": inst.multiplier, "side": side, "lots": lots,
                 "qty": units if side == "BUY" else -units,
                 "entry_price": None, "exit_price": None, "status": "pending",
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
@@ -344,7 +344,7 @@ class AlgoEngine:
             if l["status"] in ("open", "exiting") and l["entry_price"] is not None:
                 ltp = self._ltp(l["token"])
                 if ltp is not None:
-                    total += (ltp - l["entry_price"]) * l["qty"]
+                    total += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
         return round(total, 2)
 
     def _leg_loss_pct(self, l: dict) -> Optional[float]:
@@ -468,7 +468,7 @@ class AlgoEngine:
                 ltp = self._ltp(l["token"])
                 l.update(status="closed", exit_price=ltp, note="already flat at the broker; nothing sent")
                 if ltp is not None and l["entry_price"] is not None:
-                    a["realised"] += (ltp - l["entry_price"]) * l["qty"]
+                    a["realised"] += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
                 self._log(a, f"{l['symbol']} is already flat at the broker; skipped", "warn")
                 continue
             qty = min(abs(l["qty"]), abs(h))
@@ -500,7 +500,7 @@ class AlgoEngine:
                 if st in FILLED:
                     px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l.update(exit_price=px, status="closed")
-                    a["realised"] += (px - l["entry_price"]) * l.get("exit_qty", l["qty"])
+                    a["realised"] += (px - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
                     self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}")
                 elif st in FAILED:
                     l["status"] = "open"
@@ -608,9 +608,9 @@ class AlgoEngine:
             pnl = None
             if l["entry_price"] is not None:
                 if l["status"] == "closed" and l["exit_price"] is not None:
-                    pnl = (l["exit_price"] - l["entry_price"]) * l.get("exit_qty", l["qty"])
+                    pnl = (l["exit_price"] - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
                 elif ltp is not None:
-                    pnl = (ltp - l["entry_price"]) * l["qty"]
+                    pnl = (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
             legs.append({**l, "ltp": ltp, "pnl": round(pnl, 2) if pnl is not None else None,
                          "loss_pct": self._leg_loss_pct(l) if l["status"] == "open" else None})
         v["legs"] = legs

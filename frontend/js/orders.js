@@ -24,7 +24,8 @@ export function openTicket(inst, side = "BUY", opts = {}) {
   if (!inst || !inst.tradable) { toast("Indices are not tradable. Trade the future or options.", "err"); return; }
   document.querySelector(".modal-bg")?.remove();
   Feed.subscribe([inst.token]);
-  const isFO = inst.exchange === "NFO" || inst.exchange === "BFO";
+  const isFO = ["NFO", "BFO", "MCX"].includes(inst.exchange);
+  const mult = inst.multiplier || 1;
   let s = side;
 
   const head = el("div", { class: `mh ${s}` });
@@ -52,7 +53,7 @@ export function openTicket(inst, side = "BUY", opts = {}) {
     price.disabled = !(t === "LIMIT" || t === "SL");
     trig.disabled = !(t === "SL" || t === "SL-M");
     const q = (Number(lots.value) || 0) * (isFO ? inst.lot_size : 1);
-    qtyNote.textContent = isFO ? `= ${int(q)} qty (lot ${inst.lot_size})` : "";
+    qtyNote.textContent = !isFO ? "" : mult > 1 ? `= ${int(q)} qty · ₹${int(mult)} per point per lot` : `= ${int(q)} qty (lot ${inst.lot_size})`;
     paintHead();
   };
   const paintQuote = () => {
@@ -186,9 +187,9 @@ export function initOrders() {
       const p = c.p;
       if (p.realised !== undefined) {
         p.ltp = t.ltp;
-        p.pnl = p.realised + (t.ltp - p.avg_price) * p.qty;
+        p.pnl = p.realised + (t.ltp - p.avg_price) * p.qty * (p.multiplier || 1);
       } else if (p.qty) {
-        p.pnl += (t.ltp - p.ltp) * p.qty;
+        p.pnl += (t.ltp - p.ltp) * p.qty * (p.multiplier || 1);
         p.ltp = t.ltp;
       }
       c.ltp.textContent = px(p.ltp);

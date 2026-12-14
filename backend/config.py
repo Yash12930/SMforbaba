@@ -47,5 +47,8 @@ OPTION_CHAIN_STRIKES = int(_env("OPTION_CHAIN_STRIKES", "20"))  # strikes each s
 
 # Algos: seconds between checks of entry / exit rules
 ALGO_INTERVAL = float(_env("ALGO_INTERVAL", "1"))
+# Movers scanner: seconds between price samples, and the longest look-back window kept
+SCAN_INTERVAL = float(_env("SCAN_INTERVAL", "10"))
+SCAN_MAX_MINUTES = int(_env("SCAN_MAX_MINUTES", "60"))
 
 UNDERLYING = "NIFTY"

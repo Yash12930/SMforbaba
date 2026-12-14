@@ -1,12 +1,13 @@
 # NIFTY Terminal
 
-A browser-based trading terminal for NSE and BSE (NIFTY, SENSEX, BANKEX, cash and F&O), built on Zerodha Kite Connect, with a Python (FastAPI) backend.
+A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, stocks, F&O and commodities), built on Zerodha Kite Connect, with a Python (FastAPI) backend.
 
 - **Live NIFTY chart**: candlesticks with volume (1m / 5m / 15m / 1h / 1D) that update from the live feed
 - **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (Black-Scholes, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain and ATM IV
 - **Multiple watchlists**: create, rename, delete and search, stored by instrument rather than broker token, so they survive a provider switch
 - **F&O watchlist**: every F&O underlying with spot, near-month future and lot size
 - **Order book and positions**: live P&L, cancel, one-click exit
+- **Movers**: stocks (or commodities, or your watchlists) that moved X% or more in the last N minutes. You set X, N and the direction
 - **Holdings**: your demat stocks with invested value, current value, total and day's P&L, updated live. While paper trading, it reads your real Kite holdings read-only and offers no Sell button
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, and one-click basket orders
 - **Algos**: group a few legs (positions you already hold, or new trades) and give them rules, such as "square everything off when the combined profit reaches ₹1,000". The server watches them and places the orders itself. Rules can be target, stop loss, trailing stop, time, price level, per-leg stop, or a custom condition written with a function library (`RSI("NIFTY","5m") > 70`, `CROSSUP(EMA("NIFTY","5m",9), EMA("NIFTY","5m",21))` …)
@@ -48,6 +49,8 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `BROKER` | `paper` / `kite` | Where orders go. `paper` simulates fills against the live Kite feed |
 | `ALLOW_LIVE_ORDERS` | `false` / `true` | Real orders are refused unless this is `true` |
 | `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
+| `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices |
+| `SCAN_MAX_MINUTES` | minutes (default `60`) | Longest look-back the Movers tab can use |
 
 To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`.
 
@@ -106,7 +109,17 @@ Safety model:
 
 - **NSE**: indices, cash stocks, and NFO futures and options.
 - **BSE**: SENSEX, BANKEX and SENSEX 50 indices; BSE cash stocks; and BFO futures and options on those three indices. BSE stock derivatives aren't loaded.
+- **MCX**: commodity futures and options (CRUDEOIL, NATURALGAS, GOLD, SILVER, COPPER …). MCX options are priced against the matching future (Black-76). Expiry time is MCX's evening close: 23:30, or 23:55 when the US is on standard time.
+  - Kite gives MCX quantity in lots, and a lot is many units: CRUDEOIL is 100 barrels, so 1 point = ₹100 per lot. Paper P&L, algo P&L and the strategy builder use a built-in multiplier table (`MCX_MULTIPLIERS` in `backend/instruments.py`). Real Kite positions use Kite's own P&L.
 - A stock listed on both exchanges shows up twice in search. The BSE one is labelled "(BSE)". Plain `RELIANCE` means the NSE listing.
+
+## Movers
+
+The **Movers** tab lists instruments that moved **X% or more in the last N minutes**. Pick the list (F&O stocks, all NSE stocks, MCX near-month futures, or everything in your watchlists), the direction (up, down or either), the percentage and the minutes (1–60). The settings are remembered.
+
+- The server samples prices every `SCAN_INTERVAL` seconds from the moment it starts, whether or not the tab is open. Kite's `ohlc` endpoint covers up to 1,000 instruments per call.
+- Right after a restart there isn't N minutes of history yet. The tab says so, and compares against the oldest sample it has.
+- Click a row to open its chart. **B** / **S** open the order ticket, and **+** adds it to the open watchlist.
 
 ## How it works
 
@@ -120,6 +133,7 @@ backend/
   paper.py         paper broker (market / limit / SL / SL-M, positions, P&L)
   watchlists.py    watchlists in data/watchlists.json
   algos.py         algo engine: legs, entry/exit rules, order tracking, data/algos.json
+  scanner.py       movers scanner: price samples in ring buffers, X% in N minutes
   expr/            custom conditions: formula.py (parser), functions.py (library), evaluator.py
 frontend/          plain HTML/CSS/ES modules, no build step
   js/chart.js      TradingView lightweight-charts candles
@@ -127,6 +141,7 @@ frontend/          plain HTML/CSS/ES modules, no build step
   js/strategy.js   strategy builder and payoff chart
   js/orders.js     order ticket, order book, positions
   js/holdings.js   holdings tab
+  js/movers.js     movers tab
   js/watchlist.js  watchlists, F&O list, search
   js/algos.js      algos tab: legs, rules, live P&L, activity log
 ```

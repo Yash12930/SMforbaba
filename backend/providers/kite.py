@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -9,7 +10,7 @@ from kiteconnect import KiteConnect, KiteTicker
 
 from .. import config
 from ..hub import normalize_tick
-from ..instruments import BSE_INDICES, canonical_index_name
+from ..instruments import BSE_INDICES, canonical_index_name, mcx_multiplier
 from ..models import Instrument
 from .base import Provider, ProviderError
 
@@ -93,6 +94,17 @@ class KiteProvider(Provider):
                 lot_size=int(row["lot_size"]), tick_size=row["tick_size"] or 0.05,
                 extra={"q": f"BFO:{row['tradingsymbol']}"},
             ))
+        for row in self.kite.instruments("MCX"):
+            kind = row["instrument_type"]
+            if kind not in ("CE", "PE", "FUT"):
+                continue
+            lot = int(row["lot_size"] or 1)
+            items.append(Instrument(
+                row["instrument_token"], row["tradingsymbol"], "MCX", row["name"], kind,
+                expiry=row["expiry"], strike=float(row["strike"]) if kind != "FUT" else None,
+                lot_size=lot, tick_size=row["tick_size"] or 0.05, multiplier=mcx_multiplier(row["name"], lot),
+                extra={"q": f"MCX:{row['tradingsymbol']}"},
+            ))
         return items
 
     # -- live feed --------------------------------------------------------
@@ -163,7 +175,7 @@ class KiteProvider(Provider):
         return out
 
     def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
-        rows = self.kite.historical_data(inst.token, start, end, KITE_INTERVAL[interval], oi=inst.exchange in ("NFO", "BFO"))
+        rows = self.kite.historical_data(inst.token, start, end, KITE_INTERVAL[interval], oi=inst.exchange in ("NFO", "BFO", "MCX"))
         return [{"time": int(r["date"].timestamp()), "open": r["open"], "high": r["high"], "low": r["low"],
                  "close": r["close"], "volume": r.get("volume", 0)} for r in rows]
 
@@ -204,8 +216,18 @@ class KiteProvider(Provider):
         return [{
             "symbol": p["tradingsymbol"], "exchange": p["exchange"], "token": p["instrument_token"],
             "product": p["product"], "qty": p["quantity"], "avg_price": p["average_price"],
-            "ltp": p["last_price"], "pnl": p["pnl"],
+            "ltp": p["last_price"], "pnl": p["pnl"], "multiplier": p.get("multiplier") or 1,
         } for p in self.kite.positions().get("net", [])]
+
+    def snapshot(self, tokens: list[int]) -> dict[int, dict]:
+        keys = [i.extra["q"] for i in (self.instruments.get(t) for t in tokens) if i and i.extra.get("q")]
+        out: dict[int, dict] = {}
+        for n in range(0, len(keys), 1000):   # ohlc() takes up to 1000 instruments per call, ~1 call/s
+            if n:
+                time.sleep(1.05)
+            for v in self.kite.ohlc(keys[n:n + 1000]).values():
+                out[int(v["instrument_token"])] = {"ltp": v.get("last_price"), "close": (v.get("ohlc") or {}).get("close")}
+        return out
 
     def holdings(self) -> list[dict]:
         return [{

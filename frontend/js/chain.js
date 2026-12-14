@@ -82,14 +82,14 @@ function stat(k, v, c = "") {
 
 function render(d) {
   document.getElementById("oc-stats").replaceChildren(
-    stat("Spot", px(d.spot)),
-    stat("Future", d.future && d.future.ltp ? px(d.future.ltp) : "-"),
+    ...(d.underlying_is_future ? [stat("Underlying future", px(d.spot))] : [stat("Spot", px(d.spot)),
+      stat("Future", d.future && d.future.ltp ? px(d.future.ltp) : "-")]),
     stat("ATM", d.atm),
     stat("ATM IV", d.atm_iv ? `${d.atm_iv.toFixed(2)}%` : "-"),
     stat("PCR (OI)", d.pcr ?? "-", d.pcr == null ? "" : d.pcr >= 1 ? "up" : "down"),
     stat("Max pain", d.max_pain ?? "-"),
     stat("Days to expiry", d.dte.toFixed(1)),
-    stat("Lot size", d.lot_size),
+    stat("Lot size", d.multiplier > 1 ? `${d.lot_size} × ${d.multiplier}` : d.lot_size),
   );
 
   const spotAfter = d.spot >= d.atm; // spot marker goes just below the ATM row when spot is above it
@@ -158,7 +158,7 @@ function act(side, kind, strike) {
   const row = d.rows.find((r) => r.strike === strike);
   const leg = row && row[kind.toLowerCase()];
   if (!leg) return;
-  const inst = { token: leg.token, symbol: leg.symbol, exchange: d.exchange || "NFO", name: d.underlying, kind, strike, expiry: d.expiry, lot_size: d.lot_size, tick_size: 0.05, tradable: true };
+  const inst = { token: leg.token, symbol: leg.symbol, exchange: d.exchange || "NFO", name: d.underlying, kind, strike, expiry: d.expiry, lot_size: d.lot_size, multiplier: d.multiplier || 1, tick_size: 0.05, tradable: true };
   if (state.clickMode === "strategy") {
     emit("strategy:add", { side, kind, strike, expiry: d.expiry, chain: d });
     toast(`${side} ${strike} ${kind} added to strategy`, "ok");

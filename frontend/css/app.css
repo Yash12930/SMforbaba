@@ -201,6 +201,13 @@ table.grid tr:hover td { background: rgba(255,255,255,.025); }
 .orders .panel-head { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--border); border-top: 1px solid var(--border); background: var(--panel); }
 .orders .panel-head h3 { margin: 0; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .orders .scroll { overflow: auto; min-height: 0; }
+.mv-bar { flex-wrap: wrap; gap: 8px; }
+#mv-status { padding: 6px 14px; font-size: 12px; border-bottom: 1px solid var(--border); }
+#mv-status.warn { color: var(--warn); }
+#mv-table tr.click { cursor: pointer; }
+#mv-table tr.click:hover td { background: var(--panel-2); }
+#mv-table td.acts { white-space: nowrap; text-align: right; }
+#mv-table td.acts .act { margin-left: 4px; }
 .holdings { display: grid; grid-template-rows: auto auto 1fr; flex: 1; min-height: 0; }
 .holdings .panel-head { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--panel); }
 .holdings .panel-head h3 { margin: 0; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }

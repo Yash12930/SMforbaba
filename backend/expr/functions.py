@@ -150,7 +150,7 @@ def _dte(ctx, a):
     inst = ctx.inst(a[0])
     if not inst.expiry:
         raise SheetError("#VALUE!", "instrument has no expiry")
-    return years_to_expiry(inst.expiry) * 365
+    return years_to_expiry(inst.expiry, exchange=inst.exchange) * 365
 
 
 def _greek(name: str):
@@ -158,14 +158,14 @@ def _greek(name: str):
         inst = ctx.inst(a[0])
         if inst.kind not in ("CE", "PE"):
             raise SheetError("#VALUE!", f"{name} needs an option")
-        spot_inst = ctx.store.spot(inst.name) or (ctx.store.futures(inst.name) or [None])[0]
-        if not spot_inst:
-            raise SheetError("#N/A", f"no spot price for {inst.name}")
-        spot = ctx.tick(spot_inst)["ltp"]
+        und, is_fut = ctx.store.option_underlying(inst)
+        if not und:
+            raise SheetError("#N/A", f"no underlying price for {inst.name}")
         q = ctx.tick(inst)
         bid, ask = q.get("bid"), q.get("ask")
         ref = (bid + ask) / 2 if bid and ask and ask >= bid else q["ltp"]
-        t = years_to_expiry(inst.expiry)
+        t = years_to_expiry(inst.expiry, exchange=inst.exchange)
+        spot = ctx.tick(und)["ltp"] * (math.exp(-config.RISK_FREE_RATE * t) if is_fut else 1.0)
         iv = implied_vol(ref, spot, inst.strike, t, config.RISK_FREE_RATE, inst.kind == "CE")
         if iv is None:
             raise SheetError("#N/A", "implied volatility not solvable at this price")

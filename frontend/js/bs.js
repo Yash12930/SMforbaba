@@ -41,13 +41,13 @@ export function greeks(S, K, T, r, sigma, isCall) {
 
 const YEAR_MS = 365 * 24 * 3600 * 1000;
 
-// expiry at 15:30 IST
-export function expiryTime(iso) {
-  return new Date(`${iso}T15:30:00+05:30`).getTime();
+// expiry at the exchange's close, IST (15:30 for NSE/BSE; MCX sends its own, e.g. "23:30")
+export function expiryTime(iso, close = "15:30") {
+  return new Date(`${iso}T${close}:00+05:30`).getTime();
 }
 
-export function yearsTo(iso, fromMs = Date.now()) {
-  return Math.max(expiryTime(iso) - fromMs, 0) / YEAR_MS;
+export function yearsTo(iso, fromMs = Date.now(), close = "15:30") {
+  return Math.max(expiryTime(iso, close) - fromMs, 0) / YEAR_MS;
 }
 
 // P(S_T in [a, b]) under a lognormal with drift r and vol sigma over T years

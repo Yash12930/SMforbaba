@@ -61,7 +61,7 @@ class PaperBroker:
             "exchange": inst.exchange, "token": inst.token, "side": side, "qty": int(qty), "filled_qty": 0,
             "price": float(price or 0), "trigger_price": float(trigger_price or 0), "avg_price": 0.0,
             "order_type": order_type, "product": product, "status": "OPEN", "message": "",
-            "triggered": order_type in ("MARKET", "LIMIT"),
+            "triggered": order_type in ("MARKET", "LIMIT"), "multiplier": inst.multiplier,
         }
         with self._lock:
             self._orders.insert(0, order)
@@ -97,7 +97,7 @@ class PaperBroker:
         o.update(status="COMPLETE", filled_qty=o["qty"], avg_price=round(px, 2))
         self._fills.append({"token": o["token"], "symbol": o["symbol"], "exchange": o["exchange"],
                             "product": o["product"], "qty": o["qty"] if buy else -o["qty"], "price": px,
-                            "ts": time.time()})
+                            "multiplier": o.get("multiplier", 1), "ts": time.time()})
         return True
 
     def _on_ticks(self, ticks: dict[int, dict]) -> None:
@@ -114,7 +114,7 @@ class PaperBroker:
 
     def orders(self) -> list[dict]:
         with self._lock:
-            return [{k: v for k, v in o.items() if k != "triggered"} for o in self._orders]
+            return [{k: v for k, v in o.items() if k not in ("triggered", "multiplier")} for o in self._orders]
 
     def open_tokens(self) -> list[int]:
         with self._lock:
@@ -141,14 +141,15 @@ class PaperBroker:
         for f in fills:
             k = (f["token"], f["product"])
             p = book.setdefault(k, {"symbol": f["symbol"], "exchange": f["exchange"], "token": f["token"],
-                                    "product": f["product"], "qty": 0, "avg_price": 0.0, "realised": 0.0})
+                                    "product": f["product"], "qty": 0, "avg_price": 0.0, "realised": 0.0,
+                                    "multiplier": f.get("multiplier", 1)})
             q, fq, px = p["qty"], f["qty"], f["price"]
             if q == 0 or (q > 0) == (fq > 0):
                 p["avg_price"] = (p["avg_price"] * abs(q) + px * abs(fq)) / (abs(q) + abs(fq))
                 p["qty"] = q + fq
             else:
                 closed = min(abs(q), abs(fq))
-                p["realised"] += closed * (px - p["avg_price"]) * (1 if q > 0 else -1)
+                p["realised"] += closed * (px - p["avg_price"]) * (1 if q > 0 else -1) * p["multiplier"]
                 p["qty"] = q + fq
                 if p["qty"] == 0:
                     p["avg_price"] = 0.0
@@ -157,7 +158,7 @@ class PaperBroker:
         out = []
         for p in book.values():
             ltp = self.hub.ltp(p["token"]) or p["avg_price"]
-            unreal = (ltp - p["avg_price"]) * p["qty"]
+            unreal = (ltp - p["avg_price"]) * p["qty"] * p["multiplier"]
             out.append({**p, "avg_price": round(p["avg_price"], 2), "ltp": ltp,
                         "pnl": round(p["realised"] + unreal, 2), "realised": round(p["realised"], 2)})
         return out

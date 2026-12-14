@@ -25,9 +25,23 @@ def now_ist() -> datetime:
     return datetime.now(IST)
 
 
-def years_to_expiry(expiry: date, now: datetime | None = None) -> float:
+def _us_dst(d: date) -> bool:
+    """US daylight saving: second Sunday of March to first Sunday of November (MCX's evening close follows it)."""
+    mar = date(d.year, 3, 8) + timedelta(days=(6 - date(d.year, 3, 8).weekday()) % 7)
+    nov = date(d.year, 11, 1) + timedelta(days=(6 - date(d.year, 11, 1).weekday()) % 7)
+    return mar <= d < nov
+
+
+def expiry_close(expiry: date, exchange: str = "NFO") -> time:
+    """When a contract stops trading on its expiry day: 15:30 for NSE/BSE, MCX's evening close otherwise."""
+    if exchange == "MCX":
+        return time(23, 30) if _us_dst(expiry) else time(23, 55)
+    return EXPIRY_TIME
+
+
+def years_to_expiry(expiry: date, now: datetime | None = None, exchange: str = "NFO") -> float:
     now = now or now_ist()
-    exp = datetime.combine(expiry, EXPIRY_TIME, tzinfo=IST)
+    exp = datetime.combine(expiry, expiry_close(expiry, exchange), tzinfo=IST)
     return max((exp - now).total_seconds(), 0.0) / YEAR_SECONDS
 
 

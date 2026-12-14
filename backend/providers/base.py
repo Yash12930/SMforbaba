@@ -115,6 +115,15 @@ class Provider:
     def positions(self) -> list[dict]:
         return []
 
+    def snapshot(self, tokens: list[int]) -> dict[int, dict]:
+        """{token: {ltp, close}} for many instruments at once (close = previous day's close). Used by the scanner."""
+        out = {}
+        for t in tokens:
+            q = self.hub.latest.get(t)
+            if q and q.get("ltp"):
+                out[t] = {"ltp": q["ltp"], "close": q.get("close")}
+        return out
+
     def holdings(self) -> list[dict]:
         """Delivery holdings: {symbol, exchange, token, qty, t1_qty, avg_price, ltp, close}. Read-only."""
         return []

@@ -29,6 +29,22 @@ BSE_INDICES = ("SENSEX", "BANKEX", "SENSEX50")
 INDEX_ORDER = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX", "SENSEX50"]
 
 
+# MCX quotes a price per unit (barrel, 10 g, kg ...) while one lot holds many units. Kite's instrument list gives
+# lot_size 1 for MCX and reports this multiplier only on positions, so P&L needs the table.
+MCX_MULTIPLIERS = {
+    "CRUDEOIL": 100, "CRUDEOILM": 10, "NATURALGAS": 1250, "NATGASMINI": 250, "NATURALGASM": 250,
+    "GOLD": 100, "GOLDM": 10, "GOLDGUINEA": 1, "GOLDPETAL": 1, "GOLDTEN": 1,
+    "SILVER": 30, "SILVERM": 5, "SILVERMIC": 1,
+    "COPPER": 2500, "ZINC": 5000, "ZINCMINI": 1000, "LEAD": 5000, "LEADMINI": 1000,
+    "ALUMINIUM": 5000, "ALUMINI": 1000, "NICKEL": 1500, "MENTHAOIL": 360, "COTTONCNDY": 48, "COTTON": 48,
+}
+
+
+def mcx_multiplier(name: str, lot_size: int) -> float:
+    # if the list ever quotes MCX quantity in units (lot_size > 1), quantity already carries the size
+    return float(MCX_MULTIPLIERS.get(name, 1)) if lot_size <= 1 else 1.0
+
+
 def underlying_rank(name: str) -> tuple:
     return (INDEX_ORDER.index(name) if name in INDEX_ORDER else len(INDEX_ORDER), name)
 
@@ -54,6 +70,7 @@ class InstrumentStore:
         self._options: dict[str, dict[date, dict[float, dict[str, Instrument]]]] = defaultdict(lambda: defaultdict(dict))
         self._futures: dict[str, list[Instrument]] = defaultdict(list)
         self._spot: dict[str, Instrument] = {}
+        self._deriv_exchange: dict[str, str] = {}   # underlying name -> NFO / BFO / MCX
 
     def load(self, items: Iterable[Instrument]) -> None:
         self.clear()
@@ -64,6 +81,8 @@ class InstrumentStore:
             self.by_token[inst.token] = inst
             self.by_key.setdefault(inst.key, inst)
             self.by_symbol[(inst.exchange, inst.symbol.upper())] = inst
+            if inst.kind in ("CE", "PE", "FUT"):
+                self._deriv_exchange.setdefault(inst.name, inst.exchange)
             if inst.kind in ("CE", "PE"):
                 self._options[inst.name][inst.expiry].setdefault(inst.strike, {})[inst.kind] = inst
             elif inst.kind == "FUT":
@@ -88,8 +107,39 @@ class InstrumentStore:
     def futures(self, name: str) -> list[Instrument]:
         return self._futures.get(name, [])
 
+    def _group(self, name: str) -> int:
+        # indices first, then commodities, then stocks
+        if name in INDEX_ORDER or (self._spot.get(name) and self._spot[name].kind == "IDX"):
+            return 0
+        return 1 if self._deriv_exchange.get(name) == "MCX" else 2
+
+    def sort_key(self, name: str) -> tuple:
+        return (self._group(name), underlying_rank(name))
+
     def option_underlyings(self) -> list[str]:
-        return sorted(self._options.keys(), key=underlying_rank)
+        return sorted(self._options.keys(), key=self.sort_key)
+
+    def option_underlying(self, opt: Instrument) -> tuple[Optional[Instrument], bool]:
+        """What an option is priced against: the spot (index / stock) when there is one, else the future that
+        expires with or right after it (MCX options are options on futures). Returns (instrument, is_future)."""
+        spot = self._spot.get(opt.name)
+        if spot:
+            return spot, False
+        futs = self._futures.get(opt.name, [])
+        if not futs:
+            return None, False
+        after = [f for f in futs if opt.expiry is None or f.expiry >= opt.expiry]
+        return (after[0] if after else futs[-1]), True
+
+    def equities(self, exchange: str = "NSE") -> list[Instrument]:
+        return [i for i in self.by_token.values() if i.kind == "EQ" and i.exchange == exchange]
+
+    def fno_stocks(self) -> list[Instrument]:
+        """NSE equities that have futures on NFO."""
+        return [i for i in self.equities("NSE") if self._deriv_exchange.get(i.name) == "NFO" and self._futures.get(i.name)]
+
+    def mcx_near_futures(self) -> list[Instrument]:
+        return [futs[0] for name, futs in self._futures.items() if futs and futs[0].exchange == "MCX"]
 
     def expiries(self, name: str) -> list[date]:
         return sorted(self._options.get(name, {}).keys())
@@ -108,8 +158,9 @@ class InstrumentStore:
                 "future": futs[0].to_dict() if futs else None,
                 "lot_size": futs[0].lot_size if futs else None,
                 "is_index": bool(spot and spot.kind == "IDX"),
+                "exchange": futs[0].exchange if futs else None,
             })
-        out.sort(key=lambda r: (not r["is_index"], underlying_rank(r["name"])))
+        out.sort(key=lambda r: self.sort_key(r["name"]))
         return out
 
     def resolve(self, text: str) -> Optional[Instrument]:
@@ -126,7 +177,7 @@ class InstrumentStore:
                 if hit:
                     return hit
             return None
-        for ex in ("INDEX", "NSE", "NFO", "BSE", "BFO"):
+        for ex in ("INDEX", "NSE", "NFO", "BSE", "BFO", "MCX"):
             hit = self.by_symbol.get((ex, t))
             if hit:
                 return hit
@@ -169,7 +220,7 @@ class InstrumentStore:
         nums = [float(t) for t in terms[1:] if re.fullmatch(r"\d+(\.\d+)?", t)]
         kinds = {t for t in terms[1:] if t in ("CE", "PE", "FUT", "EQ", "IDX")}
         rank_kind = {"IDX": 0, "EQ": 1, "FUT": 2, "CE": 3, "PE": 3}
-        rank_exch = {"INDEX": 0, "NSE": 0, "NFO": 0, "BSE": 1, "BFO": 1}
+        rank_exch = {"INDEX": 0, "NSE": 0, "NFO": 0, "MCX": 0, "BSE": 1, "BFO": 1}
         hits: list[tuple] = []
         for inst in self.by_token.values():
             name, sym = inst.name.upper(), inst.symbol.upper()

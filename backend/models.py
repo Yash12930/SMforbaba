@@ -10,13 +10,14 @@ from typing import Optional
 class Instrument:
     token: int                 # provider's instrument token (unique within a provider)
     symbol: str                # provider's trading symbol
-    exchange: str              # NSE | BSE (cash) | NFO | BFO (derivatives) | INDEX
+    exchange: str              # NSE | BSE (cash) | NFO | BFO (derivatives) | MCX (commodities) | INDEX
     name: str                  # underlying / company short name, e.g. NIFTY, RELIANCE
     kind: str                  # IDX | EQ | FUT | CE | PE
     expiry: Optional[date] = None
     strike: Optional[float] = None
     lot_size: int = 1
     tick_size: float = 0.05
+    multiplier: float = 1.0    # P&L per 1 point per 1 unit of quantity (MCX: units in one lot, e.g. 100 for CRUDEOIL)
     extra: dict = field(default_factory=dict)  # provider-specific bits (e.g. kite quote key)
 
     @property

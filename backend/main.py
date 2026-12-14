@@ -1,6 +1,8 @@
 """FastAPI app: REST + websocket API for the terminal, and the static frontend."""
 from __future__ import annotations
 
+import math
+
 import asyncio
 import json
 import logging
@@ -15,12 +17,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import config, watchlists
-from .greeks import greeks, implied_vol, years_to_expiry
+from .greeks import expiry_close, greeks, implied_vol, years_to_expiry
 from .hub import Client, TickHub
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
 from .algos import AlgoEngine, AlgoError
-from .instruments import underlying_rank
+from .scanner import UNIVERSES, Scanner
 from .expr.evaluator import Evaluator
 from .expr.functions import reference as function_reference
 
@@ -45,6 +47,7 @@ def _algo_place(token: int, side: str, qty: int, order_type: str, price: float, 
 
 
 evaluator = Evaluator(lambda: data, lambda: broker, hub)
+scanner = Scanner(lambda: data, hub, config.SCAN_INTERVAL, config.SCAN_MAX_MINUTES)
 algos = AlgoEngine(lambda: data, lambda: broker, _algo_place, hub, evaluator, config.ALGO_INTERVAL)
 
 
@@ -58,6 +61,7 @@ async def lifespan(_app: FastAPI):
     for p in providers.values():
         _start_in_background(p)
     algos.start_loop()
+    scanner.start_loop()
     yield
     task.cancel()
 
@@ -195,7 +199,7 @@ def candles(token: int, interval: str = "5m"):
 def underlyings():
     _require_ready()
     names = data.instruments.option_underlyings()
-    return sorted(names, key=lambda n: (n != config.UNDERLYING, underlying_rank(n)))
+    return sorted(names, key=lambda n: n != config.UNDERLYING)  # store order otherwise: indices, commodities, stocks
 
 
 @app.get("/api/expiries")
@@ -233,13 +237,14 @@ def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = No
     chain = store.chain(underlying, exp)
     if not chain:
         raise HTTPException(404, f"no {underlying} options for {exp}")
-    spot_inst = store.spot(underlying)
+    any_leg = next(iter(next(iter(chain.values())).values()))
+    und, und_is_fut = store.option_underlying(any_leg)   # MCX: the matching future, else the spot
     futs = store.futures(underlying)
-    head = [x.token for x in [spot_inst, futs[0] if futs else None] if x]
-    _ensure_quotes(head)
-    spot = hub.ltp(spot_inst.token) if spot_inst else None
-    if not spot and futs:
-        spot = hub.ltp(futs[0].token)
+    fut = und if und_is_fut else (futs[0] if futs else None)
+    _ensure_quotes(list({x.token for x in (und, fut) if x}))
+    spot = hub.ltp(und.token) if und else None
+    if not spot and fut:
+        und, und_is_fut, spot = fut, True, hub.ltp(fut.token)
     if not spot:
         raise HTTPException(503, f"no live price for {underlying} yet")
 
@@ -250,13 +255,15 @@ def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = No
     legs = [chain[k][side] for k in window for side in ("CE", "PE") if side in chain[k]]
     _ensure_quotes([leg.token for leg in legs])
 
-    t = years_to_expiry(exp)
+    t = years_to_expiry(exp, exchange=any_leg.exchange)
+    # options on a future (Black-76) = Black-Scholes on the discounted future
+    s_eff = spot * math.exp(-config.RISK_FREE_RATE * t) if und_is_fut else spot
     rows, ce_oi, pe_oi = [], 0, 0
     for k in window:
         row = {"strike": k}
         for side in ("CE", "PE"):
             if side in chain[k]:
-                row[side.lower()] = _leg(chain[k][side], spot, t)
+                row[side.lower()] = _leg(chain[k][side], s_eff, t)
         ce_oi += (row.get("ce") or {}).get("oi") or 0
         pe_oi += (row.get("pe") or {}).get("oi") or 0
         rows.append(row)
@@ -270,8 +277,10 @@ def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = No
     lot = next(iter(chain[atm].values())).lot_size
     return {
         "underlying": underlying, "exchange": legs[0].exchange if legs else None, "expiry": exp.isoformat(), "expiries": [e.isoformat() for e in exps],
-        "spot": spot, "spot_token": spot_inst.token if spot_inst else None,
-        "future": {"token": futs[0].token, "symbol": futs[0].symbol, "ltp": hub.ltp(futs[0].token)} if futs else None,
+        "spot": spot, "spot_token": und.token if und else None, "underlying_is_future": und_is_fut,
+        "future": {"token": fut.token, "symbol": fut.symbol, "ltp": hub.ltp(fut.token)} if fut else None,
+        "multiplier": any_leg.multiplier, "expiry_close": expiry_close(exp, any_leg.exchange).strftime("%H:%M"),
+        "pricing_rate": 0.0 if und_is_fut else config.RISK_FREE_RATE,
         "atm": atm, "lot_size": lot, "dte": round(t * 365, 2), "years": t, "rate": config.RISK_FREE_RATE,
         "pcr": round(pe_oi / ce_oi, 3) if ce_oi else None,
         "max_pain": min((r["strike"] for r in rows), key=pain) if ce_oi or pe_oi else None,
@@ -465,6 +474,20 @@ def get_holdings():
         raise HTTPException(502, str(e))
     data.subscribe([int(h["token"]) for h in rows if h.get("token")])
     return {"source": source.name, "can_sell": broker is not paper, "rows": rows}
+
+
+@app.get("/api/scanner")
+def scan(universe: str = "fno", minutes: float = 5, pct: float = 2, direction: str = "up"):
+    _require_ready()
+    try:
+        return scanner.scan(universe, minutes, pct, direction)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/scanner/universes")
+def scan_universes():
+    return {"universes": UNIVERSES, "max_minutes": config.SCAN_MAX_MINUTES, "interval": config.SCAN_INTERVAL}
 
 
 @app.post("/api/paper/reset")

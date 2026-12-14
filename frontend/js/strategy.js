@@ -92,6 +92,17 @@ function lotSize() {
   return c ? c.lot_size : 1;
 }
 
+// rupees per point per unit (MCX: units in one lot); 1 for NSE/BSE
+function mult() {
+  const c = currentChain();
+  return (c && c.multiplier) || 1;
+}
+
+function closeOf() {
+  const c = currentChain();
+  return (c && c.expiry_close) || "15:30";
+}
+
 // refresh live prices / IVs of legs from the latest chain snapshots
 function refreshLegQuotes() {
   for (const l of st.legs) {
@@ -105,7 +116,7 @@ function refreshLegQuotes() {
 // ---------- maths ----------
 function legValue(l, S, atMs, ivShift, r) {
   if (l.kind === "FUT") return S;
-  const T = BS.yearsTo(l.expiry, atMs);
+  const T = BS.yearsTo(l.expiry, atMs, closeOf());
   const iv = Math.max((l.liveIv || l.iv || 0.15) * (1 + ivShift / 100), 0.001);
   return BS.price(S, l.strike, T, r, iv, l.kind === "CE");
 }
@@ -114,7 +125,7 @@ function pnlAt(S, atMs, ivShift, r) {
   let total = 0;
   for (const l of st.legs) {
     if (!l.on) continue;
-    const qty = l.lots * lotSize() * (l.side === "BUY" ? 1 : -1);
+    const qty = l.lots * lotSize() * mult() * (l.side === "BUY" ? 1 : -1);
     total += qty * (legValue(l, S, atMs, ivShift, r) - l.entry);
   }
   return total;
@@ -125,9 +136,9 @@ function analyse() {
   const legs = st.legs.filter((l) => l.on);
   if (!S0 || !legs.length) return null;
   const c = currentChain();
-  const r = c ? c.rate : 0.065;
+  const r = c ? (c.pricing_rate ?? c.rate) : 0.065; // 0 when the underlying is a future (Black-76)
   const firstExp = legs.map((l) => l.expiry).sort()[0];
-  const expMs = BS.expiryTime(firstExp);
+  const expMs = BS.expiryTime(firstExp, closeOf());
   const nowMs = Date.now();
   const targetMs = Math.min(nowMs + st.days * 86400000, expMs);
 
@@ -156,7 +167,7 @@ function analyse() {
     if ((a < 0 && b >= 0) || (a >= 0 && b < 0)) bes.push(W[i - 1] + ((W[i] - W[i - 1]) * (0 - a)) / (b - a));
   }
   const sigma = (c && c.atm_iv ? c.atm_iv : 15) / 100;
-  const T = BS.yearsTo(firstExp, nowMs);
+  const T = BS.yearsTo(firstExp, nowMs, closeOf());
   let pop = 0;
   for (let i = 1; i < W.length; i++) {
     const mid = (wv[i - 1] + wv[i]) / 2;
@@ -167,10 +178,10 @@ function analyse() {
   let premium = 0;
   const g = { delta: 0, gamma: 0, theta: 0, vega: 0 };
   for (const l of legs) {
-    const qty = l.lots * lotSize() * (l.side === "BUY" ? 1 : -1);
+    const qty = l.lots * lotSize() * mult() * (l.side === "BUY" ? 1 : -1);
     if (l.kind === "FUT") { g.delta += qty; continue; }
     premium -= qty * l.entry;
-    const gg = BS.greeks(S0, l.strike, BS.yearsTo(l.expiry, nowMs), r, l.liveIv || l.iv || 0.15, l.kind === "CE");
+    const gg = BS.greeks(S0, l.strike, BS.yearsTo(l.expiry, nowMs, closeOf()), r, l.liveIv || l.iv || 0.15, l.kind === "CE");
     for (const k in g) g[k] += qty * gg[k];
   }
   return { S0, xs, yExp, yT, maxP, maxL, bes, pop, premium, g, firstExp, targetMs, nowPnl: pnlAt(S0, nowMs, 0, r) };
@@ -256,7 +267,7 @@ export async function initStrategy() {
 function fillExpiries(c) {
   const sel = document.getElementById("st-expiry");
   sel.replaceChildren(...c.expiries.map((e) => el("option", { value: e, selected: e === st.expiry }, expiryLabel(e))));
-  const days = Math.max(0, Math.floor(BS.yearsTo(c.expiries[0]) * 365));
+  const days = Math.max(0, Math.floor(BS.yearsTo(c.expiries[0], Date.now(), c.expiry_close || "15:30") * 365));
   const d = document.getElementById("st-days");
   d.max = String(days);
 }
@@ -288,7 +299,7 @@ async function addAtm(kind) {
 function renderAll(rebuildLegs = true) {
   const S = spot();
   document.getElementById("st-spot").textContent = px(S);
-  document.getElementById("st-lot").textContent = lotSize();
+  document.getElementById("st-lot").textContent = mult() > 1 ? `${lotSize()} (×${mult()})` : lotSize();
   if (rebuildLegs) renderLegs(); else updateLegLtps();
   draw();
 }
