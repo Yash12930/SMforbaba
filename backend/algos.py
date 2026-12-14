@@ -62,6 +62,8 @@ def _default_exits() -> dict:
         "spot": {"on": False, "symbol": "NIFTY", "above": None, "below": None},
         "leg_sl": {"on": False, "pct": 50.0},
         "expr": {"on": False, "expr": ""},
+        # group A's combined premium vs group B's: sell one group (or everything) when it crosses
+        "compare": {"on": False, "op": "above", "margin": 0.0, "action": "A"},
     }
 
 
@@ -132,9 +134,12 @@ class AlgoEngine:
             if lots < 1:
                 raise AlgoError(f"{inst.symbol}: lots must be at least 1")
             units = lots * inst.lot_size
+            group = str(l.get("group") or "A").upper()
+            if group not in ("A", "B"):
+                raise AlgoError(f"{inst.symbol}: group must be A or B")
             leg = {
                 "token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange, "kind": inst.kind,
-                "lot_size": inst.lot_size, "multiplier": inst.multiplier, "side": side, "lots": lots,
+                "lot_size": inst.lot_size, "multiplier": inst.multiplier, "side": side, "lots": lots, "group": group,
                 "qty": units if side == "BUY" else -units,
                 "entry_price": None, "exit_price": None, "status": "pending",
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
@@ -184,6 +189,12 @@ class AlgoEngine:
         for k in ("above", "below"):
             v = exits["spot"].get(k)
             exits["spot"][k] = float(v) if v not in (None, "") else None
+        cmp = exits["compare"]
+        if cmp["op"] not in ("above", "below"):
+            raise AlgoError("group rule: choose above or below")
+        if cmp["action"] not in ("A", "B", "all"):
+            raise AlgoError("group rule: sell group A, group B or all legs")
+        cmp["margin"] = abs(float(cmp.get("margin") or 0))
         a["exits"] = exits
         if old:
             for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
@@ -249,6 +260,10 @@ class AlgoEngine:
                 raise AlgoError("turn on at least one exit rule")
             if ex["time"]["on"] and _hhmm_now() >= ex["time"]["at"]:
                 raise AlgoError(f"exit time {ex['time']['at']} has already passed today")
+            if ex["compare"]["on"]:
+                groups = {l.get("group", "A") for l in a["legs"]}
+                if groups != {"A", "B"}:
+                    raise AlgoError("the group rule needs at least one leg in group A and one in group B")
             open_legs = [l for l in a["legs"] if l["status"] == "open"]
             resuming = a["state"] == "stopped" and open_legs
             if a["mode"] == "monitor" and not resuming:
@@ -354,6 +369,32 @@ class AlgoEngine:
         move = (ltp - l["entry_price"]) / l["entry_price"] * 100
         return -move if l["qty"] > 0 else move
 
+    def _group_value(self, a: dict, group: str) -> Optional[float]:
+        """Combined premium of a group's open legs: sum of price × lots. None if it has none or a price is missing."""
+        legs = [l for l in a["legs"] if l.get("group", "A") == group and l["status"] == "open"]
+        if not legs:
+            return None
+        total = 0.0
+        for l in legs:
+            ltp = self._ltp(l["token"])
+            if ltp is None:
+                return None
+            total += ltp * l["lots"]
+        return total
+
+    def _compare_met(self, a: dict) -> Optional[str]:
+        c = a["exits"]["compare"]
+        va, vb = self._group_value(a, "A"), self._group_value(a, "B")
+        a["_compare"] = {"A": va, "B": vb}
+        if not c["on"] or va is None or vb is None:
+            return None
+        m = c["margin"]
+        if c["op"] == "above" and va > vb + m:
+            return f"group A premium {va:,.2f} went above group B {vb:,.2f}" + (f" by more than {m:g}" if m else "")
+        if c["op"] == "below" and va < vb - m:
+            return f"group A premium {va:,.2f} went below group B {vb:,.2f}" + (f" by more than {m:g}" if m else "")
+        return None
+
     def _exit_reason(self, a: dict, dry: bool = False) -> Optional[str]:
         """The first exit rule that is met, as text; None if none. Per-leg SL is handled separately."""
         ex, pnl = a["exits"], self._pnl(a)
@@ -368,6 +409,10 @@ class AlgoEngine:
                 return f"trailing stop hit (P&L ₹{pnl:,.0f} fell to ₹{stop:,.0f}, peak ₹{a['peak']:,.0f})"
         if ex["time"]["on"] and _hhmm_now() >= ex["time"]["at"]:
             return f"exit time {ex['time']['at']}"
+        if ex["compare"]["on"] and (dry or ex["compare"]["action"] == "all"):
+            why = self._compare_met(a)  # selling just one group is handled in the step, like the per-leg stop
+            if why:
+                return why
         if ex["spot"]["on"]:
             try:
                 inst = self.ev.resolve(ex["spot"]["symbol"])
@@ -480,6 +525,17 @@ class AlgoEngine:
             else:
                 l["note"] = "exit order failed"
 
+    def _partial_exit(self, a: dict, legs: list[dict]) -> None:
+        """Exit some legs while the algo keeps running (per-leg stop, group rule). Gives up after MAX_EXIT_RETRIES."""
+        ok = [l for l in legs if l["exit_tries"] < MAX_EXIT_RETRIES]
+        for l in legs:
+            if l["exit_tries"] >= MAX_EXIT_RETRIES and "EXIT FAILED" not in l.get("note", ""):
+                l["note"] = "EXIT FAILED; close it manually"
+                self._log(a, f"EXIT FAILED for {l['symbol']} after {MAX_EXIT_RETRIES} tries. Close it manually.", "error")
+        if ok:
+            self._do_exit(a, ok)
+            self._orders_at = 0
+
     def _track(self, a: dict) -> None:
         """Move legs along as their orders fill or fail."""
         self._refresh_orders()
@@ -558,8 +614,17 @@ class AlgoEngine:
                 if hit:
                     for l in hit:
                         self._log(a, f"Leg stop loss: {l['symbol']} lost ≥{ex['leg_sl']['pct']:g}% of entry premium", "warn")
-                    self._do_exit(a, hit)
-                    self._orders_at = 0
+                    self._partial_exit(a, hit)
+            if ex["compare"]["on"] and ex["compare"]["action"] in ("A", "B"):
+                why = self._compare_met(a)
+                if why:
+                    g = ex["compare"]["action"]
+                    legs = [l for l in a["legs"] if l.get("group", "A") == g and l["status"] == "open"]
+                    if legs:
+                        self._log(a, f"Group rule: {why}. Selling group {g} ({len(legs)} leg(s))", "warn")
+                        self._partial_exit(a, legs)
+                        if not a.get("exit_reason"):
+                            a["exit_reason"] = f'group {g} sold: {why}'
             reason = self._exit_reason(a)
             a["peak"] = a["pnl"] if a.get("peak") is None else max(a["peak"], a["pnl"])
             if reason:
@@ -619,6 +684,7 @@ class AlgoEngine:
         tr = a["exits"]["trail"]
         v["trail_stop"] = (a["peak"] - tr["trail"]) if tr["on"] and a.get("peak") is not None and a["peak"] >= tr["activate"] else None
         v["cond_error"] = a.get("_cond_error")
+        v["compare_values"] = a.get("_compare")
         v["entry_value"] = a.get("_entry_value")
         v["exit_value"] = a.get("_exit_value")
         return v

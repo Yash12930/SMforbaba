@@ -16,10 +16,20 @@ const blankExits = () => ({
   spot: { on: false, symbol: "NIFTY", above: null, below: null },
   leg_sl: { on: false, pct: 50 },
   expr: { on: false, expr: "" },
+  compare: { on: false, op: "above", margin: 0, action: "A" },
 });
 
+// ready-made starting points: they only pre-fill the form; you still pick the legs and press Start
+const TEMPLATES = {
+  blank: { label: "Blank algo" },
+  sellA: { label: "Sell group A when it goes above group B", name: "Sell A when it beats B", compare: { action: "A" } },
+  sellAll: { label: "Sell all legs when group A goes above group B", name: "Sell all when A beats B", compare: { action: "all" } },
+};
+
 export async function initAlgos() {
-  document.getElementById("al-new").addEventListener("click", newAlgo);
+  const tpl = document.getElementById("al-template");
+  tpl.replaceChildren(...Object.entries(TEMPLATES).map(([k, t]) => el("option", { value: k }, t.label)));
+  document.getElementById("al-new").addEventListener("click", () => newAlgo(tpl.value));
   document.getElementById("al-panic").addEventListener("click", panic);
   Feed.onEvent((ev) => {
     if (ev.type === "algos") { A.list = ev.algos; renderList(); patchLive(); }
@@ -71,7 +81,7 @@ function entryText(e) {
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
-    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind })),
+    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, group: l.group || "A" })),
     entry: { ...a.entry }, exits: JSON.parse(JSON.stringify(a.exits)),
   };
 }
@@ -85,11 +95,14 @@ function select(id) {
   if (A.form) renderDetail(); else renderEmpty();
 }
 
-function newAlgo() {
+function newAlgo(template = "blank") {
   if (A.dirty && !confirm("Discard unsaved changes?")) return;
+  const t = TEMPLATES[template] || TEMPLATES.blank;
   A.sel = null; A.dirty = true; A.picker = null;
-  A.form = { id: null, name: "New algo", mode: "monitor", product: "NRML", legs: [],
-    entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits: blankExits() };
+  const exits = blankExits();
+  if (t.compare) Object.assign(exits.compare, { on: true }, t.compare);
+  A.form = { id: null, name: t.name || "New algo", mode: "monitor", product: "NRML", legs: [],
+    entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits };
   renderList();
   renderDetail();
 }
@@ -99,7 +112,7 @@ const touch = () => { A.dirty = true; const b = document.getElementById("al-save
 function payload() {
   const f = A.form;
   const body = { name: f.name, mode: f.mode, product: f.product, entry: f.entry, exits: f.exits };
-  if (legsEditable(current())) body.legs = f.legs.map((l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1 }));
+  if (legsEditable(current())) body.legs = f.legs.map((l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, group: l.group || "A" }));
   return body;
 }
 
@@ -205,15 +218,21 @@ function secMode(f, a) {
 function secLegs(f, a) {
   const editable = legsEditable(a);
   const live = new Map((a ? a.legs : []).map((l) => [l.token, l]));
-  const head = el("tr", {}, ...["Instrument", "Side", "Lots", "Qty", "Entry", "LTP", "P&L", "Status", ""].map((h, i) => el("th", { class: i < 2 || i === 7 ? "l" : "" }, h)));
+  const grouped = f.exits.compare.on || f.legs.some((l) => l.group === "B");
+  const cols = ["Instrument", "Side", ...(grouped ? ["Group"] : []), "Lots", "Qty", "Entry", "LTP", "P&L", "Status", ""];
+  const head = el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Side", "Group", "Status"].includes(h) ? "l" : "" }, h)));
   const rows = f.legs.map((l, i) => {
     const lv = live.get(l.token) || {};
     const side = editable
       ? el("select", { onchange: (e) => { l.side = e.target.value; touch(); } }, ...["BUY", "SELL"].map((s) => el("option", { selected: s === l.side }, s)))
       : el("span", { class: `side-${l.side}` }, l.side);
     const lots = editable ? el("input", { type: "number", min: "1", value: l.lots, oninput: (e) => { l.lots = Math.max(1, Number(e.target.value) || 1); touch(); row.querySelector(".q").textContent = int(l.lots * (l.lot_size || 1)); } }) : String(l.lots);
+    const group = editable
+      ? el("select", { class: `grp g${l.group || "A"}`, onchange: (e) => { l.group = e.target.value; e.target.className = `grp g${l.group}`; touch(); } },
+        ...["A", "B"].map((g) => el("option", { selected: g === (l.group || "A") }, g)))
+      : el("span", { class: `grp g${l.group || "A"}` }, l.group || "A");
     const row = el("tr", { dataset: { token: l.token } },
-      el("td", { class: "l" }, l.symbol), el("td", { class: "l" }, side), el("td", {}, lots),
+      el("td", { class: "l" }, l.symbol), el("td", { class: "l" }, side), grouped ? el("td", { class: "l" }, group) : null, el("td", {}, lots),
       el("td", { class: "num q" }, int(l.lots * (l.lot_size || 1))),
       el("td", { class: "num", "data-c": "entry" }, lv.entry_price != null ? px(lv.entry_price) : "-"),
       el("td", { class: "num", "data-c": "ltp" }, "-"),
@@ -227,6 +246,7 @@ function secLegs(f, a) {
     f.mode === "enter" ? el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument") : null) : null;
   const sec = el("div", { class: "ad-sec" },
     el("h3", {}, "Legs", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.legs.length ? `${f.legs.length} leg(s)` : "")),
+    grouped && editable ? el("div", { class: "help" }, "Each batch of legs you add goes into the next group: the first batch is A, later ones B. Change any leg's group in the Group column.") : null,
     f.legs.length ? el("table", { class: "grid legs2", id: "al-legs" }, el("thead", {}, head), el("tbody", {}, ...rows))
       : el("div", { class: "help" }, f.mode === "monitor" ? "No legs yet. Add them from your open positions." : "No legs yet. Add instruments or pick from your positions."),
     tools);
@@ -234,7 +254,14 @@ function secLegs(f, a) {
   return sec;
 }
 
-function openPicker(kind) { A.picker = A.picker === kind ? null : kind; A.searchQ = ""; renderDetail(); }
+function openPicker(kind) {
+  A.picker = A.picker === kind ? null : kind;
+  A.searchQ = "";
+  // with the group rule on, the first batch of legs is group A and every later batch group B
+  const f = A.form;
+  A.batchGroup = f && f.exits.compare.on && f.legs.some((l) => (l.group || "A") === "A") ? "B" : "A";
+  renderDetail();
+}
 
 function positionsPicker(f) {
   const list = el("div", { class: "pl" }, el("div", { class: "empty" }, "Loading positions…"));
@@ -259,7 +286,7 @@ function positionsPicker(f) {
       try {
         const inst = await api(`/api/instrument/${p.token}`);
         f.legs.push({ token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
-          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind });
+          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, group: A.batchGroup || "A" });
       } catch (e) { toast(`${p.symbol}: ${e.message}`, "err"); }
     }
     A.picker = null; touch(); renderDetail();
@@ -288,7 +315,7 @@ function searchPicker(f) {
   q.addEventListener("input", run);
   if (q.value) run();
   function add(i, side) {
-    f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind });
+    f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, group: A.batchGroup || "A" });
     touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
   }
   setTimeout(() => q.focus(), 0);
@@ -297,6 +324,10 @@ function searchPicker(f) {
 
 function numIn(obj, key, attrs = {}) {
   return el("input", { type: "number", value: obj[key] ?? "", ...attrs, oninput: (e) => { obj[key] = e.target.value === "" ? null : Number(e.target.value); touch(); } });
+}
+function selIn(obj, key, options) {
+  return el("select", { onchange: (e) => { obj[key] = e.target.value; touch(); } },
+    ...options.map(([v, label]) => el("option", { value: v, selected: obj[key] === v }, label)));
 }
 function textIn(obj, key, attrs = {}) {
   return el("input", { type: "text", value: obj[key] ?? "", ...attrs, oninput: (e) => { obj[key] = e.target.value; touch(); } });
@@ -342,10 +373,10 @@ function secEntry(f) {
   return sec;
 }
 
-function rule(f, key, title, body) {
+function rule(f, key, title, body, onToggle = null) {
   const r = f.exits[key];
   const row = el("div", { class: `rule-row ${r.on ? "" : "off"}` },
-    el("input", { type: "checkbox", checked: r.on, onchange: (e) => { r.on = e.target.checked; row.classList.toggle("off", !r.on); touch(); } }),
+    el("input", { type: "checkbox", checked: r.on, onchange: (e) => { r.on = e.target.checked; row.classList.toggle("off", !r.on); touch(); if (onToggle) onToggle(); } }),
     el("span", { class: "t" }, title), el("div", { class: "body" }, ...body));
   return row;
 }
@@ -361,6 +392,12 @@ function secExits(f) {
     rule(f, "time", "Time", ["exit at", timeIn(x.time, "at"), "IST"]),
     rule(f, "spot", "Price level", ["exit if", textIn(x.spot, "symbol", { style: "width:130px", placeholder: "NIFTY" }), "goes above", numIn(x.spot, "above", { step: "0.05" }), "or below", numIn(x.spot, "below", { step: "0.05" })]),
     rule(f, "leg_sl", "Per-leg stop", ["exit a single leg if it loses", numIn(x.leg_sl, "pct", { min: "1", step: "5", class: "w60" }), "% of its entry premium (other legs keep running)"]),
+    rule(f, "compare", "Group A vs B", ["when group A's combined premium goes",
+      selIn(x.compare, "op", [["above", "above"], ["below", "below"]]), "group B's",
+      el("span", {}, "by more than"), numIn(x.compare, "margin", { min: "0", step: "0.5", class: "w60" }), "points, sell",
+      selIn(x.compare, "action", [["A", "group A"], ["B", "group B"], ["all", "all legs"]]),
+      el("div", { style: "flex-basis:100%; font-size:11px" }, "Combined premium = sum of each leg's price × lots. Selling one group keeps the algo running for the other."),
+    ], () => renderDetail()),
     rule(f, "expr", "Custom", [exprBox(x.expr, "expr")]));
 }
 
@@ -417,6 +454,12 @@ function paintLive(box, a) {
   if (a.trail_stop != null) meter.append(el("div", { class: "mk trail", style: `left:${pos(a.trail_stop)}`, title: "trailing stop" }));
   if (a.state !== "waiting") meter.append(el("div", { class: "mk", style: `left:${pos(a.pnl || 0)}`, title: "now" }));
   kids.push(meter);
+  const cv = a.compare_values;
+  if (x.compare.on && cv) {
+    const f2 = (v) => (v == null ? "-" : px(v));
+    kids.splice(5, 1, el("div", {}, el("div", { class: "k" }, "Group A vs B premium"),
+      el("div", { class: "v" }, el("span", { class: "grp gA" }, "A"), ` ${f2(cv.A)}  `, el("span", { class: "grp gB" }, "B"), ` ${f2(cv.B)}`)));
+  }
   const notes = [];
   if (a.state === "waiting") notes.push(entryText(a.entry));
   if (a.exit_reason && ["exiting", "done", "stopped"].includes(a.state)) notes.push(`Exit reason: ${a.exit_reason}`);

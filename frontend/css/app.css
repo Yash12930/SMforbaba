@@ -275,6 +275,10 @@ table.grid td.l, table.grid th.l { text-align: left; }
 .legs2 td, .legs2 th { padding: 5px 8px; }
 .ad-sec .legs2 select, .ad-sec .legs2 input { background: var(--panel-2); border: 1px solid var(--border); border-radius: 3px; padding: 2px 5px; font-family: var(--mono); font-size: 12px; }
 .ad-sec .legs2 input { width: 56px; text-align: right; }
+.grp { display: inline-block; min-width: 22px; text-align: center; border-radius: 3px; font-weight: 700; font-size: 11px; padding: 1px 4px; }
+.grp.gA { background: rgba(51,140,237,.18); color: #6fb0ff; }
+.grp.gB { background: rgba(231,102,36,.18); color: #f0975f; }
+select.grp { border: 1px solid var(--border); }
 .picker { margin-top: 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel-2); }
 .picker .ph { display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--border); }
 .picker .pl { max-height: 260px; overflow-y: auto; }
