@@ -1,0 +1,482 @@
+"""FastAPI app: REST + websocket API for the terminal, and the static frontend."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import config, watchlists
+from .greeks import greeks, implied_vol, years_to_expiry
+from .hub import Client, TickHub
+from .paper import PaperBroker
+from .providers import Provider, ProviderError, make_provider
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("terminal")
+
+hub = TickHub()
+data: Provider = make_provider(config.DATA_PROVIDER, hub)
+providers: dict[str, Provider] = {data.name: data}
+paper = PaperBroker(hub)
+if config.BROKER == "paper":
+    broker = paper
+elif config.BROKER == data.name:
+    broker = data
+else:
+    broker = make_provider(config.BROKER, hub)
+    providers[broker.name] = broker
+
+
+def _start_in_background(p: Provider) -> None:
+    threading.Thread(target=p.start, daemon=True, name=f"start-{p.name}").start()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(hub.run())
+    for p in providers.values():
+        _start_in_background(p)
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="NIFTY Terminal", lifespan=lifespan)
+
+
+def _require_ready() -> None:
+    if not data.ready:
+        raise HTTPException(503, f"{data.name}: {data.message}")
+
+
+def _inst(token: int):
+    inst = data.instruments.get(token)
+    if not inst:
+        raise HTTPException(404, f"unknown instrument {token}")
+    return inst
+
+
+def _ensure_quotes(tokens: list[int]) -> None:
+    """Subscribe, and REST-fill anything the feed hasn't ticked yet."""
+    data.subscribe(tokens)
+    missing = [t for t in tokens if t not in hub.latest]
+    if missing:
+        try:
+            data.quotes(missing)
+        except Exception as e:
+            log.warning("quote snapshot failed: %s", e)
+
+
+# -- status & auth ------------------------------------------------------------
+@app.get("/api/status")
+def status():
+    return {
+        "data": data.status(),
+        "broker": broker.status(),
+        "providers": {n: p.status() for n, p in providers.items()},
+        "live_orders": broker is not paper and config.ALLOW_LIVE_ORDERS,
+        "order_mode": "paper" if broker is paper else ("live" if config.ALLOW_LIVE_ORDERS else "live-locked"),
+        "underlying": config.UNDERLYING,
+    }
+
+
+@app.get("/api/auth/{name}/login")
+def auth_login(name: str):
+    p = providers.get(name)
+    if not p:
+        raise HTTPException(404, f"{name} is not configured as DATA_PROVIDER or BROKER")
+    try:
+        return RedirectResponse(p.login_url())
+    except ProviderError as e:
+        raise HTTPException(400, str(e))
+
+
+def _finish_login(name: str, request_token: Optional[str]):
+    p = providers.get(name)
+    if not p or not request_token:
+        raise HTTPException(400, "missing provider or request token")
+    try:
+        p.complete_login(request_token)
+    except Exception as e:
+        log.exception("login failed")
+        raise HTTPException(400, f"{name} login failed: {e}")
+    _start_in_background(p)
+    return RedirectResponse("/")
+
+
+@app.get("/api/auth/kite/callback")
+def kite_callback(request: Request):
+    return _finish_login("kite", request.query_params.get("request_token"))
+
+
+@app.get("/api/auth/arrow/callback")
+def arrow_callback(request: Request):
+    q = request.query_params
+    return _finish_login("arrow", q.get("request-token") or q.get("request_token") or q.get("token"))
+
+
+@app.post("/api/auth/arrow/auto")
+def arrow_auto_login():
+    p = providers.get("arrow")
+    if not p:
+        raise HTTPException(404, "arrow is not configured")
+    try:
+        p.auto_login()
+    except Exception as e:
+        raise HTTPException(400, f"auto-login failed: {e}")
+    _start_in_background(p)
+    return {"ok": True}
+
+
+# -- instruments & quotes -----------------------------------------------------
+@app.get("/api/search")
+def search(q: str, limit: int = 30):
+    _require_ready()
+    return [i.to_dict() for i in data.instruments.search(q, limit)]
+
+
+@app.get("/api/instrument/{token}")
+def instrument(token: int):
+    _require_ready()
+    return _inst(token).to_dict()
+
+
+@app.get("/api/spot")
+def spot(underlying: str = config.UNDERLYING):
+    _require_ready()
+    inst = data.instruments.spot(underlying)
+    if not inst:
+        raise HTTPException(404, f"no spot instrument for {underlying}")
+    vix = data.instruments.spot("INDIAVIX")
+    return {"spot": inst.to_dict(), "vix": vix.to_dict() if vix else None}
+
+
+@app.get("/api/quotes")
+def quotes(tokens: str):
+    _require_ready()
+    toks = [int(t) for t in tokens.split(",") if t.strip().isdigit()][:500]
+    _ensure_quotes(toks)
+    return {t: hub.latest.get(t) for t in toks}
+
+
+CANDLE_LOOKBACK = {"1m": 4, "5m": 20, "15m": 50, "1h": 150, "1D": 900}
+
+
+@app.get("/api/candles")
+def candles(token: int, interval: str = "5m"):
+    _require_ready()
+    if interval not in CANDLE_LOOKBACK:
+        raise HTTPException(400, f"interval must be one of {list(CANDLE_LOOKBACK)}")
+    inst = _inst(token)
+    end = datetime.now().astimezone()
+    try:
+        rows = data.candles(inst, interval, end - timedelta(days=CANDLE_LOOKBACK[interval]), end)
+    except Exception as e:
+        log.warning("candles failed: %s", e)
+        raise HTTPException(502, f"candles unavailable from {data.name}: {e}")
+    data.subscribe([token])
+    return {"instrument": inst.to_dict(), "interval": interval, "candles": rows}
+
+
+# -- option chain -------------------------------------------------------------
+@app.get("/api/underlyings")
+def underlyings():
+    _require_ready()
+    names = data.instruments.option_underlyings()
+    return sorted(names, key=lambda n: (n != config.UNDERLYING, n))
+
+
+@app.get("/api/expiries")
+def expiries(underlying: str = config.UNDERLYING):
+    _require_ready()
+    return [e.isoformat() for e in data.instruments.expiries(underlying)]
+
+
+def _leg(inst, spot: float, t: float) -> dict:
+    q = hub.latest.get(inst.token) or {}
+    ltp = q.get("ltp")
+    bid, ask = q.get("bid"), q.get("ask")
+    # price IV off the mid when the book is two-sided, else the last trade
+    ref = (bid + ask) / 2 if bid and ask and ask >= bid else ltp
+    is_call = inst.kind == "CE"
+    iv = implied_vol(ref, spot, inst.strike, t, config.RISK_FREE_RATE, is_call) if ref else None
+    g = greeks(spot, inst.strike, t, config.RISK_FREE_RATE, iv, is_call) if iv else {}
+    return {
+        "token": inst.token, "symbol": inst.symbol, "ltp": ltp, "change": q.get("change"),
+        "change_pct": q.get("change_pct"), "oi": q.get("oi"), "volume": q.get("volume"),
+        "bid": bid, "ask": ask, "iv": round(iv * 100, 2) if iv else None,
+        **{k: round(v, 4) for k, v in g.items()},
+    }
+
+
+@app.get("/api/optionchain")
+def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = None,
+                 strikes: int = config.OPTION_CHAIN_STRIKES):
+    _require_ready()
+    store = data.instruments
+    exps = store.expiries(underlying)
+    if not exps:
+        raise HTTPException(404, f"no options listed for {underlying}")
+    exp = date.fromisoformat(expiry) if expiry else exps[0]
+    chain = store.chain(underlying, exp)
+    if not chain:
+        raise HTTPException(404, f"no {underlying} options for {exp}")
+    spot_inst = store.spot(underlying)
+    futs = store.futures(underlying)
+    head = [x.token for x in [spot_inst, futs[0] if futs else None] if x]
+    _ensure_quotes(head)
+    spot = hub.ltp(spot_inst.token) if spot_inst else None
+    if not spot and futs:
+        spot = hub.ltp(futs[0].token)
+    if not spot:
+        raise HTTPException(503, f"no live price for {underlying} yet")
+
+    all_strikes = sorted(chain)
+    atm = min(all_strikes, key=lambda k: abs(k - spot))
+    i = all_strikes.index(atm)
+    window = all_strikes[max(0, i - strikes): i + strikes + 1]
+    legs = [chain[k][side] for k in window for side in ("CE", "PE") if side in chain[k]]
+    _ensure_quotes([leg.token for leg in legs])
+
+    t = years_to_expiry(exp)
+    rows, ce_oi, pe_oi = [], 0, 0
+    for k in window:
+        row = {"strike": k}
+        for side in ("CE", "PE"):
+            if side in chain[k]:
+                row[side.lower()] = _leg(chain[k][side], spot, t)
+        ce_oi += (row.get("ce") or {}).get("oi") or 0
+        pe_oi += (row.get("pe") or {}).get("oi") or 0
+        rows.append(row)
+
+    def pain(s: float) -> float:
+        return sum(((r.get("ce") or {}).get("oi") or 0) * max(s - r["strike"], 0) +
+                   ((r.get("pe") or {}).get("oi") or 0) * max(r["strike"] - s, 0) for r in rows)
+
+    atm_row = next(r for r in rows if r["strike"] == atm)
+    ivs = [x for x in ((atm_row.get("ce") or {}).get("iv"), (atm_row.get("pe") or {}).get("iv")) if x]
+    lot = next(iter(chain[atm].values())).lot_size
+    return {
+        "underlying": underlying, "expiry": exp.isoformat(), "expiries": [e.isoformat() for e in exps],
+        "spot": spot, "spot_token": spot_inst.token if spot_inst else None,
+        "future": {"token": futs[0].token, "symbol": futs[0].symbol, "ltp": hub.ltp(futs[0].token)} if futs else None,
+        "atm": atm, "lot_size": lot, "dte": round(t * 365, 2), "years": t, "rate": config.RISK_FREE_RATE,
+        "pcr": round(pe_oi / ce_oi, 3) if ce_oi else None,
+        "max_pain": min((r["strike"] for r in rows), key=pain) if ce_oi or pe_oi else None,
+        "atm_iv": round(sum(ivs) / len(ivs), 2) if ivs else None,
+        "rows": rows,
+    }
+
+
+# -- F&O list -----------------------------------------------------------------
+@app.get("/api/fno")
+def fno():
+    _require_ready()
+    return data.instruments.fno_underlyings()
+
+
+# -- watchlists ---------------------------------------------------------------
+def _resolve(w: dict) -> dict:
+    items = []
+    for k in w["keys"]:
+        inst = data.instruments.by_key.get(k) if data.ready else None
+        items.append({"key": k, "instrument": inst.to_dict() if inst else None})
+    return {"id": w["id"], "name": w["name"], "items": items}
+
+
+class NameIn(BaseModel):
+    name: str
+
+
+class ItemIn(BaseModel):
+    token: int
+
+
+@app.get("/api/watchlists")
+def get_watchlists():
+    return [_resolve(w) for w in watchlists.all_lists()]
+
+
+@app.post("/api/watchlists")
+def create_watchlist(body: NameIn):
+    return _resolve(watchlists.create(body.name))
+
+
+@app.patch("/api/watchlists/{list_id}")
+def rename_watchlist(list_id: str, body: NameIn):
+    try:
+        return _resolve(watchlists.rename(list_id, body.name))
+    except KeyError:
+        raise HTTPException(404, "watchlist not found")
+
+
+@app.delete("/api/watchlists/{list_id}")
+def delete_watchlist(list_id: str):
+    try:
+        watchlists.delete(list_id)
+    except KeyError:
+        raise HTTPException(404, "watchlist not found")
+    return {"ok": True}
+
+
+@app.post("/api/watchlists/{list_id}/items")
+def add_item(list_id: str, body: ItemIn):
+    _require_ready()
+    try:
+        return _resolve(watchlists.add_key(list_id, _inst(body.token).key))
+    except KeyError:
+        raise HTTPException(404, "watchlist not found")
+
+
+@app.delete("/api/watchlists/{list_id}/items")
+def remove_item(list_id: str, key: str):
+    try:
+        return _resolve(watchlists.remove_key(list_id, key))
+    except KeyError:
+        raise HTTPException(404, "watchlist not found")
+
+
+# -- orders -------------------------------------------------------------------
+class OrderIn(BaseModel):
+    token: int
+    side: str                   # BUY | SELL
+    qty: int                    # units (lots x lot size for F&O)
+    order_type: str = "MARKET"  # MARKET | LIMIT | SL | SL-M
+    price: float = 0
+    trigger_price: float = 0
+    product: str = "NRML"       # MIS | NRML | CNC
+
+
+class BasketIn(BaseModel):
+    orders: list[OrderIn]
+
+
+def _place(o: OrderIn) -> str:
+    _require_ready()
+    inst = _inst(o.token)
+    side, otype, product = o.side.upper(), o.order_type.upper(), o.product.upper()
+    if inst.kind == "IDX":
+        raise HTTPException(400, "indices are not tradable; trade the future or options")
+    if side not in ("BUY", "SELL"):
+        raise HTTPException(400, "side must be BUY or SELL")
+    if otype not in ("MARKET", "LIMIT", "SL", "SL-M"):
+        raise HTTPException(400, "order_type must be MARKET, LIMIT, SL or SL-M")
+    if o.qty <= 0 or o.qty % inst.lot_size:
+        raise HTTPException(400, f"quantity must be a positive multiple of the lot size ({inst.lot_size})")
+    if otype in ("LIMIT", "SL") and o.price <= 0:
+        raise HTTPException(400, "limit price required")
+    if otype in ("SL", "SL-M") and o.trigger_price <= 0:
+        raise HTTPException(400, "trigger price required")
+    if product == "CNC" and inst.exchange != "NSE":
+        product = "NRML"
+    if product == "NRML" and inst.exchange == "NSE":
+        product = "CNC"
+
+    if broker is paper:
+        data.subscribe([inst.token])
+        target = inst
+    else:
+        if not config.ALLOW_LIVE_ORDERS:
+            raise HTTPException(403, "Live orders are locked. Set ALLOW_LIVE_ORDERS=true in .env to send real orders.")
+        if not broker.is_authenticated():
+            raise HTTPException(401, f"log in to {broker.name} first")
+        target = inst if broker is data else broker.instruments.by_key.get(inst.key)
+        if not target:
+            raise HTTPException(400, f"{inst.symbol} not found in {broker.name}'s instrument list")
+    try:
+        oid = broker.place_order(target, side, o.qty, otype, o.price, o.trigger_price, product)
+    except ProviderError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        log.exception("order failed")
+        raise HTTPException(502, f"{broker.name} rejected the order: {e}")
+    hub.event({"type": "orders"})
+    return oid
+
+
+@app.post("/api/orders")
+def place_order(o: OrderIn):
+    return {"order_id": _place(o)}
+
+
+@app.post("/api/orders/basket")
+def place_basket(b: BasketIn):
+    # buys first, so hedges are in place before short legs (better margin, less naked risk)
+    results = []
+    for o in sorted(b.orders, key=lambda x: x.side.upper() != "BUY"):
+        try:
+            results.append({"token": o.token, "ok": True, "order_id": _place(o)})
+        except HTTPException as e:
+            results.append({"token": o.token, "ok": False, "error": e.detail})
+    return {"results": results}
+
+
+@app.get("/api/orders")
+def get_orders():
+    try:
+        return broker.orders()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.delete("/api/orders/{order_id}")
+def cancel_order(order_id: str):
+    try:
+        broker.cancel_order(order_id)
+    except ProviderError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    hub.event({"type": "orders"})
+    return {"ok": True}
+
+
+@app.get("/api/positions")
+def get_positions():
+    if broker is paper and data.ready:
+        data.subscribe(paper.open_tokens())
+    try:
+        return broker.positions()
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/paper/reset")
+def paper_reset():
+    paper.reset()
+    return {"ok": True}
+
+
+# -- websocket ----------------------------------------------------------------
+@app.websocket("/ws")
+async def ws_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    client = Client(websocket)
+    hub.clients.add(client)
+    try:
+        while True:
+            msg = json.loads(await websocket.receive_text())
+            toks = [int(t) for t in msg.get("tokens", []) if str(t).isdigit()]
+            if msg.get("op") == "subscribe" and toks:
+                client.tokens.update(toks)
+                await asyncio.to_thread(data.subscribe, toks)
+                snap = [hub.latest[t] for t in toks if t in hub.latest]
+                if snap:
+                    await websocket.send_text(json.dumps({"type": "ticks", "data": snap}))
+            elif msg.get("op") == "unsubscribe":
+                client.tokens.difference_update(toks)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        hub.clients.discard(client)
+
+
+app.mount("/", StaticFiles(directory=config.FRONTEND_DIR, html=True), name="frontend")

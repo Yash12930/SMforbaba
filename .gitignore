@@ -1,0 +1,18 @@
+# virtualenv
+.venv/
+venv/
+
+# secrets and local state (API keys, access tokens, paper orders, watchlists)
+.env
+data/
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

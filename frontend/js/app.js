@@ -1,0 +1,110 @@
+// Bootstrap: status/login banner, header tickers, tabs, and module init once the feed is ready.
+import { api, Feed } from "./api.js";
+import { px, pct, cls, el } from "./fmt.js";
+import { initChart } from "./chart.js";
+import { initWatchlists } from "./watchlist.js";
+import { initChain, setChainActive } from "./chain.js";
+import { initStrategy } from "./strategy.js";
+import { initOrders, setOrderMode, refreshAll } from "./orders.js";
+
+let started = false;
+let status = null;
+
+function setBadge(id, text, kind) {
+  const b = document.getElementById(id);
+  b.className = `badge ${kind}`;
+  b.querySelector(".txt").textContent = text;
+}
+
+function renderStatus(s) {
+  status = s;
+  const d = s.data;
+  setBadge("hdr-feed", `${d.name.toUpperCase()} · ${d.ready ? (Feed.connected ? "LIVE" : "RECONNECTING") : d.message}`,
+    d.ready && Feed.connected ? "live" : d.ready ? "warn" : "bad");
+
+  const mode = document.getElementById("hdr-mode");
+  if (s.order_mode === "paper") { mode.className = "badge paper"; mode.textContent = "PAPER TRADING"; }
+  else if (s.order_mode === "live") { mode.className = "badge real"; mode.textContent = `LIVE ORDERS · ${s.broker.name.toUpperCase()}`; }
+  else { mode.className = "badge paper"; mode.textContent = `${s.broker.name.toUpperCase()} · LIVE LOCKED`; }
+
+  // banner: anything that needs the user's attention (login, misconfig)
+  const banner = document.getElementById("banner");
+  const needs = Object.values(s.providers).filter((p) => !p.ready);
+  if (!needs.length) { banner.classList.add("hidden"); return; }
+  banner.classList.remove("hidden");
+  banner.replaceChildren(...needs.flatMap((p) => {
+    const parts = [el("span", {}, `${p.name.toUpperCase()}: ${p.message}`)];
+    if (p.login_url) parts.push(el("a", { class: "btn small primary", href: p.login_url }, `Log in to ${p.name}`));
+    if (p.name === "arrow" && !p.authenticated) {
+      parts.push(el("button", { class: "btn small", onclick: autoLogin }, "Arrow TOTP auto-login"));
+    }
+    return parts;
+  }));
+}
+
+async function autoLogin() {
+  try { await api("/api/auth/arrow/auto", { method: "POST" }); } catch (e) { alert(e.message); }
+  poll();
+}
+
+async function poll() {
+  try {
+    const s = await api("/api/status");
+    renderStatus(s);
+    if (s.data.ready && !started) {
+      started = true;
+      await start(s);
+    }
+  } catch (e) {
+    setBadge("hdr-feed", "SERVER OFFLINE", "bad");
+  }
+}
+
+async function start(s) {
+  setOrderMode(s);
+  const spot = await api(`/api/spot?underlying=${encodeURIComponent(s.underlying)}`);
+  const nifty = spot.spot, vix = spot.vix;
+  const hdr = [[nifty, "hdr-nifty"], [vix, "hdr-vix"]].filter(([i]) => i);
+  Feed.subscribe(hdr.map(([i]) => i.token));
+  Feed.onTicks((batch) => {
+    for (const [inst, id] of hdr) {
+      const t = batch.find((x) => x.token === inst.token);
+      if (!t) continue;
+      document.getElementById(id).textContent = px(t.ltp);
+      const c = document.getElementById(`${id}-chg`);
+      c.textContent = `${t.change != null ? (t.change >= 0 ? "+" : "") + t.change.toFixed(2) : ""} ${pct(t.change_pct)}`;
+      c.className = `chg num ${cls(t.change)}`;
+    }
+  });
+  try {
+    Feed.seed(await api(`/api/quotes?tokens=${hdr.map(([i]) => i.token).join(",")}`));
+  } catch { /* websocket will fill in */ }
+
+  initChart(nifty);
+  initOrders();
+  await initWatchlists();
+  await initChain();
+  await initStrategy();
+}
+
+function initTabs() {
+  document.querySelectorAll("#main-tabs .tab").forEach((t) => t.addEventListener("click", () => {
+    document.querySelectorAll("#main-tabs .tab").forEach((x) => x.classList.toggle("active", x === t));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${t.dataset.view}`));
+    setChainActive(t.dataset.view === "chain");
+    if (t.dataset.view === "orders" && started) refreshAll();
+    if (t.dataset.view === "strategy") window.dispatchEvent(new Event("resize"));
+  }));
+}
+
+function clock() {
+  const now = new Date();
+  document.getElementById("hdr-clock").textContent = now.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false }) + " IST";
+}
+
+initTabs();
+clock();
+setInterval(clock, 1000);
+Feed.onEvent((ev) => { if (ev.type === "feed" && status) renderStatus(status); });
+poll();
+setInterval(poll, 4000);

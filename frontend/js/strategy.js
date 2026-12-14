@@ -1,0 +1,488 @@
+// Option strategy builder: legs, templates, payoff (expiry + target date), net Greeks, POP, basket orders.
+import { api, Feed, on } from "./api.js";
+import { px, money, signed, el, expiryLabel, toast, fixed } from "./fmt.js";
+import * as BS from "./bs.js";
+import { fetchChain, getChain } from "./chain.js";
+
+const COL_EXPIRY = "#338ced", COL_TARGET = "#e76624", COL_PROFIT = "rgba(31,185,74,.14)", COL_LOSS = "rgba(235,98,99,.14)";
+
+const st = {
+  underlying: "NIFTY",
+  chains: new Map(),  // expiry -> chain payload
+  expiry: null,
+  legs: [],           // {id, on, side, kind: CE|PE|FUT, expiry, strike, lots, entry, token, symbol, iv}
+  days: 0, ivShift: 0, range: 6,
+  curve: null,
+};
+let nextId = 1;
+
+const TEMPLATES = {
+  "Long Call": [["BUY", "CE", 0]],
+  "Long Put": [["BUY", "PE", 0]],
+  "Bull Call Spread": [["BUY", "CE", 0], ["SELL", "CE", 2]],
+  "Bear Put Spread": [["BUY", "PE", 0], ["SELL", "PE", -2]],
+  "Bull Put Spread": [["SELL", "PE", 0], ["BUY", "PE", -2]],
+  "Bear Call Spread": [["SELL", "CE", 0], ["BUY", "CE", 2]],
+  "Long Straddle": [["BUY", "CE", 0], ["BUY", "PE", 0]],
+  "Short Straddle": [["SELL", "CE", 0], ["SELL", "PE", 0]],
+  "Long Strangle": [["BUY", "CE", 3], ["BUY", "PE", -3]],
+  "Short Strangle": [["SELL", "CE", 3], ["SELL", "PE", -3]],
+  "Iron Condor": [["SELL", "CE", 3], ["BUY", "CE", 6], ["SELL", "PE", -3], ["BUY", "PE", -6]],
+  "Iron Butterfly": [["SELL", "CE", 0], ["SELL", "PE", 0], ["BUY", "CE", 5], ["BUY", "PE", -5]],
+  "Call Ratio Spread": [["BUY", "CE", 0], ["SELL", "CE", 3, 2]],
+  "Jade Lizard": [["SELL", "PE", -3], ["SELL", "CE", 3], ["BUY", "CE", 6]],
+};
+
+// ---------- data ----------
+async function chainFor(expiry) {
+  if (st.chains.has(expiry)) return st.chains.get(expiry);
+  const c = await fetchChain(st.underlying, expiry);
+  st.chains.set(c.expiry, c);
+  return c;
+}
+
+function spot() {
+  const c = st.chains.get(st.expiry) || getChain();
+  if (!c) return null;
+  const t = c.spot_token != null ? Feed.get(c.spot_token) : null;
+  return t ? t.ltp : c.spot;
+}
+
+function legFromChain(chain, kind, strike) {
+  const row = chain.rows.find((r) => r.strike === strike);
+  return row ? row[kind.toLowerCase()] : null;
+}
+
+function makeLeg(chain, side, kind, strike, lots = 1) {
+  if (kind === "FUT") {
+    const f = chain.future;
+    if (!f) return null;
+    const t = Feed.get(f.token);
+    return { id: nextId++, on: true, side, kind, expiry: chain.expiry, strike: null, lots, entry: t ? t.ltp : f.ltp, token: f.token, symbol: f.symbol, iv: null };
+  }
+  const q = legFromChain(chain, kind, strike);
+  if (!q) return null;
+  return {
+    id: nextId++, on: true, side, kind, expiry: chain.expiry, strike, lots,
+    entry: q.ltp ?? 0, token: q.token, symbol: q.symbol, iv: q.iv ? q.iv / 100 : (chain.atm_iv || 15) / 100,
+  };
+}
+
+function lotSize() {
+  const c = st.chains.get(st.expiry) || getChain();
+  return c ? c.lot_size : 1;
+}
+
+// refresh live prices / IVs of legs from the latest chain snapshots
+function refreshLegQuotes() {
+  for (const l of st.legs) {
+    const c = st.chains.get(l.expiry);
+    if (!c || l.kind === "FUT") continue;
+    const q = legFromChain(c, l.kind, l.strike);
+    if (q) { l.ltp = q.ltp; if (q.iv) l.liveIv = q.iv / 100; }
+  }
+}
+
+// ---------- maths ----------
+function legValue(l, S, atMs, ivShift, r) {
+  if (l.kind === "FUT") return S;
+  const T = BS.yearsTo(l.expiry, atMs);
+  const iv = Math.max((l.liveIv || l.iv || 0.15) * (1 + ivShift / 100), 0.001);
+  return BS.price(S, l.strike, T, r, iv, l.kind === "CE");
+}
+
+function pnlAt(S, atMs, ivShift, r) {
+  let total = 0;
+  for (const l of st.legs) {
+    if (!l.on) continue;
+    const qty = l.lots * lotSize() * (l.side === "BUY" ? 1 : -1);
+    total += qty * (legValue(l, S, atMs, ivShift, r) - l.entry);
+  }
+  return total;
+}
+
+function analyse() {
+  const S0 = spot();
+  const legs = st.legs.filter((l) => l.on);
+  if (!S0 || !legs.length) return null;
+  const c = st.chains.get(st.expiry) || getChain();
+  const r = c ? c.rate : 0.065;
+  const firstExp = legs.map((l) => l.expiry).sort()[0];
+  const expMs = BS.expiryTime(firstExp);
+  const nowMs = Date.now();
+  const targetMs = Math.min(nowMs + st.days * 86400000, expMs);
+
+  const lo = S0 * (1 - st.range / 100), hi = S0 * (1 + st.range / 100);
+  const N = 400, xs = [], yExp = [], yT = [];
+  for (let i = 0; i <= N; i++) {
+    const S = lo + ((hi - lo) * i) / N;
+    xs.push(S);
+    yExp.push(pnlAt(S, expMs, 0, r));
+    yT.push(pnlAt(S, targetMs, st.ivShift, r));
+  }
+
+  // max profit / loss on a wide grid; slope at the far right tells if it's unbounded
+  const W = [];
+  for (let i = 0; i <= 2000; i++) W.push((S0 * 3 * i) / 2000);
+  const wv = W.map((S) => pnlAt(S, expMs, 0, r));
+  const slope = wv[2000] - wv[1999];
+  let maxP = Math.max(...wv), maxL = Math.min(...wv);
+  if (slope > 1e-6) maxP = Infinity;
+  if (slope < -1e-6) maxL = -Infinity;
+
+  // breakevens + probability of profit (lognormal, ATM IV, to the first expiry)
+  const bes = [];
+  for (let i = 1; i < W.length; i++) {
+    const a = wv[i - 1], b = wv[i];
+    if ((a < 0 && b >= 0) || (a >= 0 && b < 0)) bes.push(W[i - 1] + ((W[i] - W[i - 1]) * (0 - a)) / (b - a));
+  }
+  const sigma = (c && c.atm_iv ? c.atm_iv : 15) / 100;
+  const T = BS.yearsTo(firstExp, nowMs);
+  let pop = 0;
+  for (let i = 1; i < W.length; i++) {
+    const mid = (wv[i - 1] + wv[i]) / 2;
+    if (mid > 0) pop += BS.probBetween(S0, W[i - 1], i === W.length - 1 ? Infinity : W[i], T, r, sigma);
+  }
+
+  // net premium and Greeks
+  let premium = 0;
+  const g = { delta: 0, gamma: 0, theta: 0, vega: 0 };
+  for (const l of legs) {
+    const qty = l.lots * lotSize() * (l.side === "BUY" ? 1 : -1);
+    if (l.kind === "FUT") { g.delta += qty; continue; }
+    premium -= qty * l.entry;
+    const gg = BS.greeks(S0, l.strike, BS.yearsTo(l.expiry, nowMs), r, l.liveIv || l.iv || 0.15, l.kind === "CE");
+    for (const k in g) g[k] += qty * gg[k];
+  }
+  return { S0, xs, yExp, yT, maxP, maxL, bes, pop, premium, g, firstExp, targetMs, nowPnl: pnlAt(S0, nowMs, 0, r) };
+}
+
+// ---------- UI ----------
+export async function initStrategy() {
+  const tpl = document.getElementById("st-templates");
+  tpl.replaceChildren(...Object.keys(TEMPLATES).map((name) => el("button", { class: "btn", onclick: () => applyTemplate(name) }, name)));
+
+  document.getElementById("st-expiry").addEventListener("change", async (e) => { st.expiry = e.target.value; await chainFor(st.expiry); renderAll(); });
+  document.getElementById("st-add-ce").addEventListener("click", () => addAtm("CE"));
+  document.getElementById("st-add-pe").addEventListener("click", () => addAtm("PE"));
+  document.getElementById("st-add-fut").addEventListener("click", () => addAtm("FUT"));
+  document.getElementById("st-clear").addEventListener("click", () => { st.legs = []; renderAll(); });
+  document.getElementById("st-place").addEventListener("click", placeBasket);
+
+  const bind = (id, key, fmt) => {
+    const n = document.getElementById(id), v = document.getElementById(`${id}-v`);
+    n.addEventListener("input", () => { st[key] = Number(n.value); v.textContent = fmt(st[key]); draw(); });
+  };
+  bind("st-days", "days", (d) => `T+${d}`);
+  bind("st-ivshift", "ivShift", (d) => `${d >= 0 ? "+" : ""}${d}%`);
+  bind("st-range", "range", (d) => `±${d}%`);
+
+  document.getElementById("st-legend").replaceChildren(
+    el("span", {}, el("i", { style: `background:${COL_EXPIRY}` }), "At expiry"),
+    el("span", { id: "st-legend-t" }, el("i", { style: `background:${COL_TARGET}` }), "Target date (T+0)"),
+    el("span", {}, el("i", { style: "background:#fbb315" }), "Spot"),
+  );
+
+  on("chain", (c) => {
+    if (c.underlying !== st.underlying) return;
+    st.chains.set(c.expiry, c);
+    if (!st.expiry) { st.expiry = c.expiry; fillExpiries(c); renderAll(); }
+    refreshLegQuotes();
+    if (document.getElementById("view-strategy").classList.contains("active")) renderAll(false);
+  });
+  on("strategy:add", async ({ side, kind, strike, expiry, chain }) => {
+    st.chains.set(expiry, chain);
+    if (!st.expiry) { st.expiry = expiry; fillExpiries(chain); }
+    const leg = makeLeg(chain, side, kind, strike);
+    if (leg) st.legs.push(leg);
+    renderAll();
+  });
+
+  const canvas = document.getElementById("payoff");
+  new ResizeObserver(() => draw()).observe(canvas.parentElement);
+  canvas.addEventListener("mousemove", hover);
+  canvas.addEventListener("mouseleave", () => { document.getElementById("payoff-tip").classList.add("hidden"); draw(); });
+
+  try {
+    const c = await chainFor(null);
+    st.expiry = c.expiry;
+    fillExpiries(c);
+  } catch (e) { /* chain not ready yet; the chain event will fill it in */ }
+  renderAll();
+  // keep leg quotes fresh while this tab is open
+  setInterval(async () => {
+    if (!document.getElementById("view-strategy").classList.contains("active")) return;
+    const exps = [...new Set(st.legs.map((l) => l.expiry).concat(st.expiry ? [st.expiry] : []))];
+    for (const e of exps) {
+      try { st.chains.set(e, await fetchChain(st.underlying, e)); } catch { /* keep the stale copy */ }
+    }
+    refreshLegQuotes();
+    renderAll(false);
+  }, 3000);
+}
+
+function fillExpiries(c) {
+  const sel = document.getElementById("st-expiry");
+  sel.replaceChildren(...c.expiries.map((e) => el("option", { value: e, selected: e === st.expiry }, expiryLabel(e))));
+  const days = Math.max(0, Math.floor(BS.yearsTo(c.expiries[0]) * 365));
+  const d = document.getElementById("st-days");
+  d.max = String(days);
+}
+
+async function applyTemplate(name) {
+  try {
+    const c = await chainFor(st.expiry);
+    const strikes = c.rows.map((r) => r.strike);
+    const ai = strikes.indexOf(c.atm);
+    st.legs = [];
+    for (const [side, kind, off, lots = 1] of TEMPLATES[name]) {
+      const k = strikes[Math.min(Math.max(ai + off, 0), strikes.length - 1)];
+      const leg = makeLeg(c, side, kind, k, lots);
+      if (leg) st.legs.push(leg);
+    }
+    renderAll();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function addAtm(kind) {
+  try {
+    const c = await chainFor(st.expiry);
+    const leg = makeLeg(c, "BUY", kind, c.atm);
+    if (leg) st.legs.push(leg); else toast("No future listed for this underlying", "err");
+    renderAll();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+function renderAll(rebuildLegs = true) {
+  const S = spot();
+  document.getElementById("st-spot").textContent = px(S);
+  document.getElementById("st-lot").textContent = lotSize();
+  if (rebuildLegs) renderLegs(); else updateLegLtps();
+  draw();
+}
+
+function renderLegs() {
+  const tbl = document.getElementById("st-legs");
+  const head = el("tr", {}, ...["", "Side", "Type", "Expiry", "Strike", "Lots", "Entry", "LTP", "IV", ""].map((h, i) => el("th", { class: i <= 4 ? "l" : "" }, h)));
+  if (!st.legs.length) {
+    tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: 10, style: "padding:14px" }, "Pick a template, add legs, or use “Add to strategy” on the option chain.")));
+    return;
+  }
+  tbl.replaceChildren(head, ...st.legs.map((l) => {
+    const c = st.chains.get(l.expiry);
+    const strikeSel = l.kind === "FUT" ? el("span", { class: "muted" }, "-") :
+      el("select", { onchange: (e) => changeStrike(l, Number(e.target.value)) },
+        ...(c ? c.rows.map((r) => el("option", { value: r.strike, selected: r.strike === l.strike }, r.strike)) : []));
+    const expSel = el("select", { onchange: (e) => changeExpiry(l, e.target.value) },
+      ...((c || st.chains.get(st.expiry))?.expiries || [l.expiry]).map((e) => el("option", { value: e, selected: e === l.expiry }, expiryLabel(e))));
+    const kindSel = el("select", { onchange: (e) => changeKind(l, e.target.value) }, ...["CE", "PE", "FUT"].map((k) => el("option", { value: k, selected: k === l.kind }, k)));
+    const lots = el("input", { class: "lots num", type: "number", min: "1", value: l.lots, oninput: (e) => { l.lots = Math.max(1, Number(e.target.value) || 1); draw(); } });
+    const entry = el("input", { class: "n num", type: "number", step: "0.05", value: fixed(l.entry, 2), oninput: (e) => { l.entry = Number(e.target.value) || 0; draw(); } });
+    return el("tr", { class: l.on ? "" : "off", dataset: { id: l.id } },
+      el("td", { class: "l" }, el("input", { type: "checkbox", checked: l.on, onchange: (e) => { l.on = e.target.checked; renderAll(); } })),
+      el("td", { class: "l" }, el("button", { class: `pill ${l.side}`, onclick: () => { l.side = l.side === "BUY" ? "SELL" : "BUY"; renderAll(); } }, l.side === "BUY" ? "B" : "S")),
+      el("td", { class: "l" }, kindSel),
+      el("td", { class: "l" }, expSel),
+      el("td", { class: "l" }, strikeSel),
+      el("td", {}, lots), el("td", {}, entry),
+      el("td", { class: "num ltp" }, px(l.ltp ?? l.entry)),
+      el("td", { class: "num iv" }, l.kind === "FUT" ? "-" : fixed((l.liveIv || l.iv) * 100, 1)),
+      el("td", {}, el("button", { class: "act", title: "Remove", onclick: () => { st.legs = st.legs.filter((x) => x !== l); renderAll(); } }, "×")));
+  }));
+}
+
+function updateLegLtps() {
+  for (const l of st.legs) {
+    const tr = document.querySelector(`#st-legs tr[data-id="${l.id}"]`);
+    if (!tr) continue;
+    const ltp = l.kind === "FUT" ? Feed.get(l.token)?.ltp : l.ltp;
+    tr.querySelector(".ltp").textContent = px(ltp ?? l.entry);
+    if (l.kind !== "FUT") tr.querySelector(".iv").textContent = fixed((l.liveIv || l.iv) * 100, 1);
+  }
+}
+
+async function replaceLeg(l, kind, expiry, strike) {
+  try {
+    const c = await chainFor(expiry);
+    const k = kind === "FUT" ? null : (c.rows.find((r) => r.strike === strike) ? strike : c.atm);
+    const n = makeLeg(c, l.side, kind, k, l.lots);
+    if (!n) { toast("Not available", "err"); return; }
+    n.on = l.on;
+    st.legs = st.legs.map((x) => (x === l ? n : x));
+    renderAll();
+  } catch (e) { toast(e.message, "err"); }
+}
+const changeStrike = (l, k) => replaceLeg(l, l.kind, l.expiry, k);
+const changeExpiry = (l, e) => replaceLeg(l, l.kind, e, l.strike);
+const changeKind = (l, k) => replaceLeg(l, k, l.expiry, l.strike ?? (st.chains.get(l.expiry) || {}).atm);
+
+function sumCard(k, v, c = "") {
+  return el("div", {}, el("div", { class: "k" }, k), el("div", { class: `v num ${c}` }, v));
+}
+
+function renderSummary(a) {
+  const box = document.getElementById("st-summary");
+  const gbox = document.getElementById("st-greeks");
+  if (!a) {
+    box.replaceChildren(el("div", { class: "muted" }, "Add legs to see the payoff."));
+    gbox.replaceChildren();
+    return;
+  }
+  const be = a.bes.length ? a.bes.map((b) => Math.round(b)).join(" / ") : "None";
+  box.replaceChildren(
+    sumCard(a.premium >= 0 ? "Net credit" : "Net debit", money(Math.abs(a.premium)), a.premium >= 0 ? "up" : "down"),
+    sumCard("Max profit", a.maxP === Infinity ? "Unlimited" : money(a.maxP), "up"),
+    sumCard("Max loss", a.maxL === -Infinity ? "Unlimited" : money(a.maxL), "down"),
+    sumCard("Breakeven(s)", be),
+    sumCard("Prob. of profit", `${(a.pop * 100).toFixed(1)}%`),
+    sumCard("P&L now (at entry)", signed(a.nowPnl, 0), a.nowPnl >= 0 ? "up" : "down"),
+  );
+  gbox.replaceChildren(
+    sumCard("Delta", fixed(a.g.delta, 1)),
+    sumCard("Gamma", fixed(a.g.gamma, 3)),
+    sumCard("Theta / day", money(a.g.theta), a.g.theta >= 0 ? "up" : "down"),
+    sumCard("Vega / 1%", money(a.g.vega)),
+    sumCard("Expiry", expiryLabel(a.firstExp)),
+    sumCard("Target", new Date(a.targetMs).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })),
+  );
+}
+
+// ---------- payoff chart (canvas) ----------
+const PAD = { l: 70, r: 18, t: 16, b: 34 };
+
+function draw(hoverX = null) {
+  const a = analyse();
+  st.curve = a;
+  renderSummary(a);
+  document.getElementById("st-legend-t").lastChild.textContent = `Target date (T+${st.days})`;
+  const canvas = document.getElementById("payoff");
+  const box = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, box.width * dpr);
+  canvas.height = Math.max(1, box.height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const W = box.width, H = box.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.font = "11px Segoe UI, system-ui";
+  if (!a) {
+    ctx.fillStyle = "#8d95a1";
+    ctx.textAlign = "center";
+    ctx.fillText("No legs", W / 2, H / 2);
+    return;
+  }
+  const ys = a.yExp.concat(a.yT);
+  let yMin = Math.min(0, ...ys), yMax = Math.max(0, ...ys);
+  const padY = (yMax - yMin) * 0.08 || 1000;
+  yMin -= padY; yMax += padY;
+  const x0 = a.xs[0], x1 = a.xs[a.xs.length - 1];
+  const X = (v) => PAD.l + ((v - x0) / (x1 - x0)) * (W - PAD.l - PAD.r);
+  const Y = (v) => PAD.t + ((yMax - v) / (yMax - yMin)) * (H - PAD.t - PAD.b);
+  a.X = X; a.Y = Y; a.W = W; a.H = H;
+
+  // grid + y ticks
+  ctx.strokeStyle = "#1c2027"; ctx.fillStyle = "#8d95a1"; ctx.lineWidth = 1; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (const v of niceTicks(yMin, yMax, 6)) {
+    ctx.beginPath(); ctx.moveTo(PAD.l, Y(v)); ctx.lineTo(W - PAD.r, Y(v)); ctx.stroke();
+    ctx.fillText(compactMoney(v), PAD.l - 8, Y(v));
+  }
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  for (const v of niceTicks(x0, x1, 8)) {
+    ctx.beginPath(); ctx.moveTo(X(v), PAD.t); ctx.lineTo(X(v), H - PAD.b); ctx.stroke();
+    ctx.fillText(Math.round(v), X(v), H - PAD.b + 8);
+  }
+
+  // profit / loss fill under the expiry curve
+  const zero = Y(0);
+  const area = new Path2D();
+  a.xs.forEach((x, i) => (i ? area.lineTo(X(x), Y(a.yExp[i])) : area.moveTo(X(x), Y(a.yExp[i]))));
+  area.lineTo(X(x1), zero); area.lineTo(X(x0), zero); area.closePath();
+  for (const [top, bottom, color] of [[PAD.t, zero, COL_PROFIT], [zero, H - PAD.b, COL_LOSS]]) {
+    ctx.save();
+    ctx.beginPath(); ctx.rect(PAD.l, top, W - PAD.l - PAD.r, bottom - top); ctx.clip();
+    ctx.fillStyle = color; ctx.fill(area);
+    ctx.restore();
+  }
+  ctx.strokeStyle = "#5d6570"; ctx.beginPath(); ctx.moveTo(PAD.l, zero); ctx.lineTo(W - PAD.r, zero); ctx.stroke();
+
+  const line = (ysArr, color, dash = []) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.setLineDash(dash); ctx.beginPath();
+    a.xs.forEach((x, i) => (i ? ctx.lineTo(X(x), Y(ysArr[i])) : ctx.moveTo(X(x), Y(ysArr[i]))));
+    ctx.stroke(); ctx.setLineDash([]);
+  };
+  line(a.yT, COL_TARGET);
+  line(a.yExp, COL_EXPIRY);
+
+  // spot + breakevens
+  ctx.strokeStyle = "#fbb315"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(X(a.S0), PAD.t); ctx.lineTo(X(a.S0), H - PAD.b); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = "#fbb315"; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+  ctx.fillText(`Spot ${Math.round(a.S0)}`, X(a.S0), PAD.t + 12);
+  ctx.fillStyle = "#e6e8eb";
+  for (const b of a.bes) if (b >= x0 && b <= x1) {
+    ctx.beginPath(); ctx.arc(X(b), zero, 4, 0, Math.PI * 2); ctx.fill();
+  }
+
+  if (hoverX != null) {
+    ctx.strokeStyle = "#8d95a1"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(hoverX, PAD.t); ctx.lineTo(hoverX, H - PAD.b); ctx.stroke();
+  }
+}
+
+function hover(e) {
+  const a = st.curve;
+  const tip = document.getElementById("payoff-tip");
+  if (!a || !a.X) return;
+  const rect = e.target.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  if (mx < PAD.l || mx > a.W - PAD.r) { tip.classList.add("hidden"); return; }
+  const x0 = a.xs[0], x1 = a.xs[a.xs.length - 1];
+  const S = x0 + ((mx - PAD.l) / (a.W - PAD.l - PAD.r)) * (x1 - x0);
+  const i = Math.round(((S - x0) / (x1 - x0)) * (a.xs.length - 1));
+  draw(mx);
+  const ex = a.yExp[i], tt = a.yT[i];
+  tip.innerHTML = `<div class="num"><b>${Math.round(a.xs[i])}</b> <span class="muted">(${((a.xs[i] / a.S0 - 1) * 100).toFixed(2)}%)</span></div>` +
+    `<div class="num"><span style="color:${COL_EXPIRY}">■</span> Expiry <b class="${ex >= 0 ? "up" : "down"}">${signed(ex, 0)}</b></div>` +
+    `<div class="num"><span style="color:${COL_TARGET}">■</span> T+${st.days} <b class="${tt >= 0 ? "up" : "down"}">${signed(tt, 0)}</b></div>`;
+  tip.classList.remove("hidden");
+  const tx = mx + 14 + 170 > a.W ? mx - 180 : mx + 14;
+  tip.style.left = `${tx}px`;
+  tip.style.top = `${Math.max(PAD.t, a.Y(ex) - 30)}px`;
+}
+
+function niceTicks(lo, hi, n) {
+  const span = hi - lo;
+  if (span <= 0) return [lo];
+  const step0 = span / n;
+  const mag = 10 ** Math.floor(Math.log10(step0));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= step0) || step0;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) out.push(+v.toFixed(6));
+  return out;
+}
+
+function compactMoney(v) {
+  const a = Math.abs(v);
+  const s = a >= 1e7 ? `${(v / 1e7).toFixed(1)}Cr` : a >= 1e5 ? `${(v / 1e5).toFixed(1)}L` : a >= 1e3 ? `${(v / 1e3).toFixed(0)}K` : `${Math.round(v)}`;
+  return `₹${s}`;
+}
+
+// ---------- orders ----------
+async function placeBasket() {
+  const legs = st.legs.filter((l) => l.on);
+  if (!legs.length) { toast("No legs to place", "err"); return; }
+  const product = document.getElementById("st-product").value;
+  const otype = document.getElementById("st-otype").value;
+  const lines = legs.map((l) => `${l.side} ${l.lots} x ${l.symbol}${otype === "LIMIT" ? ` @ ${fixed(l.entry)}` : " @ MKT"}`).join("\n");
+  if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}`)) return;
+  const orders = legs.map((l) => ({
+    token: l.token, side: l.side, qty: l.lots * lotSize(), order_type: otype,
+    price: otype === "LIMIT" ? Number(l.entry) : 0, product,
+  }));
+  try {
+    const res = await api("/api/orders/basket", { method: "POST", body: { orders } });
+    const bad = res.results.filter((r) => !r.ok);
+    if (bad.length) toast(`${bad.length} leg(s) failed: ${bad.map((b) => b.error).join("; ")}`, "err");
+    else toast(`Basket placed: ${res.results.length} orders`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}

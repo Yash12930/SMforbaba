@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NIFTY Terminal</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23338ced'/><path d='M3 11l3-4 3 2 4-5' stroke='white' stroke-width='1.6' fill='none'/></svg>">
+  <link rel="stylesheet" href="/css/app.css">
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">NIFTY<span>·</span>TERMINAL</div>
+    <div class="ticker">
+      <span class="label">NIFTY 50</span>
+      <span class="px num" id="hdr-nifty">-</span>
+      <span class="chg num" id="hdr-nifty-chg"></span>
+    </div>
+    <div class="ticker">
+      <span class="label">INDIA VIX</span>
+      <span class="px num" id="hdr-vix" style="font-size:13px">-</span>
+      <span class="chg num" id="hdr-vix-chg"></span>
+    </div>
+    <div class="spacer"></div>
+    <span class="badge" id="hdr-feed"><span class="dot"></span><span class="txt">connecting</span></span>
+    <span class="badge" id="hdr-mode">-</span>
+    <span class="num muted" id="hdr-clock"></span>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div class="wl-search">
+        <input id="search" placeholder="Search: RELIANCE · NIFTY FUT · NIFTY 26000 CE" autocomplete="off">
+        <div class="search-results hidden" id="search-results"></div>
+      </div>
+      <div class="wl-tabs" id="wl-tabs"></div>
+      <div class="wl-tools" id="wl-tools"></div>
+      <div class="wl-body" id="wl-body"></div>
+    </aside>
+
+    <main>
+      <div class="banner hidden" id="banner"></div>
+      <nav class="tabs" id="main-tabs">
+        <button class="tab active" data-view="chart">Chart</button>
+        <button class="tab" data-view="chain">Option Chain</button>
+        <button class="tab" data-view="strategy">Strategy Builder</button>
+        <button class="tab" data-view="orders">Orders &amp; Positions</button>
+      </nav>
+
+      <!-- chart -->
+      <section class="view active" id="view-chart">
+        <div class="toolbar">
+          <span class="title" id="chart-title">NIFTY 50</span>
+          <span class="num" id="chart-ltp"></span>
+          <div class="seg" id="chart-intervals">
+            <button data-iv="1m">1m</button><button data-iv="5m" class="on">5m</button><button data-iv="15m">15m</button><button data-iv="1h">1h</button><button data-iv="1D">1D</button>
+          </div>
+          <div class="spacer"></div>
+          <button class="btn small" id="chart-nifty">NIFTY 50</button>
+          <button class="btn small buy hidden" id="chart-buy">Buy</button>
+          <button class="btn small sell hidden" id="chart-sell">Sell</button>
+        </div>
+        <div id="chart"><div class="chart-legend" id="chart-legend"></div></div>
+      </section>
+
+      <!-- option chain -->
+      <section class="view" id="view-chain">
+        <div class="toolbar">
+          <select class="field" id="oc-underlying" style="width:auto"></select>
+          <select class="field" id="oc-expiry" style="width:auto"></select>
+          <select class="field" id="oc-strikes" style="width:auto">
+            <option value="10">±10 strikes</option><option value="15">±15 strikes</option>
+            <option value="20" selected>±20 strikes</option><option value="30">±30 strikes</option>
+          </select>
+          <label class="muted"><input type="checkbox" id="oc-greeks" checked> Greeks</label>
+          <div class="spacer"></div>
+          <span class="muted" style="font-size:12px">B / S on hover:</span>
+          <div class="seg" id="oc-click">
+            <button data-mode="ticket" class="on">Order ticket</button><button data-mode="strategy">Add to strategy</button>
+          </div>
+        </div>
+        <div class="stats" id="oc-stats"></div>
+        <div class="chain-wrap"><table class="grid chain" id="oc-table"></table></div>
+      </section>
+
+      <!-- strategy builder -->
+      <section class="view" id="view-strategy">
+        <div class="strat">
+          <div class="strat-left">
+            <div class="section">
+              <h3>Templates</h3>
+              <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center">
+                <select class="field" id="st-expiry" style="width:auto"></select>
+                <span class="muted" style="font-size:12px">Spot <b class="num" id="st-spot">-</b></span>
+                <span class="muted" style="font-size:12px">Lot <b class="num" id="st-lot">-</b></span>
+              </div>
+              <div class="templates" id="st-templates"></div>
+            </div>
+            <div class="section" style="padding:0">
+              <table class="grid legs" id="st-legs"></table>
+              <div style="padding:8px 14px; display:flex; gap:8px">
+                <button class="btn small" id="st-add-ce">+ CE leg</button>
+                <button class="btn small" id="st-add-pe">+ PE leg</button>
+                <button class="btn small" id="st-add-fut">+ Future</button>
+                <div class="spacer"></div>
+                <button class="btn small" id="st-clear">Clear</button>
+              </div>
+            </div>
+            <div class="section">
+              <h3>Summary</h3>
+              <div class="summary" id="st-summary"></div>
+            </div>
+            <div class="section">
+              <h3>Net Greeks (position)</h3>
+              <div class="summary" id="st-greeks"></div>
+            </div>
+            <div class="section" style="display:flex; gap:8px; align-items:center">
+              <select class="field" id="st-product" style="width:auto"><option>NRML</option><option>MIS</option></select>
+              <select class="field" id="st-otype" style="width:auto"><option value="MARKET">Market</option><option value="LIMIT">Limit @ entry price</option></select>
+              <div class="spacer"></div>
+              <button class="btn primary" id="st-place">Place basket</button>
+            </div>
+          </div>
+          <div class="strat-right">
+            <div class="sliders">
+              <label>Target date <input type="range" id="st-days" min="0" max="0" value="0"> <span class="num" id="st-days-v">T+0</span></label>
+              <label>IV shift <input type="range" id="st-ivshift" min="-50" max="50" value="0"> <span class="num" id="st-ivshift-v">+0%</span></label>
+              <label>Range <input type="range" id="st-range" min="2" max="20" value="6"> <span class="num" id="st-range-v">±6%</span></label>
+            </div>
+            <div class="legend" id="st-legend"></div>
+            <div class="payoff-wrap"><canvas id="payoff"></canvas><div class="tooltip hidden" id="payoff-tip"></div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- orders -->
+      <section class="view" id="view-orders">
+        <div class="orders">
+          <div class="panel-head" style="border-top:0">
+            <h3>Positions</h3>
+            <span class="num" id="pos-pnl"></span>
+            <div class="spacer"></div>
+            <button class="btn small" id="paper-reset">Reset paper account</button>
+            <button class="btn small" id="pos-refresh">Refresh</button>
+          </div>
+          <div class="scroll"><table class="grid" id="pos-table"></table></div>
+          <div class="panel-head"><h3>Order book</h3><div class="spacer"></div><button class="btn small" id="ord-refresh">Refresh</button></div>
+          <div class="scroll"><table class="grid" id="ord-table"></table></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-box" id="toasts"></div>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,214 @@
+"""Simulated market so the terminal runs without broker keys. All prices are synthetic."""
+from __future__ import annotations
+
+import math
+import random
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
+
+from ..config import RISK_FREE_RATE
+from ..greeks import IST, bs_price, now_ist, years_to_expiry
+from ..hub import normalize_tick
+from ..models import Instrument
+from .base import Provider
+
+# name, price, lot size, annual vol
+INDICES = [("NIFTY", 26150.0, 65, 0.13), ("BANKNIFTY", 59200.0, 30, 0.16), ("FINNIFTY", 27650.0, 60, 0.15),
+           ("INDIAVIX", 12.8, 1, 0.9)]
+STOCKS = [
+    ("RELIANCE", 1540.0, 500), ("HDFCBANK", 1985.0, 550), ("ICICIBANK", 1420.0, 700),
+    ("INFY", 1630.0, 400), ("TCS", 3420.0, 175), ("SBIN", 905.0, 750), ("BHARTIARTL", 2090.0, 475),
+    ("ITC", 418.0, 1600), ("LT", 3980.0, 175), ("KOTAKBANK", 2180.0, 400), ("AXISBANK", 1215.0, 625),
+    ("HINDUNILVR", 2470.0, 300), ("BAJFINANCE", 1010.0, 750), ("MARUTI", 15900.0, 50),
+    ("SUNPHARMA", 1770.0, 350), ("TATAMOTORS", 715.0, 800), ("M&M", 3560.0, 200), ("TITAN", 3890.0, 175),
+    ("ULTRACEMCO", 12100.0, 50), ("ASIANPAINT", 2620.0, 250), ("WIPRO", 262.0, 3000), ("HCLTECH", 1720.0, 350),
+    ("NTPC", 352.0, 1500), ("POWERGRID", 298.0, 1900), ("ONGC", 251.0, 2250), ("TATASTEEL", 172.0, 5500),
+    ("ADANIENT", 2480.0, 300), ("COALINDIA", 395.0, 1350), ("JSWSTEEL", 1150.0, 675), ("DRREDDY", 1310.0, 625),
+]
+NIFTY_STEP = 50
+NIFTY_STRIKES_EACH_SIDE = 60
+SPEEDUP = 6.0  # exaggerate movement so the demo visibly ticks
+
+
+def _tuesdays_from(d: date, n: int) -> list[date]:
+    d = d + timedelta(days=(1 - d.weekday()) % 7)
+    return [d + timedelta(weeks=i) for i in range(n)]
+
+
+def _last_tuesday(year: int, month: int) -> date:
+    nxt = date(year + (month == 12), month % 12 + 1, 1)
+    d = nxt - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - 1) % 7)
+
+
+def _monthlies(today: date, n: int) -> list[date]:
+    out, y, m = [], today.year, today.month
+    while len(out) < n:
+        d = _last_tuesday(y, m)
+        if d >= today:
+            out.append(d)
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def _bar_times(start: datetime, end: datetime, step: timedelta, daily: bool) -> list[datetime]:
+    """Bar open times over weekday market sessions (09:15-15:30 IST) between start and end."""
+    out: list[datetime] = []
+    d = start.date()
+    while d <= end.date():
+        if d.weekday() < 5:
+            t = datetime(d.year, d.month, d.day, 9, 15, tzinfo=IST)
+            if daily:
+                out.append(t)
+            else:
+                close_t = t.replace(hour=15, minute=30)
+                while t < close_t and t <= end:
+                    out.append(t)
+                    t += step
+        d += timedelta(days=1)
+    return out
+
+
+class MockProvider(Provider):
+    name = "mock"
+
+    def __init__(self, hub) -> None:
+        super().__init__(hub)
+        self._state: dict[int, dict] = {}   # underlying token -> {price, close, open, high, low, vol, volume}
+        self._name_token: dict[str, int] = {}
+        self._rng = random.Random()
+
+    def load_instruments(self) -> list[Instrument]:
+        items: list[Instrument] = []
+        tok = 1
+        today = date.today()
+        stock_exp = _monthlies(today, 3)
+        for name, px, lot, vol in INDICES:
+            sym = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK", "FINNIFTY": "NIFTY FIN SERVICE", "INDIAVIX": "INDIA VIX"}[name]
+            items.append(Instrument(tok, sym, "INDEX", name, "IDX", lot_size=1))
+            self._register(tok, name, px, vol)
+            tok += 1
+            if name != "INDIAVIX":
+                for e in stock_exp:
+                    items.append(Instrument(tok, f"{name}{e:%y%b}FUT".upper(), "NFO", name, "FUT", expiry=e, lot_size=lot))
+                    tok += 1
+        for name, px, lot in STOCKS:
+            items.append(Instrument(tok, name, "NSE", name, "EQ"))
+            self._register(tok, name, px, 0.25)
+            tok += 1
+            for e in stock_exp:
+                items.append(Instrument(tok, f"{name}{e:%y%b}FUT".upper(), "NFO", name, "FUT", expiry=e, lot_size=lot))
+                tok += 1
+        # NIFTY options: 4 weeklies + 2 further monthlies
+        expiries = sorted(set(_tuesdays_from(today, 4) + _monthlies(today, 3)))
+        atm = round(INDICES[0][1] / NIFTY_STEP) * NIFTY_STEP
+        for e in expiries:
+            for i in range(-NIFTY_STRIKES_EACH_SIDE, NIFTY_STRIKES_EACH_SIDE + 1):
+                k = float(atm + i * NIFTY_STEP)
+                for kind in ("CE", "PE"):
+                    items.append(Instrument(tok, f"NIFTY{e:%y%m%d}{int(k)}{kind}", "NFO", "NIFTY", kind,
+                                            expiry=e, strike=k, lot_size=65))
+                    tok += 1
+        return items
+
+    def _register(self, tok: int, name: str, px: float, vol: float) -> None:
+        drift = self._rng.uniform(-0.006, 0.006)
+        close = px / (1 + drift)
+        self._state[tok] = {"price": px, "close": close, "open": close * (1 + drift / 3), "high": max(px, close),
+                            "low": min(px, close), "vol": vol, "volume": 0}
+        self._name_token[name] = tok
+
+    def start_feed(self) -> None:
+        threading.Thread(target=self._loop, daemon=True, name="mock-feed").start()
+
+    def _do_subscribe(self, tokens: list[int]) -> None:
+        self.hub.push_many([self._tick(t) for t in tokens if self.instruments.get(t)])
+
+    # -- simulation -------------------------------------------------------
+    def _loop(self) -> None:
+        dt_years = 0.5 / (252 * 6.25 * 3600) * SPEEDUP ** 2
+        while True:
+            time.sleep(0.5)
+            for st in self._state.values():
+                z = self._rng.gauss(0, 1)
+                st["price"] *= math.exp(st["vol"] * math.sqrt(dt_years) * z)
+                st["high"] = max(st["high"], st["price"])
+                st["low"] = min(st["low"], st["price"])
+                st["volume"] += self._rng.randint(1, 50) * 100
+            with self._sub_lock:
+                subs = list(self._subscribed)
+            self.hub.push_many([self._tick(t) for t in subs if self.instruments.get(t)])
+
+    def _underlying(self, inst: Instrument) -> dict:
+        return self._state[self._name_token[inst.name]]
+
+    def _option_iv(self, strike: float, spot: float, t: float) -> float:
+        atm = self._state[self._name_token["INDIAVIX"]]["price"] / 100.0
+        x = math.log(strike / spot) / math.sqrt(max(t, 1 / 365))
+        return min(max(atm * (1 - 0.6 * x + 2.5 * x * x), atm * 0.6), atm * 3)
+
+    def _price(self, inst: Instrument, which: str = "price") -> float:
+        u = self._underlying(inst)
+        s = u[which]
+        if inst.kind in ("IDX", "EQ"):
+            return s
+        t = years_to_expiry(inst.expiry)
+        if inst.kind == "FUT":
+            return s * math.exp(RISK_FREE_RATE * t)
+        t_close = t + 1 / 365 if which == "close" else t
+        iv = self._option_iv(inst.strike, s, t_close)
+        return max(bs_price(s, inst.strike, t_close, RISK_FREE_RATE, iv, inst.kind == "CE"), 0.05)
+
+    def _oi(self, inst: Instrument, spot: float) -> int:
+        if inst.kind not in ("CE", "PE", "FUT"):
+            return 0
+        if inst.kind == "FUT":
+            return 12_000_000 if inst.name == "NIFTY" else 3_000_000
+        d = (inst.strike - spot) / (spot * 0.02)
+        bias = math.exp(-((d - 0.6) ** 2)) if inst.kind == "CE" else math.exp(-((d + 0.6) ** 2))
+        roundness = 1.6 if inst.strike % 500 == 0 else (1.25 if inst.strike % 100 == 0 else 1.0)
+        seed = (inst.token * 2654435761) % 1000 / 1000.0
+        lots = int(bias * roundness * (60_000 + 40_000 * seed))
+        return lots * inst.lot_size
+
+    def _tick(self, token: int) -> dict:
+        inst = self.instruments.get(token)
+        u = self._underlying(inst)
+        ltp = round(self._price(inst) / inst.tick_size) * inst.tick_size
+        close = self._price(inst, "close")
+        spread = max(inst.tick_size, round(ltp * 0.0004 / inst.tick_size) * inst.tick_size)
+        oi = self._oi(inst, u["price"])
+        volume = None if inst.kind == "IDX" else (int(u["volume"] * oi / 2_000_000) if inst.kind in ("CE", "PE") else u["volume"])
+        return normalize_tick(
+            token, round(ltp, 2), round(close, 2),
+            open=round(self._price(inst, "open"), 2), high=round(max(self._price(inst, "high"), ltp), 2),
+            low=round(min(self._price(inst, "low"), ltp), 2), volume=volume,
+            oi=oi or None, bid=round(ltp - spread, 2), ask=round(ltp + spread, 2),
+        )
+
+    def quotes(self, tokens: list[int]) -> dict[int, dict]:
+        out = {int(t): self._tick(int(t)) for t in tokens if self.instruments.get(int(t))}
+        self.hub.push_many(list(out.values()))
+        return out
+
+    def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
+        step = {"1m": timedelta(minutes=1), "5m": timedelta(minutes=5), "15m": timedelta(minutes=15),
+                "1h": timedelta(hours=1), "1D": timedelta(days=1)}[interval]
+        daily = interval == "1D"
+        times = _bar_times(start.astimezone(IST), end.astimezone(IST), step, daily)[-3000:]
+        rng = random.Random(inst.token * 31 + len(interval))
+        vol = self._underlying(inst)["vol"] if inst.kind in ("IDX", "EQ", "FUT") else 0.6
+        bar_vol = vol * math.sqrt(step.total_seconds() / (6.25 * 3600) / 252) if not daily else vol / math.sqrt(252)
+        px = self._price(inst)
+        rows = []
+        for t in reversed(times):
+            c = px
+            o = c * math.exp(-bar_vol * rng.gauss(0, 1))
+            hi = max(o, c) * (1 + abs(rng.gauss(0, bar_vol / 2)))
+            lo = min(o, c) * (1 - abs(rng.gauss(0, bar_vol / 2)))
+            rows.append({"time": int(t.timestamp()), "open": round(o, 2), "high": round(hi, 2),
+                         "low": round(lo, 2), "close": round(c, 2), "volume": rng.randint(1000, 90000)})
+            px = o
+        rows.reverse()
+        return rows

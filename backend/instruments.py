@@ -1,0 +1,127 @@
+"""In-memory instrument master with the lookups the terminal needs."""
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from datetime import date
+from typing import Iterable, Optional
+
+from .models import Instrument
+
+# Canonical names for the indices we care about. Providers spell them differently
+# ("NIFTY 50", "Nifty 50", "NIFTY BANK" ...); compact uppercase forms map here.
+INDEX_ALIASES = {
+    "NIFTY": "NIFTY", "NIFTY50": "NIFTY",
+    "BANKNIFTY": "BANKNIFTY", "NIFTYBANK": "BANKNIFTY",
+    "FINNIFTY": "FINNIFTY", "NIFTYFINSERVICE": "FINNIFTY", "NIFTYFINANCIALSERVICES": "FINNIFTY",
+    "MIDCPNIFTY": "MIDCPNIFTY", "NIFTYMIDSELECT": "MIDCPNIFTY", "NIFTYMIDCAPSELECT": "MIDCPNIFTY",
+    "NIFTYNXT50": "NIFTYNXT50", "NIFTYNEXT50": "NIFTYNXT50",
+    "INDIAVIX": "INDIAVIX", "VIX": "INDIAVIX",
+    "SENSEX": "SENSEX",
+}
+
+
+def canonical_index_name(raw: str) -> str:
+    compact = re.sub(r"[^A-Z0-9]", "", raw.upper())
+    return INDEX_ALIASES.get(compact, compact)
+
+
+class InstrumentStore:
+    def __init__(self) -> None:
+        self.clear()
+
+    def clear(self) -> None:
+        self.by_token: dict[int, Instrument] = {}
+        self.by_key: dict[str, Instrument] = {}
+        self.by_symbol: dict[tuple[str, str], Instrument] = {}
+        self._options: dict[str, dict[date, dict[float, dict[str, Instrument]]]] = defaultdict(lambda: defaultdict(dict))
+        self._futures: dict[str, list[Instrument]] = defaultdict(list)
+        self._spot: dict[str, Instrument] = {}
+
+    def load(self, items: Iterable[Instrument]) -> None:
+        self.clear()
+        today = date.today()
+        for inst in items:
+            if inst.expiry and inst.expiry < today:
+                continue
+            self.by_token[inst.token] = inst
+            self.by_key.setdefault(inst.key, inst)
+            self.by_symbol[(inst.exchange, inst.symbol.upper())] = inst
+            if inst.kind in ("CE", "PE"):
+                self._options[inst.name][inst.expiry].setdefault(inst.strike, {})[inst.kind] = inst
+            elif inst.kind == "FUT":
+                self._futures[inst.name].append(inst)
+            elif inst.kind in ("IDX", "EQ"):
+                # an index wins over an equity of the same name
+                if inst.kind == "IDX" or inst.name not in self._spot:
+                    self._spot[inst.name] = inst
+        for futs in self._futures.values():
+            futs.sort(key=lambda i: i.expiry)
+
+    def __len__(self) -> int:
+        return len(self.by_token)
+
+    # -- lookups ---------------------------------------------------------
+    def get(self, token: int) -> Optional[Instrument]:
+        return self.by_token.get(int(token))
+
+    def spot(self, name: str) -> Optional[Instrument]:
+        return self._spot.get(name)
+
+    def futures(self, name: str) -> list[Instrument]:
+        return self._futures.get(name, [])
+
+    def option_underlyings(self) -> list[str]:
+        return sorted(self._options.keys())
+
+    def expiries(self, name: str) -> list[date]:
+        return sorted(self._options.get(name, {}).keys())
+
+    def chain(self, name: str, expiry: date) -> dict[float, dict[str, Instrument]]:
+        return self._options.get(name, {}).get(expiry, {})
+
+    def fno_underlyings(self) -> list[dict]:
+        """Every underlying with listed futures, paired with its spot and near-month future."""
+        out = []
+        for name, futs in self._futures.items():
+            spot = self._spot.get(name)
+            out.append({
+                "name": name,
+                "spot": spot.to_dict() if spot else None,
+                "future": futs[0].to_dict() if futs else None,
+                "lot_size": futs[0].lot_size if futs else None,
+                "is_index": bool(spot and spot.kind == "IDX"),
+            })
+        out.sort(key=lambda r: (not r["is_index"], r["name"] != "NIFTY", r["name"]))
+        return out
+
+    def search(self, q: str, limit: int = 30) -> list[Instrument]:
+        q = q.strip().upper()
+        if not q:
+            return []
+        terms = q.split()
+        head = terms[0]
+        nums = [float(t) for t in terms[1:] if re.fullmatch(r"\d+(\.\d+)?", t)]
+        kinds = {t for t in terms[1:] if t in ("CE", "PE", "FUT", "EQ", "IDX")}
+        rank_kind = {"IDX": 0, "EQ": 1, "FUT": 2, "CE": 3, "PE": 3}
+        hits: list[tuple] = []
+        for inst in self.by_token.values():
+            name, sym = inst.name.upper(), inst.symbol.upper()
+            if name == head:
+                score = 0
+            elif name.startswith(head) or sym.startswith(head):
+                score = 1
+            elif len(head) >= 3 and head in sym:
+                score = 2
+            else:
+                continue
+            if kinds and inst.kind not in kinds:
+                continue
+            if nums and (inst.strike is None or inst.strike not in nums):
+                continue
+            if inst.kind in ("CE", "PE") and not (nums or kinds):
+                continue  # options only show up when a strike or CE/PE is typed
+            exp = inst.expiry.toordinal() if inst.expiry else 0
+            hits.append((score, rank_kind.get(inst.kind, 9), exp, inst.strike or 0, sym, inst))
+        hits.sort(key=lambda h: h[:5])
+        return [h[-1] for h in hits[:limit]]

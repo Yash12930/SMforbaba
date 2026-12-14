@@ -1,0 +1,136 @@
+"""Provider interface. A provider supplies market data and, optionally, acts as a broker."""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from datetime import date, datetime
+from typing import Optional
+
+from ..config import DATA_DIR
+from ..hub import TickHub
+from ..instruments import InstrumentStore
+from ..models import Instrument
+
+log = logging.getLogger("provider")
+
+INTERVALS = ("1m", "5m", "15m", "1h", "1D")
+
+
+class ProviderError(Exception):
+    pass
+
+
+class Provider:
+    name = "base"
+    can_trade = False
+
+    def __init__(self, hub: TickHub) -> None:
+        self.hub = hub
+        self.instruments = InstrumentStore()
+        self.ready = False
+        self.message = "starting"
+        self._subscribed: set[int] = set()
+        self._sub_lock = threading.Lock()
+        self._start_lock = threading.Lock()
+
+    # -- lifecycle ------------------------------------------------------
+    def is_authenticated(self) -> bool:
+        return True
+
+    def login_url(self) -> Optional[str]:
+        return None
+
+    def start(self) -> None:
+        """Blocking: load the instrument master and open the live feed. Safe to call again after login."""
+        with self._start_lock:
+            if self.ready:
+                return
+            if not self.is_authenticated():
+                if "not set" not in self.message:  # keep "API key missing" style messages visible
+                    self.message = f"Log in to {self.name} to start the feed"
+                return
+            try:
+                self.message = "loading instruments"
+                items = self.load_instruments()
+                self.instruments.load(items)
+                log.info("%s: %d instruments loaded", self.name, len(self.instruments))
+                self.start_feed()
+                self.ready = True
+                self.message = "live"
+                with self._sub_lock:
+                    pending = list(self._subscribed)
+                if pending:
+                    self._do_subscribe(pending)
+            except Exception as e:  # surface to the UI rather than crash the server
+                log.exception("%s failed to start", self.name)
+                self.message = f"start failed: {e}"
+
+    def status(self) -> dict:
+        return {
+            "name": self.name,
+            "authenticated": self.is_authenticated(),
+            "ready": self.ready,
+            "message": self.message,
+            "login_url": None if self.is_authenticated() else f"/api/auth/{self.name}/login",
+            "instruments": len(self.instruments),
+        }
+
+    # -- data -----------------------------------------------------------
+    def load_instruments(self) -> list[Instrument]:
+        raise NotImplementedError
+
+    def start_feed(self) -> None:
+        raise NotImplementedError
+
+    def subscribe(self, tokens: list[int]) -> None:
+        with self._sub_lock:
+            new = [int(t) for t in tokens if int(t) not in self._subscribed]
+            self._subscribed.update(new)
+        if new and self.ready:
+            self._do_subscribe(new)
+
+    def _do_subscribe(self, tokens: list[int]) -> None:
+        raise NotImplementedError
+
+    def quotes(self, tokens: list[int]) -> dict[int, dict]:
+        """REST snapshot, normalised like hub ticks. Also pushed into the hub."""
+        raise NotImplementedError
+
+    def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
+        """Rows of {time (epoch seconds, UTC), open, high, low, close, volume}."""
+        raise NotImplementedError
+
+    # -- broker -------------------------------------------------------------
+    def place_order(self, inst: Instrument, side: str, qty: int, order_type: str,
+                    price: float, trigger_price: float, product: str) -> str:
+        raise ProviderError(f"{self.name} cannot place orders")
+
+    def orders(self) -> list[dict]:
+        return []
+
+    def cancel_order(self, order_id: str) -> None:
+        raise ProviderError(f"{self.name} cannot cancel orders")
+
+    def positions(self) -> list[dict]:
+        return []
+
+    # -- token persistence --------------------------------------------------
+    def _session_file(self):
+        return DATA_DIR / f"session_{self.name}.json"
+
+    def save_token(self, token: str) -> None:
+        self._session_file().write_text(json.dumps({"token": token, "date": date.today().isoformat()}))
+
+    def load_saved_token(self) -> Optional[str]:
+        """Broker tokens are good for the trading day only, so ignore anything from an earlier date."""
+        f = self._session_file()
+        if not f.exists():
+            return None
+        try:
+            d = json.loads(f.read_text())
+            if d.get("date") == date.today().isoformat():
+                return d.get("token")
+        except Exception:
+            pass
+        return None

@@ -1,0 +1,187 @@
+"""Zerodha Kite Connect provider: instruments, quotes, candles, KiteTicker feed and orders."""
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Optional
+
+from kiteconnect import KiteConnect, KiteTicker
+
+from .. import config
+from ..hub import normalize_tick
+from ..instruments import canonical_index_name
+from ..models import Instrument
+from .base import Provider, ProviderError
+
+log = logging.getLogger("kite")
+
+KITE_INTERVAL = {"1m": "minute", "5m": "5minute", "15m": "15minute", "1h": "60minute", "1D": "day"}
+ORDER_TYPE = {"MARKET": "MARKET", "LIMIT": "LIMIT", "SL": "SL", "SL-M": "SL-M"}
+
+
+class KiteProvider(Provider):
+    name = "kite"
+    can_trade = True
+
+    def __init__(self, hub) -> None:
+        super().__init__(hub)
+        if not config.KITE_API_KEY:
+            self.message = "KITE_API_KEY is not set in .env"
+        self.kite = KiteConnect(api_key=config.KITE_API_KEY or "unset")
+        self.ticker: Optional[KiteTicker] = None
+        self.access_token = config.KITE_ACCESS_TOKEN or self.load_saved_token()
+        if self.access_token:
+            self.kite.set_access_token(self.access_token)
+
+    # -- auth -------------------------------------------------------------
+    def is_authenticated(self) -> bool:
+        return bool(config.KITE_API_KEY and self.access_token)
+
+    def login_url(self) -> Optional[str]:
+        if not config.KITE_API_KEY:
+            raise ProviderError("Set KITE_API_KEY and KITE_API_SECRET in .env first")
+        return self.kite.login_url()
+
+    def complete_login(self, request_token: str) -> None:
+        if not config.KITE_API_SECRET:
+            raise ProviderError("KITE_API_SECRET is not set in .env")
+        data = self.kite.generate_session(request_token, api_secret=config.KITE_API_SECRET)
+        self.access_token = data["access_token"]
+        self.kite.set_access_token(self.access_token)
+        self.save_token(self.access_token)
+
+    # -- instruments ------------------------------------------------------
+    def load_instruments(self) -> list[Instrument]:
+        items: list[Instrument] = []
+        for row in self.kite.instruments("NSE"):
+            seg, sym = row["segment"], row["tradingsymbol"]
+            if seg == "INDICES":
+                items.append(Instrument(row["instrument_token"], sym, "INDEX", canonical_index_name(sym), "IDX",
+                                        tick_size=row["tick_size"] or 0.05, extra={"q": f"NSE:{sym}"}))
+            elif seg == "NSE" and row["instrument_type"] == "EQ":
+                items.append(Instrument(row["instrument_token"], sym, "NSE", sym, "EQ",
+                                        lot_size=row["lot_size"] or 1, tick_size=row["tick_size"] or 0.05,
+                                        extra={"q": f"NSE:{sym}"}))
+        for row in self.kite.instruments("NFO"):
+            kind = row["instrument_type"]
+            if kind not in ("CE", "PE", "FUT"):
+                continue
+            items.append(Instrument(
+                row["instrument_token"], row["tradingsymbol"], "NFO", row["name"], kind,
+                expiry=row["expiry"], strike=float(row["strike"]) if kind != "FUT" else None,
+                lot_size=int(row["lot_size"]), tick_size=row["tick_size"] or 0.05,
+                extra={"q": f"NFO:{row['tradingsymbol']}"},
+            ))
+        return items
+
+    # -- live feed --------------------------------------------------------
+    def start_feed(self) -> None:
+        kws = KiteTicker(config.KITE_API_KEY, self.access_token)
+
+        def on_ticks(ws, ticks):
+            out = []
+            for t in ticks:
+                ohlc = t.get("ohlc") or {}
+                depth = t.get("depth") or {}
+                buy, sell = depth.get("buy") or [], depth.get("sell") or []
+                out.append(normalize_tick(
+                    t["instrument_token"], t.get("last_price", 0.0), ohlc.get("close"),
+                    open=ohlc.get("open"), high=ohlc.get("high"), low=ohlc.get("low"),
+                    volume=t.get("volume_traded"), oi=t.get("oi"),
+                    bid=buy[0]["price"] if buy else None, ask=sell[0]["price"] if sell else None,
+                ))
+            self.hub.push_many(out)
+
+        def on_connect(ws, response):
+            with self._sub_lock:
+                toks = list(self._subscribed)
+            if toks:
+                ws.subscribe(toks)
+                ws.set_mode(ws.MODE_FULL, toks)
+            self.message = "live"
+
+        def on_close(ws, code, reason):
+            self.message = f"ticker closed: {reason}"
+            log.warning("kite ticker closed %s %s", code, reason)
+
+        def on_error(ws, code, reason):
+            log.warning("kite ticker error %s %s", code, reason)
+
+        kws.on_ticks, kws.on_connect, kws.on_close, kws.on_error = on_ticks, on_connect, on_close, on_error
+        self.ticker = kws
+        kws.connect(threaded=True)
+
+    def _do_subscribe(self, tokens: list[int]) -> None:
+        if self.ticker and self.ticker.is_connected():
+            self.ticker.subscribe(tokens)
+            self.ticker.set_mode(self.ticker.MODE_FULL, tokens)
+        # otherwise on_connect subscribes everything in self._subscribed
+
+    def quotes(self, tokens: list[int]) -> dict[int, dict]:
+        keys = {}
+        for t in tokens:
+            inst = self.instruments.get(t)
+            if inst:
+                keys[inst.extra["q"]] = inst.token
+        out: dict[int, dict] = {}
+        names = list(keys)
+        for i in range(0, len(names), 500):
+            for k, q in self.kite.quote(names[i:i + 500]).items():
+                ohlc = q.get("ohlc") or {}
+                depth = q.get("depth") or {}
+                buy, sell = depth.get("buy") or [], depth.get("sell") or []
+                tok = q.get("instrument_token") or keys[k]
+                out[tok] = normalize_tick(
+                    tok, q.get("last_price", 0.0), ohlc.get("close"),
+                    open=ohlc.get("open"), high=ohlc.get("high"), low=ohlc.get("low"),
+                    volume=q.get("volume"), oi=q.get("oi"),
+                    bid=buy[0]["price"] if buy and buy[0]["price"] else None,
+                    ask=sell[0]["price"] if sell and sell[0]["price"] else None,
+                )
+        self.hub.push_many(list(out.values()))
+        return out
+
+    def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
+        rows = self.kite.historical_data(inst.token, start, end, KITE_INTERVAL[interval], oi=inst.kind != "IDX" and inst.exchange == "NFO")
+        return [{"time": int(r["date"].timestamp()), "open": r["open"], "high": r["high"], "low": r["low"],
+                 "close": r["close"], "volume": r.get("volume", 0)} for r in rows]
+
+    # -- broker -----------------------------------------------------------
+    def place_order(self, inst, side, qty, order_type, price, trigger_price, product) -> str:
+        params = dict(
+            variety=self.kite.VARIETY_REGULAR, exchange="NFO" if inst.exchange == "NFO" else "NSE",
+            tradingsymbol=inst.symbol, transaction_type=side, quantity=int(qty), product=product,
+            order_type=ORDER_TYPE[order_type], validity=self.kite.VALIDITY_DAY,
+        )
+        if order_type in ("LIMIT", "SL"):
+            params["price"] = price
+        if order_type in ("SL", "SL-M"):
+            params["trigger_price"] = trigger_price
+        if order_type == "MARKET":
+            params["market_protection"] = -1  # let Kite apply its automatic protection band
+        return str(self.kite.place_order(**params))
+
+    def orders(self) -> list[dict]:
+        out = []
+        for o in self.kite.orders():
+            out.append({
+                "id": o["order_id"], "time": str(o.get("order_timestamp") or ""), "symbol": o["tradingsymbol"],
+                "exchange": o["exchange"], "token": o.get("instrument_token"), "side": o["transaction_type"],
+                "qty": o["quantity"], "filled_qty": o.get("filled_quantity", 0), "price": o.get("price") or 0,
+                "trigger_price": o.get("trigger_price") or 0, "avg_price": o.get("average_price") or 0,
+                "order_type": o["order_type"], "product": o["product"], "status": o["status"],
+                "message": o.get("status_message") or "", "variety": o.get("variety", "regular"),
+            })
+        out.sort(key=lambda r: r["time"], reverse=True)
+        return out
+
+    def cancel_order(self, order_id: str) -> None:
+        variety = next((o["variety"] for o in self.orders() if o["id"] == order_id), self.kite.VARIETY_REGULAR)
+        self.kite.cancel_order(variety=variety, order_id=order_id)
+
+    def positions(self) -> list[dict]:
+        return [{
+            "symbol": p["tradingsymbol"], "exchange": p["exchange"], "token": p["instrument_token"],
+            "product": p["product"], "qty": p["quantity"], "avg_price": p["average_price"],
+            "ltp": p["last_price"], "pnl": p["pnl"],
+        } for p in self.kite.positions().get("net", [])]
