@@ -5,6 +5,7 @@ venv/
 # secrets and local state (API keys, access tokens, paper orders, watchlists)
 .env
 data/
+data-*/
 
 # python
 __pycache__/

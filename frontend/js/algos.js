@@ -457,6 +457,7 @@ function secExits(f) {
   return el("div", { class: "ad-sec" },
     el("h3", {}, "Exit rules"),
     el("div", { class: "help" }, "When any ticked rule is met, every open leg is squared off at market (shorts are bought back first)."),
+    rule(f, "expr", "Custom", [exprBox(x.expr, "expr", f.legs)]),
     rule(f, "target", "Target", ["combined profit reaches ₹", numIn(x.target, "value", { min: "0", step: "100" })]),
     rule(f, "stoploss", "Stop loss", ["combined loss reaches ₹", numIn(x.stoploss, "value", { min: "0", step: "100" })]),
     rule(f, "trail", "Trailing stop", ["once profit reaches ₹", numIn(x.trail, "activate", { step: "100" }), "exit if it falls ₹", numIn(x.trail, "trail", { min: "0", step: "50" }), "from its peak"]),
@@ -468,8 +469,7 @@ function secExits(f) {
       el("span", {}, "by more than"), numIn(x.compare, "margin", { min: "0", step: "0.5", class: "w60" }), "points, sell",
       selIn(x.compare, "action", [["A", "group A"], ["B", "group B"], ["all", "all legs"]]),
       el("div", { style: "flex-basis:100%; font-size:11px" }, "Combined premium = sum of each leg's price × lots. Selling one group keeps the algo running for the other."),
-    ], () => renderDetail()),
-    rule(f, "expr", "Custom", [exprBox(x.expr, "expr", f.legs)]));
+    ], () => renderDetail()));
 }
 
 // ---------------------------------------------------------------- live patching

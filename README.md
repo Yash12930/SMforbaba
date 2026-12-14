@@ -51,6 +51,17 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
 | `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices |
 | `SCAN_MAX_MINUTES` | minutes (default `60`) | Longest look-back the Movers tab can use |
+| `DATA_DIR` | folder (default `data`) | Where the Kite login, watchlists, paper orders and algos are saved |
+
+To run a throwaway test server next to your real one without touching your files, give it its own folder and port:
+
+```powershell
+$env:DATA_DIR="data-test"; $env:DATA_PROVIDER="mock"; $env:BROKER="paper"; $env:PORT="8765"; .\.venv\Scripts\python.exe -m backend
+```
+
+Settings given this way win over `.env`, and last only for that terminal.
+
+Folders named `data-*` are git-ignored.
 
 To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`.
 

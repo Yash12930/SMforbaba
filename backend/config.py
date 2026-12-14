@@ -9,8 +9,12 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
-DATA_DIR = ROOT / "data"
-DATA_DIR.mkdir(exist_ok=True)
+# Where state lives (Kite login, watchlists, paper orders, algos). Point it
+# somewhere else, e.g. DATA_DIR=data-test, to run a second (test) server
+# without touching your real files. Relative paths are taken from the project root.
+_data = os.getenv("DATA_DIR", "").strip()
+DATA_DIR = (ROOT / _data) if _data else ROOT / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 FRONTEND_DIR = ROOT / "frontend"
 
 
