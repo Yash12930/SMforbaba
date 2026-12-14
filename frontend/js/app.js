@@ -6,7 +6,7 @@ import { initWatchlists } from "./watchlist.js";
 import { initChain, setChainActive } from "./chain.js";
 import { initStrategy } from "./strategy.js";
 import { initOrders, setOrderMode, refreshAll } from "./orders.js";
-import { initSheet } from "./sheet.js";
+import { initAlgos } from "./algos.js";
 
 let started = false;
 let status = null;
@@ -79,7 +79,7 @@ async function start(s) {
   await initWatchlists();
   await initChain();
   await initStrategy();
-  await initSheet();
+  await initAlgos();
 }
 
 function initTabs() {

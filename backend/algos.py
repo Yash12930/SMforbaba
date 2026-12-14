@@ -1,0 +1,637 @@
+"""Algo engine: groups of legs with entry and exit rules, monitored every second against live prices.
+
+An algo is either
+- monitor: legs are positions you already hold (entry price = position average), or
+- enter:   the algo places the entry orders itself when its entry condition is met.
+
+While running it tracks combined P&L and exits all open legs when an exit rule triggers:
+target, stop loss, trailing stop, time, underlying level, per-leg stop loss, or a custom condition.
+
+Safety
+- Orders go through the same path as manual orders (paper by default; live needs BROKER=kite and
+  ALLOW_LIVE_ORDERS=true).
+- Before exiting, open positions are re-read and each leg is only squared off up to the quantity still
+  held, so a leg you closed by hand is never reversed.
+- Short legs are bought back before long legs are sold.
+- Starting an algo is refused if an exit rule would trigger immediately.
+- Orders are sent without holding the engine lock, so a slow broker call doesn't block edits.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import threading
+import time
+import uuid
+from datetime import datetime
+from typing import Any, Callable, Optional
+
+from .config import DATA_DIR
+from .expr.evaluator import Evaluator, ExprError, LOADING
+from .expr.formula import to_bool
+from .greeks import IST, now_ist
+
+log = logging.getLogger("algos")
+STATE_FILE = DATA_DIR / "algos.json"
+
+ACTIVE = ("waiting", "entering", "running", "exiting")
+FILLED = ("COMPLETE",)
+FAILED = ("REJECTED", "CANCELLED")
+MAX_EXIT_RETRIES = 3
+
+
+class AlgoError(Exception):
+    pass
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _hhmm_now() -> str:
+    return now_ist().strftime("%H:%M")
+
+
+def _default_exits() -> dict:
+    return {
+        "target": {"on": False, "value": 1000.0},
+        "stoploss": {"on": False, "value": 1000.0},
+        "trail": {"on": False, "activate": 1000.0, "trail": 300.0},
+        "time": {"on": False, "at": "15:15"},
+        "spot": {"on": False, "symbol": "NIFTY", "above": None, "below": None},
+        "leg_sl": {"on": False, "pct": 50.0},
+        "expr": {"on": False, "expr": ""},
+    }
+
+
+def _default_entry() -> dict:
+    return {"type": "now", "time": "09:20", "symbol": "NIFTY", "level": None, "expr": ""}
+
+
+class AlgoEngine:
+    def __init__(self, get_data: Callable, get_broker: Callable, place: Callable, hub, evaluator: Evaluator,
+                 interval: float = 1.0) -> None:
+        self._get_data = get_data
+        self._get_broker = get_broker
+        self._place = place   # (token, side, qty, order_type, price, product) -> order id; raises on rejection
+        self.hub = hub
+        self.ev = evaluator
+        self.interval = max(0.5, interval)
+        self.lock = threading.RLock()
+        self.algos: list[dict] = []
+        self._orders_at = 0.0
+        self._orders: dict[str, dict] = {}
+        self._dirty_at = 0.0
+        self._load()
+
+    @property
+    def data(self):
+        return self._get_data()
+
+    # ---------------------------------------------------------------- persistence
+    def _load(self) -> None:
+        if STATE_FILE.exists():
+            try:
+                self.algos = json.loads(STATE_FILE.read_text())
+            except Exception:
+                log.exception("could not read %s", STATE_FILE)
+        for a in self.algos:
+            a.setdefault("log", [])
+            a["_prev"] = {}
+            if a["state"] in ACTIVE:
+                self._log(a, "Server restarted; algo resumed", "warn", save=False)
+
+    def _save(self) -> None:
+        with self.lock:
+            out = [{k: v for k, v in a.items() if not k.startswith("_")} for a in self.algos]
+        STATE_FILE.write_text(json.dumps(out, indent=1))
+
+    def _log(self, a: dict, msg: str, level: str = "info", save: bool = True) -> None:
+        entry = {"time": datetime.now(IST).strftime("%H:%M:%S"), "msg": msg, "level": level}
+        a["log"] = ([entry] + a.get("log", []))[:200]
+        log.info("algo %s: %s", a.get("name"), msg)
+        self.hub.event({"type": "algo_log", "id": a["id"], "name": a.get("name"), "entry": entry})
+        if save:
+            self._save()
+
+    # ---------------------------------------------------------------- building
+    def _clean_legs(self, legs: list[dict], mode: str) -> list[dict]:
+        store = self.data.instruments
+        out = []
+        for l in legs or []:
+            inst = store.get(int(l["token"]))
+            if not inst:
+                raise AlgoError(f"unknown instrument {l.get('symbol') or l['token']}")
+            if inst.kind == "IDX":
+                raise AlgoError(f"{inst.symbol} is an index and can't be traded")
+            side = str(l.get("side", "BUY")).upper()
+            if side not in ("BUY", "SELL"):
+                raise AlgoError("leg side must be BUY or SELL")
+            lots = int(l.get("lots") or 0)
+            if lots < 1:
+                raise AlgoError(f"{inst.symbol}: lots must be at least 1")
+            units = lots * inst.lot_size
+            leg = {
+                "token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange, "kind": inst.kind,
+                "lot_size": inst.lot_size, "side": side, "lots": lots,
+                "qty": units if side == "BUY" else -units,
+                "entry_price": None, "exit_price": None, "status": "pending",
+                "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
+            }
+            if mode == "monitor":
+                leg["entry_price"] = float(l["entry_price"]) if l.get("entry_price") not in (None, "") else None
+            out.append(leg)
+        return out
+
+    def _clean(self, body: dict, old: Optional[dict] = None) -> dict:
+        a = dict(old) if old else {
+            "id": uuid.uuid4().hex[:8], "state": "draft", "created": _now(), "legs": [], "log": [],
+            "pnl": 0.0, "peak": None, "realised": 0.0, "exit_reason": None, "started": None, "ended": None,
+            "_prev": {},
+        }
+        a["name"] = str(body.get("name") or a.get("name") or "Algo")[:60]
+        mode = str(body.get("mode") or a.get("mode") or "monitor")
+        if mode not in ("monitor", "enter"):
+            raise AlgoError("mode must be monitor or enter")
+        product = str(body.get("product") or a.get("product") or "NRML").upper()
+        if product not in ("NRML", "MIS", "CNC"):
+            raise AlgoError("product must be NRML, MIS or CNC")
+        editable_legs = a["state"] in ("draft", "done", "stopped") and not any(
+            l["status"] == "open" for l in a.get("legs", []))
+        if "legs" in body and body["legs"] is not None:
+            if not editable_legs and old:
+                raise AlgoError("legs can't be changed while the algo holds open legs")
+            a["legs"] = self._clean_legs(body["legs"], mode)
+        a["mode"], a["product"] = mode, product
+
+        entry = {**_default_entry(), **(a.get("entry") or {}), **(body.get("entry") or {})}
+        if entry["type"] not in ("now", "time", "cross_above", "cross_below", "expr"):
+            raise AlgoError("unknown entry type")
+        a["entry"] = entry
+
+        exits = _default_exits()
+        for k, v in (a.get("exits") or {}).items():
+            exits[k] = {**exits.get(k, {}), **v}
+        for k, v in (body.get("exits") or {}).items():
+            if k in exits:
+                exits[k] = {**exits[k], **v}
+        for k in ("target", "stoploss"):
+            exits[k]["value"] = abs(float(exits[k]["value"] or 0))
+        exits["trail"]["activate"] = float(exits["trail"]["activate"] or 0)
+        exits["trail"]["trail"] = abs(float(exits["trail"]["trail"] or 0))
+        exits["leg_sl"]["pct"] = abs(float(exits["leg_sl"]["pct"] or 0))
+        for k in ("above", "below"):
+            v = exits["spot"].get(k)
+            exits["spot"][k] = float(v) if v not in (None, "") else None
+        a["exits"] = exits
+        if old:
+            for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
+                self.ev.reset(owner)
+        return a
+
+    # ---------------------------------------------------------------- API
+    def list(self) -> list[dict]:
+        with self.lock:
+            return [self.view(a) for a in self.algos]
+
+    def get(self, algo_id: str) -> dict:
+        a = next((x for x in self.algos if x["id"] == algo_id), None)
+        if not a:
+            raise KeyError(algo_id)
+        return a
+
+    def create(self, body: dict) -> dict:
+        with self.lock:
+            a = self._clean(body)
+            self.algos.append(a)
+            self._log(a, "Created")
+            return self.view(a)
+
+    def update(self, algo_id: str, body: dict) -> dict:
+        with self.lock:
+            old = self.get(algo_id)
+            if old["state"] in ("entering", "exiting"):
+                raise AlgoError("wait for the pending orders to finish before editing")
+            new = self._clean(body, old)
+            self.algos[self.algos.index(old)] = new
+            self._log(new, "Settings updated")
+            return self.view(new)
+
+    def delete(self, algo_id: str) -> None:
+        with self.lock:
+            a = self.get(algo_id)
+            if a["state"] in ACTIVE:
+                raise AlgoError("stop the algo before deleting it")
+            self.algos.remove(a)
+            self._save()
+
+    def start(self, algo_id: str) -> dict:
+        with self.lock:
+            a = self.get(algo_id)
+            saved = copy.deepcopy({k: a.get(k) for k in ("legs", "pnl", "peak", "realised", "state")})
+            try:
+                return self._start(a)
+            except AlgoError:
+                a.update(saved)  # a refused start leaves the algo exactly as it was
+                raise
+
+    def _start(self, a: dict) -> dict:
+        if True:
+            if a["state"] in ACTIVE:
+                raise AlgoError("already running")
+            if not self.data.ready:
+                raise AlgoError("data feed is not ready")
+            if not a["legs"]:
+                raise AlgoError("add at least one leg")
+            ex = a["exits"]
+            if not any(ex[k]["on"] for k in ex):
+                raise AlgoError("turn on at least one exit rule")
+            if ex["time"]["on"] and _hhmm_now() >= ex["time"]["at"]:
+                raise AlgoError(f"exit time {ex['time']['at']} has already passed today")
+            open_legs = [l for l in a["legs"] if l["status"] == "open"]
+            resuming = a["state"] == "stopped" and open_legs
+            if a["mode"] == "monitor" and not resuming:
+                self._adopt_positions(a)
+            if a["mode"] == "monitor" or resuming:
+                why = self._exit_reason(a, dry=True)
+                if why:
+                    raise AlgoError(f"an exit rule is already met: {why}")
+                a["state"] = "running"
+                if a["peak"] is None:
+                    a["peak"] = a["pnl"]
+            else:
+                if a["entry"]["type"] == "time" and _hhmm_now() >= a["entry"]["time"]:
+                    raise AlgoError(f"entry time {a['entry']['time']} has already passed today")
+                for l in a["legs"]:
+                    l.update(status="pending", entry_price=None, exit_price=None, entry_order=None,
+                             exit_order=None, exit_tries=0, note="")
+                a.update(state="waiting", pnl=0.0, peak=None, realised=0.0, exit_reason=None)
+            a["_prev"] = {}
+            a["started"], a["ended"] = _now(), None
+            for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
+                self.ev.reset(owner)
+            self.data.subscribe([l["token"] for l in a["legs"]])
+            self._log(a, "Started" + (" (monitoring)" if a["state"] == "running" else " (waiting for entry)"))
+            return self.view(a)
+
+    def stop(self, algo_id: str) -> dict:
+        with self.lock:
+            a = self.get(algo_id)
+            if a["state"] in ("entering", "exiting"):
+                raise AlgoError("orders are in flight; wait a moment")
+            if a["state"] not in ("waiting", "running"):
+                raise AlgoError("not running")
+            a["state"] = "stopped"
+            self._log(a, "Stopped. Open legs are left as they are")
+            return self.view(a)
+
+    def exit_now(self, algo_id: str) -> dict:
+        with self.lock:
+            a = self.get(algo_id)
+            if not any(l["status"] == "open" for l in a["legs"]):
+                raise AlgoError("no open legs to exit")
+            if a["state"] in ("entering", "exiting"):
+                raise AlgoError("orders are in flight; wait a moment")
+            a["state"] = "exiting"
+            a["exit_reason"] = "manual exit"
+            a["_exit_pending"] = True
+            self._log(a, "Manual exit requested", "warn")
+            return self.view(a)
+
+    def panic(self) -> int:
+        n = 0
+        with self.lock:
+            for a in self.algos:
+                if a["state"] == "waiting":
+                    a["state"] = "stopped"
+                    self._log(a, "Stopped by square-off-all", "warn")
+                elif any(l["status"] == "open" for l in a["legs"]) and a["state"] not in ("exiting",):
+                    a["state"] = "exiting"
+                    a["exit_reason"] = "square off all"
+                    a["_exit_pending"] = True
+                    self._log(a, "Square off all requested", "warn")
+                    n += 1
+        return n
+
+    # ---------------------------------------------------------------- monitoring
+    def _adopt_positions(self, a: dict) -> None:
+        """Monitor mode: take entry prices and live quantities from the broker's positions."""
+        pos = self.ev.positions(max_age=0)
+        for l in a["legs"]:
+            p = next((p for p in pos if (p.get("token") and int(p["token"]) == l["token"]) or p.get("symbol") == l["symbol"]), None)
+            held = int(p["qty"]) if p else 0
+            if held == 0:
+                raise AlgoError(f"no open position in {l['symbol']}")
+            if (held > 0) != (l["qty"] > 0):
+                raise AlgoError(f"{l['symbol']}: you are {'long' if held > 0 else 'short'}, but the leg says {l['side']}")
+            if abs(l["qty"]) > abs(held):
+                raise AlgoError(f"{l['symbol']}: leg is {abs(l['qty'])} but only {abs(held)} is held")
+            if not l.get("entry_price"):
+                l["entry_price"] = float(p["avg_price"])
+            l["status"] = "open"
+        a["realised"] = 0.0
+        a["pnl"] = self._pnl(a)
+        a["peak"] = None
+
+    def _ltp(self, token: int) -> Optional[float]:
+        t = self.hub.latest.get(token)
+        return t["ltp"] if t else None
+
+    def _pnl(self, a: dict) -> float:
+        total = a.get("realised", 0.0)
+        for l in a["legs"]:
+            if l["status"] in ("open", "exiting") and l["entry_price"] is not None:
+                ltp = self._ltp(l["token"])
+                if ltp is not None:
+                    total += (ltp - l["entry_price"]) * l["qty"]
+        return round(total, 2)
+
+    def _leg_loss_pct(self, l: dict) -> Optional[float]:
+        ltp = self._ltp(l["token"])
+        if ltp is None or not l["entry_price"]:
+            return None
+        move = (ltp - l["entry_price"]) / l["entry_price"] * 100
+        return -move if l["qty"] > 0 else move
+
+    def _exit_reason(self, a: dict, dry: bool = False) -> Optional[str]:
+        """The first exit rule that is met, as text; None if none. Per-leg SL is handled separately."""
+        ex, pnl = a["exits"], self._pnl(a)
+        a["pnl"] = pnl
+        if ex["target"]["on"] and pnl >= ex["target"]["value"]:
+            return f"target hit (P&L ₹{pnl:,.0f} ≥ ₹{ex['target']['value']:,.0f})"
+        if ex["stoploss"]["on"] and pnl <= -ex["stoploss"]["value"]:
+            return f"stop loss hit (P&L ₹{pnl:,.0f} ≤ -₹{ex['stoploss']['value']:,.0f})"
+        if ex["trail"]["on"] and a.get("peak") is not None and a["peak"] >= ex["trail"]["activate"]:
+            stop = a["peak"] - ex["trail"]["trail"]
+            if pnl <= stop:
+                return f"trailing stop hit (P&L ₹{pnl:,.0f} fell to ₹{stop:,.0f}, peak ₹{a['peak']:,.0f})"
+        if ex["time"]["on"] and _hhmm_now() >= ex["time"]["at"]:
+            return f"exit time {ex['time']['at']}"
+        if ex["spot"]["on"]:
+            try:
+                inst = self.ev.resolve(ex["spot"]["symbol"])
+                ltp = self.ev.tick(inst)["ltp"]
+                if ex["spot"]["above"] is not None and ltp >= ex["spot"]["above"]:
+                    return f"{inst.symbol} at {ltp:,.2f} ≥ {ex['spot']['above']:,.2f}"
+                if ex["spot"]["below"] is not None and ltp <= ex["spot"]["below"]:
+                    return f"{inst.symbol} at {ltp:,.2f} ≤ {ex['spot']['below']:,.2f}"
+            except ExprError as e:
+                a["_cond_error"] = f"underlying: {e.message}"
+        if ex["expr"]["on"] and ex["expr"]["expr"].strip():
+            try:
+                hit = to_bool(self.ev.evaluate(ex["expr"]["expr"], f"{a['id']}:exit"))
+                a["_exit_value"] = hit
+                if hit and not dry:
+                    return f"custom condition: {ex['expr']['expr']}"
+                if hit and dry:
+                    return f"custom condition is TRUE: {ex['expr']['expr']}"
+            except ExprError as e:
+                a["_exit_value"] = None
+                a["_cond_error"] = f"exit condition: {e.code} {e.message}"
+        return None
+
+    def _entry_met(self, a: dict) -> bool:
+        en, prev = a["entry"], a["_prev"]
+        t = en["type"]
+        if t == "now":
+            return True
+        if t == "time":
+            return _hhmm_now() >= en["time"]
+        if t in ("cross_above", "cross_below"):
+            try:
+                ltp = self.ev.tick(self.ev.resolve(en["symbol"]))["ltp"]
+            except ExprError as e:
+                a["_cond_error"] = f"entry: {e.message}"
+                return False
+            lvl = float(en["level"] or 0)
+            side = ltp > lvl
+            last = prev.get("side")
+            prev["side"] = side
+            if last is None:
+                return False
+            return (not last and side) if t == "cross_above" else (last and not side)
+        try:
+            v = to_bool(self.ev.evaluate(en["expr"], f"{a['id']}:entry"))
+        except ExprError as e:
+            a["_cond_error"] = f"entry condition: {e.code} {e.message}"
+            return False
+        last = prev.get("expr")
+        prev["expr"] = v
+        a["_entry_value"] = v
+        return last is False and v  # only on a FALSE -> TRUE change
+
+    # ---------------------------------------------------------------- orders
+    def _refresh_orders(self) -> None:
+        if _now() - self._orders_at < 1.5:
+            return
+        try:
+            self._orders = {str(o["id"]): o for o in self._get_broker().orders()}
+        except Exception as e:
+            log.warning("order refresh: %s", e)
+        self._orders_at = _now()
+
+    def _send(self, a: dict, l: dict, side: str, qty: int, what: str) -> Optional[str]:
+        msg = ""
+        self.lock.release()  # don't block the API while the broker call is in flight
+        try:
+            oid = str(self._place(l["token"], side, qty, "MARKET", 0.0, a["product"]))
+        except Exception as e:
+            msg = getattr(e, "detail", None) or str(e)
+            oid = None
+        finally:
+            self.lock.acquire()
+        if oid:
+            self._log(a, f"{what}: {side} {qty} {l['symbol']} · order {oid}")
+        else:
+            self._log(a, f"{what} FAILED for {l['symbol']}: {msg}", "error")
+        return oid
+
+    def _do_entry(self, a: dict) -> None:
+        # buys first, so hedges are in place before short legs
+        for l in sorted(a["legs"], key=lambda x: x["side"] != "BUY"):
+            oid = self._send(a, l, l["side"], abs(l["qty"]), "Entry")
+            if oid:
+                l.update(entry_order=oid, status="entering")
+            else:
+                l.update(status="error", note="entry order failed")
+
+    def _do_exit(self, a: dict, legs: list[dict]) -> None:
+        held = {}
+        for p in self.ev.positions(max_age=0):
+            if p.get("token"):
+                held[int(p["token"])] = held.get(int(p["token"]), 0) + int(p.get("qty") or 0)
+        # buy back shorts before selling longs
+        for l in sorted(legs, key=lambda x: x["qty"] > 0):
+            h = held.get(l["token"], 0)
+            if h == 0 or (h > 0) != (l["qty"] > 0):
+                ltp = self._ltp(l["token"])
+                l.update(status="closed", exit_price=ltp, note="already flat at the broker; nothing sent")
+                if ltp is not None and l["entry_price"] is not None:
+                    a["realised"] += (ltp - l["entry_price"]) * l["qty"]
+                self._log(a, f"{l['symbol']} is already flat at the broker; skipped", "warn")
+                continue
+            qty = min(abs(l["qty"]), abs(h))
+            side = "SELL" if l["qty"] > 0 else "BUY"
+            oid = self._send(a, l, side, qty, "Exit")
+            l["exit_tries"] += 1
+            if oid:
+                l.update(exit_order=oid, status="exiting", exit_qty=qty if l["qty"] > 0 else -qty)
+            else:
+                l["note"] = "exit order failed"
+
+    def _track(self, a: dict) -> None:
+        """Move legs along as their orders fill or fail."""
+        self._refresh_orders()
+        for l in a["legs"]:
+            if l["status"] == "entering":
+                o = self._orders.get(str(l["entry_order"]))
+                st = str(o.get("status", "")).upper() if o else ""
+                if st in FILLED:
+                    l["entry_price"] = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
+                    l["status"] = "open"
+                    self._log(a, f"Entry filled: {l['symbol']} @ {l['entry_price']:.2f}")
+                elif st in FAILED:
+                    l.update(status="error", note=f"entry {st.lower()}: {o.get('message', '')}")
+                    self._log(a, f"Entry {st} for {l['symbol']}: {o.get('message', '')}", "error")
+            elif l["status"] == "exiting":
+                o = self._orders.get(str(l["exit_order"]))
+                st = str(o.get("status", "")).upper() if o else ""
+                if st in FILLED:
+                    px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
+                    l.update(exit_price=px, status="closed")
+                    a["realised"] += (px - l["entry_price"]) * l.get("exit_qty", l["qty"])
+                    self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}")
+                elif st in FAILED:
+                    l["status"] = "open"
+                    l["note"] = f"exit {st.lower()}: {o.get('message', '')}"
+                    self._log(a, f"Exit {st} for {l['symbol']}: {o.get('message', '')}", "error")
+
+    # ---------------------------------------------------------------- loop
+    def step(self) -> None:
+        with self.lock:
+            work = [a for a in self.algos if a["state"] in ACTIVE]
+        for a in work:
+            with self.lock:  # API actions (stop / exit / edit) wait for this algo's step
+                try:
+                    self._step_algo(a)
+                except Exception:
+                    log.exception("algo %s step failed", a.get("name"))
+        self.hub.event({"type": "algos", "algos": self.list()})
+        if work and _now() - self._dirty_at > 5:
+            self._dirty_at = _now()
+            self._save()
+
+    def _step_algo(self, a: dict) -> None:
+        a.pop("_cond_error", None)
+        self.data.subscribe([l["token"] for l in a["legs"]])
+        st = a["state"]
+
+        if st == "waiting":
+            if self._entry_met(a):
+                self._log(a, "Entry condition met; placing entry orders")
+                a["state"] = "entering"
+                self._do_entry(a)
+                self._orders_at = 0
+            return
+
+        if st == "entering":
+            self._track(a)
+            legs = a["legs"]
+            if any(l["status"] == "entering" for l in legs):
+                return
+            bad = [l for l in legs if l["status"] == "error"]
+            if bad:
+                a["state"] = "stopped"
+                self._log(a, f"{len(bad)} leg(s) failed to enter. Algo stopped; filled legs are still open. "
+                             "Exit them or restart the algo to monitor them.", "error")
+            else:
+                a.update(state="running", peak=0.0)
+                self._log(a, "All legs filled; monitoring")
+            return
+
+        if st == "running":
+            ex = a["exits"]
+            if ex["leg_sl"]["on"] and ex["leg_sl"]["pct"] > 0:
+                hit = [l for l in a["legs"] if l["status"] == "open"
+                       and (self._leg_loss_pct(l) or 0) >= ex["leg_sl"]["pct"]]
+                if hit:
+                    for l in hit:
+                        self._log(a, f"Leg stop loss: {l['symbol']} lost ≥{ex['leg_sl']['pct']:g}% of entry premium", "warn")
+                    self._do_exit(a, hit)
+                    self._orders_at = 0
+            reason = self._exit_reason(a)
+            a["peak"] = a["pnl"] if a.get("peak") is None else max(a["peak"], a["pnl"])
+            if reason:
+                a["exit_reason"] = reason
+                a["state"] = "exiting"
+                a["_exit_pending"] = True
+                self._log(a, f"Exit: {reason}", "warn")
+            else:
+                self._track(a)
+                if not any(l["status"] in ("open", "exiting") for l in a["legs"]):
+                    a.update(state="done", ended=_now(), exit_reason=a.get("exit_reason") or "all legs closed")
+                    self._log(a, f"All legs closed. Realised ₹{a['realised']:,.2f}")
+                    return
+            if a["state"] != "exiting":
+                return
+
+        if a["state"] == "exiting":
+            if a.pop("_exit_pending", False):
+                self._do_exit(a, [l for l in a["legs"] if l["status"] == "open"])
+                self._orders_at = 0
+                return
+            self._track(a)
+            open_legs = [l for l in a["legs"] if l["status"] == "open"]
+            retry = [l for l in open_legs if l["exit_tries"] < MAX_EXIT_RETRIES]
+            if retry:
+                self._log(a, f"Retrying exit for {len(retry)} leg(s)", "warn")
+                self._do_exit(a, retry)
+                self._orders_at = 0
+                return
+            if any(l["status"] == "exiting" for l in a["legs"]):
+                return
+            a["pnl"] = self._pnl(a)
+            if open_legs:
+                a["state"] = "stopped"
+                self._log(a, f"EXIT FAILED for {len(open_legs)} leg(s) after {MAX_EXIT_RETRIES} tries. "
+                             "Close them manually.", "error")
+            else:
+                a.update(state="done", ended=_now(), pnl=round(a["realised"], 2))
+                self._log(a, f"Exited ({a['exit_reason']}). Realised ₹{a['realised']:,.2f}")
+
+    def view(self, a: dict) -> dict:
+        v = {k: val for k, val in a.items() if not k.startswith("_")}
+        legs = []
+        for l in a["legs"]:
+            ltp = self._ltp(l["token"])
+            pnl = None
+            if l["entry_price"] is not None:
+                if l["status"] == "closed" and l["exit_price"] is not None:
+                    pnl = (l["exit_price"] - l["entry_price"]) * l.get("exit_qty", l["qty"])
+                elif ltp is not None:
+                    pnl = (ltp - l["entry_price"]) * l["qty"]
+            legs.append({**l, "ltp": ltp, "pnl": round(pnl, 2) if pnl is not None else None,
+                         "loss_pct": self._leg_loss_pct(l) if l["status"] == "open" else None})
+        v["legs"] = legs
+        if a["state"] in ("running", "stopped", "exiting"):
+            v["pnl"] = self._pnl(a)
+        tr = a["exits"]["trail"]
+        v["trail_stop"] = (a["peak"] - tr["trail"]) if tr["on"] and a.get("peak") is not None and a["peak"] >= tr["activate"] else None
+        v["cond_error"] = a.get("_cond_error")
+        v["entry_value"] = a.get("_entry_value")
+        v["exit_value"] = a.get("_exit_value")
+        return v
+
+    def start_loop(self) -> None:
+        threading.Thread(target=self._loop, daemon=True, name="algo-engine").start()
+
+    def _loop(self) -> None:
+        while True:
+            t0 = _now()
+            try:
+                if self.data.ready:
+                    self.step()
+            except Exception:
+                log.exception("algo loop failed")
+            time.sleep(max(0.1, self.interval - (_now() - t0)))

@@ -45,7 +45,7 @@ KITE_ACCESS_TOKEN = _env("KITE_ACCESS_TOKEN")  # optional: paste a token generat
 RISK_FREE_RATE = float(_env("RISK_FREE_RATE", "0.065"))
 OPTION_CHAIN_STRIKES = int(_env("OPTION_CHAIN_STRIKES", "20"))  # strikes each side of ATM
 
-# Algo sheet: seconds between recalculations (rules are checked on every pass)
-SHEET_INTERVAL = float(_env("SHEET_INTERVAL", "1"))
+# Algos: seconds between checks of entry / exit rules
+ALGO_INTERVAL = float(_env("ALGO_INTERVAL", "1"))
 
 UNDERLYING = "NIFTY"

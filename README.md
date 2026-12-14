@@ -8,7 +8,7 @@ A browser-based trading terminal for NIFTY and NSE F&O, built on Zerodha Kite Co
 - **F&O watchlist**: every F&O underlying with spot, near-month future and lot size
 - **Order book and positions**: live P&L, cancel, one-click exit
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, and one-click basket orders
-- **Algo sheet**: an Excel-style grid with formulas on live data (`=LTP("NIFTY")`, `=EMA("NIFTY","5m",9)`, `=OPT("NIFTY",ATM("NIFTY"),"CE")`, `=CROSSUP(B4,B5)` …) and rules that place orders when a cell turns TRUE
+- **Algos**: group a few legs (positions you already hold, or new trades) and give them rules, such as "square everything off when the combined profit reaches ₹1,000". The server watches them and places the orders itself. Rules can be target, stop loss, trailing stop, time, price level, per-leg stop, or a custom condition written with a function library (`RSI("NIFTY","5m") > 70`, `CROSSUP(EMA("NIFTY","5m",9), EMA("NIFTY","5m",21))` …)
 - **Data provider**: **Zerodha Kite Connect** (`kiteconnect`), plus a **mock** feed that works with no keys
 - **Paper trading by default**: real orders only go out when you explicitly enable them
 
@@ -46,7 +46,7 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `DATA_PROVIDER` | `kite` / `mock` | Source of quotes, candles, the option chain and the instrument list |
 | `BROKER` | `paper` / `kite` | Where orders go. `paper` simulates fills against the live Kite feed |
 | `ALLOW_LIVE_ORDERS` | `false` / `true` | Real orders are refused unless this is `true` |
-| `SHEET_INTERVAL` | seconds (default `1`) | How often the algo sheet recalculates and checks rules |
+| `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
 
 To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`.
 
@@ -58,15 +58,29 @@ To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`
 
 Kite's historical candles need the Historical Data add-on on your Kite Connect subscription. Without it, the chart shows an error and everything else keeps working.
 
-## Algo sheet
+## Algos
 
-The **Algo Sheet** tab is a 12 × 50 grid (A1:L50). It works like Excel, and the server recalculates it every second from the live Kite feed. It keeps running when the browser tab is closed.
+The **Algos** tab is where you automate entries and exits. An algo is a group of legs plus rules. The server runs it every second from the live Kite feed. It keeps running when the browser tab is closed, and an active algo resumes after a server restart.
 
-- Type a value, or a formula starting with `=`. Cells can reference other cells (`=B9+B11`) and ranges (`=SUM(B2:B5)`).
-- Arrow keys move around; Enter or F2 edits; Delete clears. While typing a formula, clicking a cell inserts its reference.
-- You can paste a block straight from Excel or Google Sheets. Import and export use CSV.
-- The cells a selected formula reads are shaded, so dependencies stay visible.
-- **Functions** opens a searchable reference. The main groups:
+1. **+ New algo**, then pick a type:
+   - **Monitor positions I hold**: add legs with **+ From my positions**. The algo uses your average price as the entry and only ever exits.
+   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met.
+2. Tick the **exit rules** you want. When any ticked rule is met, every open leg is squared off at market.
+
+| Rule | Exits when |
+|---|---|
+| Target | combined P&L of the legs ≥ ₹X |
+| Stop loss | combined P&L ≤ −₹X |
+| Trailing stop | profit has reached ₹A, then falls ₹T from its peak |
+| Time | the clock reaches HH:MM IST |
+| Price level | a symbol (default NIFTY) goes above or below a level |
+| Per-leg stop | one leg loses X% of its entry premium. Only that leg is closed. |
+| Custom | a condition you write is TRUE |
+
+3. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, or when a custom condition turns TRUE.
+4. **Start**. The panel shows live combined P&L, the peak, the trailing stop, a meter between stop loss and target, per-leg P&L, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
+
+**Custom conditions** use the function library. **Test** shows the current value, and **Available functions** lists everything:
 
 | Group | Functions |
 |---|---|
@@ -80,16 +94,12 @@ The **Algo Sheet** tab is a 12 × 50 grid (A1:L50). It works like Excel, and the
 
 Instruments can be written as `"NIFTY"`, `"RELIANCE"`, `"NIFTY FUT"`, `"NIFTY 26000 CE"` (nearest expiry) or an exact Kite symbol such as `"NFO:NIFTY26DEC26000CE"`.
 
-**Rules** (right-hand panel) turn the sheet into an algo. Each rule has a condition, a side, an instrument, lots, an order type and a product. Fields starting with `=` are formulas, so a rule can trade whatever symbol a cell computes, for example the ATM call.
-
 Safety model:
-- Rules only place orders while **Auto-trading** is ON. It starts OFF every time the server starts.
-- A rule fires when its condition **changes from FALSE to TRUE**. It never fires just because the condition was already TRUE when you armed it or switched auto-trading on.
-- Each rule has a fire limit (default 1, after which it disarms itself) and a cooldown. Editing a rule disarms it.
-- Orders take the same path as manual orders. They are paper trades by default, and real only with `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`.
-- Every placement, error and disarm appears in the Activity log.
-
-The sheet starts with an example: EMA 9/21 crossover on NIFTY 5m, RSI filter, a trading window and ATM option lookup, plus one disarmed rule that buys the ATM call on a bullish cross.
+- **Start refuses** if no exit rule is ticked, if a rule would already trigger (for example, profit is already past the target), or if the exit or entry time has passed. In monitor mode it also refuses if a leg doesn't match what you hold (wrong side, or more lots than you have).
+- Cross and custom **entries fire on a change**, not on a state. If the condition is already TRUE when you start, the algo waits for it to turn FALSE and then TRUE again.
+- Before exiting, the algo re-reads your positions and skips any leg you already closed by hand, so it never reverses a position. Shorts are bought back before longs are sold.
+- A failed exit order is retried up to 3 times. After that the algo stops and the log says **EXIT FAILED**: close those legs yourself.
+- Orders take the same path as manual orders. They are paper trades by default, and real only with `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`. The Start confirmation says which mode is on.
 
 ## How it works
 
@@ -102,14 +112,15 @@ backend/
   greeks.py        Black-Scholes price, Greeks, implied volatility
   paper.py         paper broker (market / limit / SL / SL-M, positions, P&L)
   watchlists.py    watchlists in data/watchlists.json
-  sheet/           algo sheet: formula.py (parser), functions.py (library), engine.py (recalc + rules)
+  algos.py         algo engine: legs, entry/exit rules, order tracking, data/algos.json
+  expr/            custom conditions: formula.py (parser), functions.py (library), evaluator.py
 frontend/          plain HTML/CSS/ES modules, no build step
   js/chart.js      TradingView lightweight-charts candles
   js/chain.js      option chain
   js/strategy.js   strategy builder and payoff chart
   js/orders.js     order ticket, order book, positions
   js/watchlist.js  watchlists, F&O list, search
-  js/sheet.js      algo sheet grid, rules, activity log
+  js/algos.js      algos tab: legs, rules, live P&L, activity log
 ```
 
 - Greeks use spot, `RISK_FREE_RATE` (default 6.5%) and expiry at 15:30 IST. IV is solved from the bid/ask mid when both sides are quoted, and from LTP otherwise. Theta is per calendar day; vega is per 1 vol point.
@@ -117,6 +128,6 @@ frontend/          plain HTML/CSS/ES modules, no build step
 
 ## Safety
 
-- `.env` (keys) and `data/` (access tokens, paper orders, sheet, watchlists) are git-ignored. Never commit them.
-- The default broker is `paper`. With a real broker, orders are still refused until `ALLOW_LIVE_ORDERS=true`, and the header shows a red **LIVE ORDERS** badge when they're on. The algo sheet's Auto-trading switch also turns red in live mode.
+- `.env` (keys) and `data/` (access tokens, paper orders, algos, watchlists) are git-ignored. Never commit them.
+- The default broker is `paper`. With a real broker, orders are still refused until `ALLOW_LIVE_ORDERS=true`, and the header shows a red **LIVE ORDERS** badge when they're on. Starting an algo asks for confirmation and says whether its orders will be paper or real.
 - This is a personal tool, not investment advice. Test with paper trading first.

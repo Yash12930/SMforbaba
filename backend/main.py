@@ -19,8 +19,9 @@ from .greeks import greeks, implied_vol, years_to_expiry
 from .hub import Client, TickHub
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
-from .sheet.engine import SheetEngine
-from .sheet.formula import SheetError
+from .algos import AlgoEngine, AlgoError
+from .expr.evaluator import Evaluator
+from .expr.functions import reference as function_reference
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("terminal")
@@ -38,11 +39,12 @@ else:
     providers[broker.name] = broker
 
 
-def _sheet_place(token: int, side: str, qty: int, order_type: str, price: float, product: str) -> str:
+def _algo_place(token: int, side: str, qty: int, order_type: str, price: float, product: str) -> str:
     return _place(OrderIn(token=token, side=side, qty=qty, order_type=order_type, price=price, product=product))
 
 
-sheet = SheetEngine(lambda: data, lambda: broker, _sheet_place, hub, config.SHEET_INTERVAL)
+evaluator = Evaluator(lambda: data, lambda: broker, hub)
+algos = AlgoEngine(lambda: data, lambda: broker, _algo_place, hub, evaluator, config.ALGO_INTERVAL)
 
 
 def _start_in_background(p: Provider) -> None:
@@ -54,7 +56,7 @@ async def lifespan(_app: FastAPI):
     task = asyncio.create_task(hub.run())
     for p in providers.values():
         _start_in_background(p)
-    sheet.start()
+    algos.start_loop()
     yield
     task.cancel()
 
@@ -446,83 +448,72 @@ def paper_reset():
     return {"ok": True}
 
 
-# -- algo sheet ---------------------------------------------------------------
-class CellsIn(BaseModel):
-    cells: dict[str, Optional[str]]
+# -- algos ------------------------------------------------------------------
+class ExprIn(BaseModel):
+    expr: str
 
 
-class EngineIn(BaseModel):
-    enabled: bool
-
-
-class RuleIn(BaseModel):
-    name: str = "Rule"
-    condition: str
-    side: str = "BUY"
-    symbol: str
-    lots: str = "1"
-    order_type: str = "MARKET"
-    price: str = ""
-    product: str = "NRML"
-    max_fires: int = 1
-    cooldown: int = 60
-
-
-class ArmIn(BaseModel):
-    armed: bool
-    reset: bool = False
-
-
-@app.get("/api/sheet")
-def sheet_get():
-    return sheet.snapshot(full=True)
-
-
-@app.put("/api/sheet/cells")
-def sheet_cells(body: CellsIn):
-    if len(body.cells) > 2000:
-        raise HTTPException(400, "too many cells in one update")
+def _algo_call(fn, *args):
     try:
-        sheet.set_cells({k: v or "" for k, v in body.cells.items()})
-    except SheetError as e:
-        raise HTTPException(400, e.message)
-    return sheet.snapshot(full=True)
-
-
-@app.post("/api/sheet/engine")
-def sheet_engine(body: EngineIn):
-    sheet.set_enabled(body.enabled)
-    return sheet.snapshot(full=False)
-
-
-@app.post("/api/sheet/rules")
-def sheet_rule_create(body: RuleIn):
-    return sheet.upsert_rule(body.model_dump())
-
-
-@app.put("/api/sheet/rules/{rule_id}")
-def sheet_rule_update(rule_id: str, body: RuleIn):
-    try:
-        return sheet.upsert_rule(body.model_dump(), rule_id)
+        return fn(*args)
     except KeyError:
-        raise HTTPException(404, "rule not found")
+        raise HTTPException(404, "algo not found")
+    except AlgoError as e:
+        raise HTTPException(400, str(e))
 
 
-@app.delete("/api/sheet/rules/{rule_id}")
-def sheet_rule_delete(rule_id: str):
-    try:
-        sheet.delete_rule(rule_id)
-    except KeyError:
-        raise HTTPException(404, "rule not found")
+@app.get("/api/algos")
+def algos_list():
+    return algos.list()
+
+
+@app.post("/api/algos")
+def algos_create(body: dict):
+    _require_ready()
+    return _algo_call(algos.create, body)
+
+
+@app.put("/api/algos/{algo_id}")
+def algos_update(algo_id: str, body: dict):
+    _require_ready()
+    return _algo_call(algos.update, algo_id, body)
+
+
+@app.delete("/api/algos/{algo_id}")
+def algos_delete(algo_id: str):
+    _algo_call(algos.delete, algo_id)
     return {"ok": True}
 
 
-@app.post("/api/sheet/rules/{rule_id}/arm")
-def sheet_rule_arm(rule_id: str, body: ArmIn):
-    try:
-        return sheet.arm_rule(rule_id, body.armed, body.reset)
-    except KeyError:
-        raise HTTPException(404, "rule not found")
+@app.post("/api/algos/{algo_id}/start")
+def algos_start(algo_id: str):
+    return _algo_call(algos.start, algo_id)
+
+
+@app.post("/api/algos/{algo_id}/stop")
+def algos_stop(algo_id: str):
+    return _algo_call(algos.stop, algo_id)
+
+
+@app.post("/api/algos/{algo_id}/exit")
+def algos_exit(algo_id: str):
+    return _algo_call(algos.exit_now, algo_id)
+
+
+@app.post("/api/algos/panic")
+def algos_panic():
+    return {"exiting": algos.panic()}
+
+
+@app.post("/api/expr/test")
+def expr_test(body: ExprIn):
+    _require_ready()
+    return evaluator.test(body.expr)
+
+
+@app.get("/api/expr/functions")
+def expr_functions():
+    return function_reference()
 
 
 # -- websocket ----------------------------------------------------------------

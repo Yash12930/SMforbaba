@@ -1,4 +1,4 @@
-"""Built-in sheet functions. Each takes (ctx, args) with args already evaluated (ranges arrive as lists).
+"""Built-in functions for custom conditions. Each takes (ctx, args) with args already evaluated (ranges arrive as lists).
 
 ctx gives access to live data: ctx.inst(x), ctx.tick(inst), ctx.candles(inst, interval),
 ctx.position(inst), ctx.state (per call-site memory for CROSSUP / LATCH / PREV).
@@ -318,7 +318,7 @@ def _mkt(ctx, a):
 
 
 # ---------------------------------------------------------------- stateful signals
-@fn("CROSSUP", "CROSSUP(a, b)", "TRUE on the recalculation where a crosses above b", "Signals", (2, 2))
+@fn("CROSSUP", "CROSSUP(a, b)", "TRUE on the check where a crosses above b", "Signals", (2, 2))
 def _crossup(ctx, a):
     d = to_num(a[0]) - to_num(a[1])
     prev = ctx.state.get("d")
@@ -326,7 +326,7 @@ def _crossup(ctx, a):
     return prev is not None and prev <= 0 < d
 
 
-@fn("CROSSDOWN", "CROSSDOWN(a, b)", "TRUE on the recalculation where a crosses below b", "Signals", (2, 2))
+@fn("CROSSDOWN", "CROSSDOWN(a, b)", "TRUE on the check where a crosses below b", "Signals", (2, 2))
 def _crossdown(ctx, a):
     d = to_num(a[0]) - to_num(a[1])
     prev = ctx.state.get("d")
@@ -355,7 +355,7 @@ def _latch(ctx, a):
     return on
 
 
-@fn("PREV", "PREV(value)", "The value this expression had on the previous recalculation", "Signals", (1, 1))
+@fn("PREV", "PREV(value)", "The value this expression had on the previous check", "Signals", (1, 1))
 def _prev(ctx, a):
     prev = ctx.state.get("v")
     ctx.state["v"] = a[0]
