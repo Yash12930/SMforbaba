@@ -107,6 +107,14 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 
 **Groups.** Each leg is in group A or B (the Group column). With the group rule on, each batch of legs you add goes into the next group. Pick 2 options and add them (group A), then pick 2 more and add them (group B).
 
+**Sounds.** Every algo event makes a sound, on whichever tab of the page is open:
+- **Rule or entry condition met:** a rising chime, played twice. The message stays until you click it, and a desktop notification appears if the tab is in the background.
+- **Order sent:** two short beeps.
+- **Order filled:** one high ping.
+- **Order failed or refused:** a low buzz, with an error message.
+
+**🔔 Sound on / 🔕 Sound off** in the Algos toolbar turns them off and on; turning them on plays a sample. Browsers only allow sound after you've clicked somewhere on the page once.
+
 3. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, or when a custom condition turns TRUE.
 4. **Start**. The panel shows live combined P&L, the peak, the trailing stop, a meter between stop loss and target, per-leg P&L, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
 

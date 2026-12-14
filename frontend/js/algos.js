@@ -2,6 +2,7 @@
 import { api, Feed } from "./api.js";
 import { px, int, cls, signed, el, toast, instLabel } from "./fmt.js";
 import { getOrderMode } from "./orders.js";
+import { play, soundOn, setSoundOn } from "./sound.js";
 
 const A = { list: [], sel: null, form: null, dirty: false, picker: null, functions: null, desk: null };
 
@@ -26,28 +27,31 @@ export async function initAlgos() {
   Feed.onEvent((ev) => {
     if (ev.desk && A.desk && ev.desk !== A.desk) return;  // the other desk's algos (paper vs live)
     if (ev.type === "algos") { A.list = ev.algos; renderList(); patchLive(); }
-    else if (ev.type === "algo_log" && ev.entry.level === "error") toast(`${ev.name}: ${ev.entry.msg}`, "err");
-    else if (ev.type === "algo_log" && ev.entry.level === "alert") alertUser(ev.name, ev.entry.msg);
+    else if (ev.type === "algo_log") notify(ev);
   });
+  const snd = document.getElementById("al-sound");
+  const drawSound = () => { snd.textContent = soundOn() ? "🔔 Sound on" : "🔕 Sound off"; snd.classList.toggle("off", !soundOn()); };
+  snd.addEventListener("click", () => { setSoundOn(!soundOn()); drawSound(); if (soundOn()) play("condition", true); });
+  drawSound();
   try { A.list = await api("/api/algos"); } catch (e) { toast(`Algos: ${e.message}`, "err"); }
   renderList();
   if (A.list.length) select(A.list[0].id); else renderEmpty();
 }
 
-// A watch-only algo hit a rule: on-screen message that stays until clicked, a beep, and a desktop
-// notification when the tab is in the background (if the browser allows it).
-function alertUser(name, msg) {
-  const t = el("div", { class: "toast alert", title: "Click to dismiss", onclick: () => t.remove() }, el("b", {}, name), el("div", {}, msg));
-  document.getElementById("toasts").append(t);
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    [0, 0.25, 0.5].forEach((at) => {
-      const o = ctx.createOscillator(), g = ctx.createGain();
-      o.frequency.value = 880; g.gain.value = 0.15;
-      o.connect(g).connect(ctx.destination); o.start(ctx.currentTime + at); o.stop(ctx.currentTime + at + 0.15);
-    });
-  } catch { /* no audio */ }
-  if (document.hidden && "Notification" in window && Notification.permission === "granted") new Notification(name, { body: msg });
+// What an algo did, as the server tagged it: a sound for each kind, and a message.
+//   condition: a rule / entry condition was met -> chime, message that stays until clicked, desktop notification
+//   order / fill: an order was sent / filled   -> beep or ping, short message
+//   error: an order failed or was refused       -> buzz, error message, desktop notification
+function notify(ev) {
+  const kind = ev.notify, msg = ev.entry.msg;
+  if (!kind) return;
+  play(kind);
+  if (kind === "condition") {
+    const t = el("div", { class: "toast alert", title: "Click to dismiss", onclick: () => t.remove() }, el("b", {}, ev.name), el("div", {}, msg));
+    document.getElementById("toasts").append(t);
+  } else toast(`${ev.name}: ${msg}`, kind === "error" ? "err" : "ok");
+  if ((kind === "condition" || kind === "error") && document.hidden && "Notification" in window && Notification.permission === "granted")
+    new Notification(ev.name, { body: msg });
 }
 
 const current = () => A.list.find((a) => a.id === A.sel);
@@ -149,7 +153,6 @@ async function action(kind) {
     const f = A.form;
     if (f.mode === "watch") {
       if (!confirm(`Start watching "${f.name}"?\n\nIt tracks ${f.legs.length} leg(s) from their prices right now and alerts you when a rule is met. No orders are sent.`)) return;
-      if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
     } else {
       const what = f.mode === "monitor"
         ? `watch ${f.legs.length} position leg(s) and square them off when an exit rule is met`
@@ -158,6 +161,7 @@ async function action(kind) {
       if (!confirm(`Start "${f.name}"?\n\nIt will ${what}, using ${where}.`)) return;
     }
   }
+  if (kind === "start" && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
   if (kind === "exit" && !confirm(a.mode === "watch" ? `Stop watching "${a.name}" and mark its legs closed at the last price? No orders are sent.` : `Square off all open legs of "${a.name}" at market now?`)) return;
   if (kind === "delete") {
     if (!confirm(`Delete "${a.name}"?`)) return;

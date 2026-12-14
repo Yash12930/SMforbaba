@@ -335,6 +335,7 @@ select.grp { border: 1px solid var(--border); }
 .toast { background: var(--panel-2); border: 1px solid var(--border); border-left: 3px solid var(--accent); padding: 9px 12px; border-radius: 4px; min-width: 260px; max-width: 420px; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
 .toast.err { border-left-color: var(--down); }
 .toast.ok { border-left-color: var(--up); }
+#al-sound.off { color: var(--faint); }
 .toast.alert { border-left-color: var(--warn); border-color: var(--warn); cursor: pointer; }
 .toast.alert b { color: var(--warn); display: block; margin-bottom: 3px; }
 

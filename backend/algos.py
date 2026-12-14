@@ -113,11 +113,14 @@ class AlgoEngine:
             out = [{k: v for k, v in a.items() if not k.startswith("_")} for a in self.algos]
         self.state_file.write_text(json.dumps(out, indent=1))
 
-    def _log(self, a: dict, msg: str, level: str = "info", save: bool = True) -> None:
+    def _log(self, a: dict, msg: str, level: str = "info", save: bool = True, notify: Optional[str] = None) -> None:
+        """notify tags what the page should make noise about: condition (a rule or entry condition was met),
+        order (an order was sent), fill (an order filled) or error. Errors are always notified."""
         entry = {"time": datetime.now(IST).strftime("%H:%M:%S"), "msg": msg, "level": level}
         a["log"] = ([entry] + a.get("log", []))[:200]
         log.info("algo %s%s: %s", "[paper] " if self.desk == "paper" else "", a.get("name"), msg)
-        self.hub.event({"type": "algo_log", "desk": self.desk, "id": a["id"], "name": a.get("name"), "entry": entry})
+        self.hub.event({"type": "algo_log", "desk": self.desk, "id": a["id"], "name": a.get("name"), "entry": entry,
+                        "notify": notify or ("error" if level == "error" else None)})
         if save:
             self._save()
 
@@ -504,7 +507,7 @@ class AlgoEngine:
         finally:
             self.lock.acquire()
         if oid:
-            self._log(a, f"{what}: {side} {qty} {l['symbol']} · order {oid}")
+            self._log(a, f"{what}: {side} {qty} {l['symbol']} · order {oid}", notify="order")
         else:
             self._log(a, f"{what} FAILED for {l['symbol']}: {msg}", "error")
         return oid
@@ -555,7 +558,7 @@ class AlgoEngine:
                 a["realised"] += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
             names.append(f"{'SELL' if l['qty'] > 0 else 'BUY'} {l['symbol']}" + (f" @ {ltp:.2f}" if ltp is not None else ""))
         self._log(a, f"ALERT: {why or 'rule met'}. Watch only, nothing sent. "
-                     f"You would now: {', '.join(names)}", "alert")
+                     f"You would now: {', '.join(names)}", "alert", notify="condition")
 
     def _partial_exit(self, a: dict, legs: list[dict], why: Optional[str] = None) -> None:
         """Exit some legs while the algo keeps running (per-leg stop, group rule). Gives up after MAX_EXIT_RETRIES."""
@@ -578,7 +581,7 @@ class AlgoEngine:
                 if st in FILLED:
                     l["entry_price"] = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l["status"] = "open"
-                    self._log(a, f"Entry filled: {l['symbol']} @ {l['entry_price']:.2f}")
+                    self._log(a, f"Entry filled: {l['symbol']} @ {l['entry_price']:.2f}", notify="fill")
                 elif st in FAILED:
                     l.update(status="error", note=f"entry {st.lower()}: {o.get('message', '')}")
                     self._log(a, f"Entry {st} for {l['symbol']}: {o.get('message', '')}", "error")
@@ -589,7 +592,7 @@ class AlgoEngine:
                     px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l.update(exit_price=px, status="closed")
                     a["realised"] += (px - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
-                    self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}")
+                    self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}", notify="fill")
                 elif st in FAILED:
                     l["status"] = "open"
                     l["note"] = f"exit {st.lower()}: {o.get('message', '')}"
@@ -617,7 +620,7 @@ class AlgoEngine:
 
         if st == "waiting":
             if self._entry_met(a):
-                self._log(a, "Entry condition met; placing entry orders")
+                self._log(a, "Entry condition met; placing entry orders", notify="condition")
                 a["state"] = "entering"
                 self._do_entry(a)
                 self._orders_at = 0
@@ -640,6 +643,7 @@ class AlgoEngine:
 
         if st == "running":
             ex = a["exits"]
+            cond = None if a["mode"] == "watch" else "condition"  # watch mode notifies on its ALERT line instead
             if a["mode"] == "watch":  # a leg with no price at Start is priced from its first tick
                 for l in a["legs"]:
                     if l["status"] == "open" and l["entry_price"] is None:
@@ -649,7 +653,7 @@ class AlgoEngine:
                        and (self._leg_loss_pct(l) or 0) >= ex["leg_sl"]["pct"]]
                 if hit:
                     for l in hit:
-                        self._log(a, f"Leg stop loss: {l['symbol']} lost ≥{ex['leg_sl']['pct']:g}% of entry premium", "warn")
+                        self._log(a, f"Leg stop loss: {l['symbol']} lost ≥{ex['leg_sl']['pct']:g}% of entry premium", "warn", notify=cond)
                     self._partial_exit(a, hit, f"per-leg stop ({ex['leg_sl']['pct']:g}% of entry premium)")
             if ex["compare"]["on"] and ex["compare"]["action"] in ("A", "B"):
                 why = self._compare_met(a)
@@ -657,7 +661,7 @@ class AlgoEngine:
                     g = ex["compare"]["action"]
                     legs = [l for l in a["legs"] if l.get("group", "A") == g and l["status"] == "open"]
                     if legs:
-                        self._log(a, f"Group rule: {why}. Selling group {g} ({len(legs)} leg(s))", "warn")
+                        self._log(a, f"Group rule: {why}. Selling group {g} ({len(legs)} leg(s))", "warn", notify=cond)
                         self._partial_exit(a, legs, f"{why}; group {g}")
                         if not a.get("exit_reason"):
                             a["exit_reason"] = f'group {g} sold: {why}'
@@ -667,7 +671,7 @@ class AlgoEngine:
                 a["exit_reason"] = reason
                 a["state"] = "exiting"
                 a["_exit_pending"] = True
-                self._log(a, f"Exit: {reason}", "warn")
+                self._log(a, f"Exit: {reason}", "warn", notify=cond)
             else:
                 self._track(a)
                 if not any(l["status"] in ("open", "exiting") for l in a["legs"]):
