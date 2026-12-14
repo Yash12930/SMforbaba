@@ -236,8 +236,10 @@ class InstrumentStore:
                 continue
             if nums and (inst.strike is None or inst.strike not in nums):
                 continue
-            if inst.kind in ("CE", "PE") and not (nums or kinds):
-                continue  # options only show up when a strike or CE/PE is typed
+            if inst.kind in ("CE", "PE") and not (nums or kinds) and len(head) <= len(name):
+                # thousands of options per name: they show up once a strike or CE/PE is typed,
+                # or when the query goes past the name into the trading symbol (NIFTY26D16...)
+                continue
             exp = inst.expiry.toordinal() if inst.expiry else 0
             hits.append((score, rank_kind.get(inst.kind, 9), rank_exch.get(inst.exchange, 2), exp, inst.strike or 0, sym, inst))
         hits.sort(key=lambda h: h[:6])

@@ -318,8 +318,62 @@ function searchPicker(f) {
     f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, group: A.batchGroup || "A" });
     touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
   }
-  setTimeout(() => q.focus(), 0);
-  return el("div", { class: "picker" }, el("div", { class: "ph" }, q, el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")), out);
+  return el("div", { class: "picker" },
+    optionRow(add),
+    el("div", { class: "ph" }, el("span", { class: "muted" }, "or search"), q, el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")),
+    el("div", { class: "help", style: "margin:6px 10px 0" }, "Search shows indices, stocks and futures by name. Options appear once you type a strike or CE/PE (NIFTY 26000 CE) or the trading symbol (NIFTY26D16...)."),
+    out);
+}
+
+// Options by dropdown: underlying -> expiry -> strike -> CE/PE, like picking from the option chain.
+// The choice survives re-renders (adding a leg redraws the panel).
+function optionRow(add) {
+  const st = A.opt || (A.opt = { und: null, exp: null, strike: null, side: "CE", chain: null });
+  const uSel = el("select", { onchange: () => { st.und = uSel.value; st.exp = null; st.strike = null; load(); } });
+  const eSel = el("select", { onchange: () => { st.exp = eSel.value; st.strike = null; load(); } });
+  const kSel = el("select", { style: "min-width:190px", onchange: () => { st.strike = Number(kSel.value); show(); } });
+  const sSel = el("select", { onchange: () => { st.side = sSel.value; show(); } },
+    el("option", { value: "CE", selected: st.side === "CE" }, "CE"), el("option", { value: "PE", selected: st.side === "PE" }, "PE"));
+  const info = el("span", { class: "muted", style: "min-width:120px" });
+  const leg = () => {
+    const c = st.chain, row = c && c.rows.find((r) => r.strike === st.strike);
+    return row && row[st.side.toLowerCase()];
+  };
+  const pick = (side) => {
+    const c = st.chain, l = leg();
+    if (!l) { toast("Pick a strike first", "err"); return; }
+    add({ token: l.token, symbol: l.symbol, lot_size: c.lot_size, kind: st.side, exchange: c.exchange, strike: st.strike, name: c.underlying, expiry: c.expiry }, side);
+  };
+  function show() {
+    const c = st.chain;
+    if (!c) return;
+    kSel.replaceChildren(...c.rows.map((r) => {
+      const x = r[st.side.toLowerCase()];
+      return el("option", { value: r.strike, selected: r.strike === st.strike },
+        `${r.strike}${r.strike === c.atm ? "  · ATM" : ""}${x && x.ltp != null ? `  · ${px(x.ltp)}` : ""}`);
+    }));
+    const l = leg();
+    info.textContent = l ? `${l.symbol} · lot ${c.lot_size}` : "";
+  }
+  async function load() {
+    info.textContent = "loading…";
+    try {
+      A.unds = A.unds || await api("/api/underlyings");
+      if (!st.und || !A.unds.includes(st.und)) st.und = A.unds[0];
+      uSel.replaceChildren(...A.unds.map((n) => el("option", { value: n, selected: n === st.und }, n)));
+      const fresh = st.chain && st.chain.underlying === st.und && (!st.exp || st.chain.expiry === st.exp);
+      if (!fresh) st.chain = await api(`/api/optionchain?underlying=${encodeURIComponent(st.und)}${st.exp ? `&expiry=${st.exp}` : ""}&strikes=30`);
+      st.exp = st.chain.expiry;
+      eSel.replaceChildren(...st.chain.expiries.map((e) => el("option", { value: e, selected: e === st.exp }, e)));
+      if (st.strike == null || !st.chain.rows.some((r) => r.strike === st.strike)) st.strike = st.chain.atm;
+      show();
+    } catch (e) { st.chain = null; info.textContent = e.message; }
+  }
+  load();
+  return el("div", { class: "ph", style: "flex-wrap:wrap" },
+    el("b", {}, "Option"), uSel, eSel, kSel, sSel,
+    el("button", { class: "act b", title: "Add as BUY", onclick: () => pick("BUY") }, "B"),
+    el("button", { class: "act s", title: "Add as SELL", onclick: () => pick("SELL") }, "S"), info);
 }
 
 function numIn(obj, key, attrs = {}) {
