@@ -95,6 +95,54 @@ class InstrumentStore:
         out.sort(key=lambda r: (not r["is_index"], r["name"] != "NIFTY", r["name"]))
         return out
 
+    def resolve(self, text: str) -> Optional[Instrument]:
+        """Turn what a person types into one instrument. Accepts:
+        NSE:RELIANCE / NFO:<tradingsymbol> / any exact trading symbol / NIFTY (index spot) /
+        RELIANCE (equity) / NIFTY FUT [n] (n-th future) / NIFTY 26000 CE [n | YYYY-MM-DD] (nearest expiry by default)."""
+        t = " ".join(str(text).strip().upper().split())
+        if not t:
+            return None
+        if ":" in t:
+            exch, sym = t.split(":", 1)
+            for ex in [exch] + (["INDEX"] if exch == "NSE" else []):
+                hit = self.by_symbol.get((ex, sym))
+                if hit:
+                    return hit
+            return None
+        for ex in ("INDEX", "NSE", "NFO"):
+            hit = self.by_symbol.get((ex, t))
+            if hit:
+                return hit
+        hit = self._spot.get(t) or self._spot.get(canonical_index_name(t))
+        if hit:
+            return hit
+        parts = t.split()
+        name = parts[0]
+        if len(parts) >= 2 and parts[1] == "FUT":
+            n = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            futs = self.futures(name)
+            return futs[n] if n < len(futs) else None
+        if len(parts) >= 3 and parts[2] in ("CE", "PE"):
+            try:
+                strike = float(parts[1])
+            except ValueError:
+                return None
+            exps = self.expiries(name)
+            if len(parts) >= 4:
+                sel = parts[3]
+                if sel.isdigit():
+                    exps = exps[int(sel):int(sel) + 1]
+                else:
+                    try:
+                        exps = [date.fromisoformat(sel)]
+                    except ValueError:
+                        return None
+            for e in exps:
+                leg = self.chain(name, e).get(strike, {}).get(parts[2])
+                if leg:
+                    return leg
+        return None
+
     def search(self, q: str, limit: int = 30) -> list[Instrument]:
         q = q.strip().upper()
         if not q:

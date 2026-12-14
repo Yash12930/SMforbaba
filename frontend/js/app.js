@@ -6,6 +6,7 @@ import { initWatchlists } from "./watchlist.js";
 import { initChain, setChainActive } from "./chain.js";
 import { initStrategy } from "./strategy.js";
 import { initOrders, setOrderMode, refreshAll } from "./orders.js";
+import { initSheet } from "./sheet.js";
 
 let started = false;
 let status = null;
@@ -35,22 +36,15 @@ function renderStatus(s) {
   banner.replaceChildren(...needs.flatMap((p) => {
     const parts = [el("span", {}, `${p.name.toUpperCase()}: ${p.message}`)];
     if (p.login_url) parts.push(el("a", { class: "btn small primary", href: p.login_url }, `Log in to ${p.name}`));
-    if (p.name === "arrow" && !p.authenticated) {
-      parts.push(el("button", { class: "btn small", onclick: autoLogin }, "Arrow TOTP auto-login"));
-    }
     return parts;
   }));
-}
-
-async function autoLogin() {
-  try { await api("/api/auth/arrow/auto", { method: "POST" }); } catch (e) { alert(e.message); }
-  poll();
 }
 
 async function poll() {
   try {
     const s = await api("/api/status");
     renderStatus(s);
+    if (started) setOrderMode(s);
     if (s.data.ready && !started) {
       started = true;
       await start(s);
@@ -85,6 +79,7 @@ async function start(s) {
   await initWatchlists();
   await initChain();
   await initStrategy();
+  await initSheet();
 }
 
 function initTabs() {

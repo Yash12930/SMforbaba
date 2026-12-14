@@ -44,6 +44,7 @@
         <button class="tab active" data-view="chart">Chart</button>
         <button class="tab" data-view="chain">Option Chain</button>
         <button class="tab" data-view="strategy">Strategy Builder</button>
+        <button class="tab" data-view="sheet">Algo Sheet</button>
         <button class="tab" data-view="orders">Orders &amp; Positions</button>
       </nav>
 
@@ -129,6 +130,40 @@
             </div>
             <div class="legend" id="st-legend"></div>
             <div class="payoff-wrap"><canvas id="payoff"></canvas><div class="tooltip hidden" id="payoff-tip"></div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- algo sheet -->
+      <section class="view" id="view-sheet">
+        <div class="toolbar">
+          <button class="switch" id="sh-engine"><span class="knob"></span><span class="lbl">Auto-trading OFF</span></button>
+          <span class="muted num" id="sh-stats" style="font-size:12px"></span>
+          <div class="spacer"></div>
+          <button class="btn small" id="sh-help-btn">Functions</button>
+          <button class="btn small" id="sh-import-btn">Import CSV</button>
+          <button class="btn small" id="sh-export-btn">Export formulas</button>
+          <button class="btn small" id="sh-export-values">Export values</button>
+          <input type="file" id="sh-import" accept=".csv,text/csv" class="hidden">
+        </div>
+        <div class="fbar">
+          <span class="addr num" id="sh-addr">A1</span>
+          <span class="fx">fx</span>
+          <input id="sh-input" class="num" placeholder="Type a value, or a formula like =LTP(&quot;NIFTY&quot;)" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="sheet-split">
+          <div class="sheet-wrap" id="sh-wrap" tabindex="0"><table class="sheet-grid" id="sh-grid"></table></div>
+          <div class="sheet-side">
+            <div class="side-head"><h3>Rules</h3><div class="spacer"></div><button class="btn small primary" id="sh-new-rule">+ New rule</button></div>
+            <div id="sh-rule-form" class="rule-form hidden"></div>
+            <div id="sh-rules" class="rules"></div>
+            <div class="side-head"><h3>Activity</h3></div>
+            <div id="sh-log" class="sh-log"></div>
+          </div>
+          <div class="help-panel hidden" id="sh-help">
+            <div class="side-head"><h3>Functions</h3><div class="spacer"></div><button class="act" id="sh-help-close">×</button></div>
+            <div style="padding:8px 12px"><input class="field" id="sh-help-q" placeholder="Search functions"></div>
+            <div id="sh-help-list" class="help-list"></div>
           </div>
         </div>
       </section>

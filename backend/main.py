@@ -19,6 +19,8 @@ from .greeks import greeks, implied_vol, years_to_expiry
 from .hub import Client, TickHub
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
+from .sheet.engine import SheetEngine
+from .sheet.formula import SheetError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("terminal")
@@ -36,6 +38,13 @@ else:
     providers[broker.name] = broker
 
 
+def _sheet_place(token: int, side: str, qty: int, order_type: str, price: float, product: str) -> str:
+    return _place(OrderIn(token=token, side=side, qty=qty, order_type=order_type, price=price, product=product))
+
+
+sheet = SheetEngine(lambda: data, lambda: broker, _sheet_place, hub, config.SHEET_INTERVAL)
+
+
 def _start_in_background(p: Provider) -> None:
     threading.Thread(target=p.start, daemon=True, name=f"start-{p.name}").start()
 
@@ -45,6 +54,7 @@ async def lifespan(_app: FastAPI):
     task = asyncio.create_task(hub.run())
     for p in providers.values():
         _start_in_background(p)
+    sheet.start()
     yield
     task.cancel()
 
@@ -115,25 +125,6 @@ def _finish_login(name: str, request_token: Optional[str]):
 @app.get("/api/auth/kite/callback")
 def kite_callback(request: Request):
     return _finish_login("kite", request.query_params.get("request_token"))
-
-
-@app.get("/api/auth/arrow/callback")
-def arrow_callback(request: Request):
-    q = request.query_params
-    return _finish_login("arrow", q.get("request-token") or q.get("request_token") or q.get("token"))
-
-
-@app.post("/api/auth/arrow/auto")
-def arrow_auto_login():
-    p = providers.get("arrow")
-    if not p:
-        raise HTTPException(404, "arrow is not configured")
-    try:
-        p.auto_login()
-    except Exception as e:
-        raise HTTPException(400, f"auto-login failed: {e}")
-    _start_in_background(p)
-    return {"ok": True}
 
 
 # -- instruments & quotes -----------------------------------------------------
@@ -453,6 +444,85 @@ def get_positions():
 def paper_reset():
     paper.reset()
     return {"ok": True}
+
+
+# -- algo sheet ---------------------------------------------------------------
+class CellsIn(BaseModel):
+    cells: dict[str, Optional[str]]
+
+
+class EngineIn(BaseModel):
+    enabled: bool
+
+
+class RuleIn(BaseModel):
+    name: str = "Rule"
+    condition: str
+    side: str = "BUY"
+    symbol: str
+    lots: str = "1"
+    order_type: str = "MARKET"
+    price: str = ""
+    product: str = "NRML"
+    max_fires: int = 1
+    cooldown: int = 60
+
+
+class ArmIn(BaseModel):
+    armed: bool
+    reset: bool = False
+
+
+@app.get("/api/sheet")
+def sheet_get():
+    return sheet.snapshot(full=True)
+
+
+@app.put("/api/sheet/cells")
+def sheet_cells(body: CellsIn):
+    if len(body.cells) > 2000:
+        raise HTTPException(400, "too many cells in one update")
+    try:
+        sheet.set_cells({k: v or "" for k, v in body.cells.items()})
+    except SheetError as e:
+        raise HTTPException(400, e.message)
+    return sheet.snapshot(full=True)
+
+
+@app.post("/api/sheet/engine")
+def sheet_engine(body: EngineIn):
+    sheet.set_enabled(body.enabled)
+    return sheet.snapshot(full=False)
+
+
+@app.post("/api/sheet/rules")
+def sheet_rule_create(body: RuleIn):
+    return sheet.upsert_rule(body.model_dump())
+
+
+@app.put("/api/sheet/rules/{rule_id}")
+def sheet_rule_update(rule_id: str, body: RuleIn):
+    try:
+        return sheet.upsert_rule(body.model_dump(), rule_id)
+    except KeyError:
+        raise HTTPException(404, "rule not found")
+
+
+@app.delete("/api/sheet/rules/{rule_id}")
+def sheet_rule_delete(rule_id: str):
+    try:
+        sheet.delete_rule(rule_id)
+    except KeyError:
+        raise HTTPException(404, "rule not found")
+    return {"ok": True}
+
+
+@app.post("/api/sheet/rules/{rule_id}/arm")
+def sheet_rule_arm(rule_id: str, body: ArmIn):
+    try:
+        return sheet.arm_rule(rule_id, body.armed, body.reset)
+    except KeyError:
+        raise HTTPException(404, "rule not found")
 
 
 # -- websocket ----------------------------------------------------------------

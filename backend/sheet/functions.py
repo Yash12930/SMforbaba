@@ -1,0 +1,515 @@
+"""Built-in sheet functions. Each takes (ctx, args) with args already evaluated (ranges arrive as lists).
+
+ctx gives access to live data: ctx.inst(x), ctx.tick(inst), ctx.candles(inst, interval),
+ctx.position(inst), ctx.state (per call-site memory for CROSSUP / LATCH / PREV).
+"""
+from __future__ import annotations
+
+import math
+from datetime import datetime
+from typing import Any, Callable
+
+from .. import config
+from ..greeks import IST, greeks, implied_vol, now_ist, years_to_expiry
+from .formula import SheetError, to_bool, to_num, to_str
+
+FUNCS: dict[str, dict] = {}
+
+
+def fn(name: str, sig: str, desc: str, cat: str, nargs: tuple[int, int]):
+    def deco(f: Callable):
+        FUNCS[name] = {"f": f, "sig": sig, "desc": desc, "cat": cat, "min": nargs[0], "max": nargs[1]}
+        return f
+    return deco
+
+
+def flat(args: list) -> list:
+    out = []
+    for a in args:
+        if isinstance(a, list):
+            out.extend(flat(a))
+        else:
+            out.append(a)
+    return out
+
+
+def nums(args: list) -> list[float]:
+    """Numbers among the arguments; blanks and text inside ranges are skipped, as in Excel."""
+    out = []
+    for a in args:
+        if isinstance(a, list):
+            out.extend(to_num(v) for v in flat(a) if v is not None and not isinstance(v, str))
+        else:
+            out.append(to_num(a))
+    return out
+
+
+def _interval(v: Any) -> str:
+    iv = to_str(v).strip()
+    aliases = {"1": "1m", "1M": "1m", "1MIN": "1m", "5": "5m", "5MIN": "5m", "15": "15m", "15MIN": "15m",
+               "60": "1h", "1H": "1h", "60M": "1h", "D": "1D", "1D": "1D", "DAY": "1D"}
+    iv = aliases.get(iv.upper(), iv)
+    if iv not in ("1m", "5m", "15m", "1h", "1D"):
+        raise SheetError("#VALUE!", f"interval must be 1m, 5m, 15m, 1h or 1D (got {iv})")
+    return iv
+
+
+def _period(v: Any, lo: int = 1, hi: int = 500) -> int:
+    n = int(to_num(v))
+    if not lo <= n <= hi:
+        raise SheetError("#VALUE!", f"period must be between {lo} and {hi}")
+    return n
+
+
+# ---------------------------------------------------------------- market data
+def _tick_field(field: str):
+    def f(ctx, a):
+        t = ctx.tick(ctx.inst(a[0]))
+        v = t.get(field)
+        if v is None:
+            raise SheetError("#N/A", f"no {field} for this instrument")
+        return float(v)
+    return f
+
+
+for _name, _field, _desc in [
+    ("LTP", "ltp", "Last traded price"), ("OPEN", "open", "Today's open"), ("HIGH", "high", "Today's high"),
+    ("LOW", "low", "Today's low"), ("CLOSE", "close", "Previous day's close"), ("VOLUME", "volume", "Today's volume"),
+    ("OI", "oi", "Open interest"), ("BID", "bid", "Best bid"), ("ASK", "ask", "Best ask"),
+    ("CHG", "change", "Change vs previous close (points)"), ("CHGPCT", "change_pct", "Change vs previous close (%)"),
+]:
+    fn(_name, f'{_name}(symbol)', _desc, "Market data", (1, 1))(_tick_field(_field))
+
+
+@fn("LOTSIZE", "LOTSIZE(symbol)", "Lot size of an instrument", "Market data", (1, 1))
+def _lotsize(ctx, a):
+    return float(ctx.inst(a[0]).lot_size)
+
+
+# ---------------------------------------------------------------- options & futures
+def _expiry(ctx, und: str, n: int):
+    exps = ctx.store.expiries(und)
+    if not exps:
+        raise SheetError("#N/A", f"no options listed for {und}")
+    if not 0 <= n < len(exps):
+        raise SheetError("#N/A", f"{und} has {len(exps)} expiries")
+    return exps[n]
+
+
+def _und(v) -> str:
+    return to_str(v).strip().upper()
+
+
+@fn("ATM", "ATM(underlying, [steps=0], [expiry_n=0])",
+    "At-the-money strike; steps moves up/down the strike ladder (ATM(\"NIFTY\",2) = 2 strikes above)", "Options", (1, 3))
+def _atm(ctx, a):
+    und = _und(a[0])
+    steps = int(to_num(a[1])) if len(a) > 1 else 0
+    exp = _expiry(ctx, und, int(to_num(a[2])) if len(a) > 2 else 0)
+    spot_inst = ctx.store.spot(und) or (ctx.store.futures(und) or [None])[0]
+    if not spot_inst:
+        raise SheetError("#N/A", f"no spot price for {und}")
+    spot = ctx.tick(spot_inst)["ltp"]
+    strikes = sorted(ctx.store.chain(und, exp))
+    i = min(range(len(strikes)), key=lambda k: abs(strikes[k] - spot)) + steps
+    if not 0 <= i < len(strikes):
+        raise SheetError("#N/A", "strike outside the listed range")
+    return strikes[i]
+
+
+@fn("OPT", "OPT(underlying, strike, \"CE\"|\"PE\", [expiry_n=0])",
+    "Trading symbol of an option. expiry_n 0 = nearest expiry, 1 = next ...", "Options", (3, 4))
+def _opt(ctx, a):
+    und, strike, kind = _und(a[0]), to_num(a[1]), to_str(a[2]).upper()
+    if kind not in ("CE", "PE"):
+        raise SheetError("#VALUE!", "option type must be CE or PE")
+    exp = _expiry(ctx, und, int(to_num(a[3])) if len(a) > 3 else 0)
+    leg = ctx.store.chain(und, exp).get(strike, {}).get(kind)
+    if not leg:
+        raise SheetError("#N/A", f"{und} {strike:g} {kind} not listed for {exp}")
+    return f"{leg.exchange}:{leg.symbol}"
+
+
+@fn("FUT", "FUT(underlying, [n=0])", "Trading symbol of the n-th future (0 = near month)", "Options", (1, 2))
+def _fut(ctx, a):
+    und = _und(a[0])
+    n = int(to_num(a[1])) if len(a) > 1 else 0
+    futs = ctx.store.futures(und)
+    if not 0 <= n < len(futs):
+        raise SheetError("#N/A", f"no future #{n} for {und}")
+    return f"{futs[n].exchange}:{futs[n].symbol}"
+
+
+@fn("EXPIRY", "EXPIRY(underlying, [n=0])", "Option expiry date (YYYY-MM-DD); n 0 = nearest", "Options", (1, 2))
+def _expiry_fn(ctx, a):
+    return _expiry(ctx, _und(a[0]), int(to_num(a[1])) if len(a) > 1 else 0).isoformat()
+
+
+@fn("DTE", "DTE(symbol)", "Days to expiry of an option or future (fractional, to 15:30 IST)", "Options", (1, 1))
+def _dte(ctx, a):
+    inst = ctx.inst(a[0])
+    if not inst.expiry:
+        raise SheetError("#VALUE!", "instrument has no expiry")
+    return years_to_expiry(inst.expiry) * 365
+
+
+def _greek(name: str):
+    def f(ctx, a):
+        inst = ctx.inst(a[0])
+        if inst.kind not in ("CE", "PE"):
+            raise SheetError("#VALUE!", f"{name} needs an option")
+        spot_inst = ctx.store.spot(inst.name) or (ctx.store.futures(inst.name) or [None])[0]
+        if not spot_inst:
+            raise SheetError("#N/A", f"no spot price for {inst.name}")
+        spot = ctx.tick(spot_inst)["ltp"]
+        q = ctx.tick(inst)
+        bid, ask = q.get("bid"), q.get("ask")
+        ref = (bid + ask) / 2 if bid and ask and ask >= bid else q["ltp"]
+        t = years_to_expiry(inst.expiry)
+        iv = implied_vol(ref, spot, inst.strike, t, config.RISK_FREE_RATE, inst.kind == "CE")
+        if iv is None:
+            raise SheetError("#N/A", "implied volatility not solvable at this price")
+        if name == "IV":
+            return iv * 100
+        return greeks(spot, inst.strike, t, config.RISK_FREE_RATE, iv, inst.kind == "CE")[name.lower()]
+    return f
+
+
+for _g, _d in [("IV", "Implied volatility (%)"), ("DELTA", "Delta"), ("GAMMA", "Gamma"),
+               ("THETA", "Theta per day (premium points)"), ("VEGA", "Vega per 1 vol point")]:
+    fn(_g, f"{_g}(option_symbol)", _d, "Options", (1, 1))(_greek(_g))
+
+
+# ---------------------------------------------------------------- indicators
+@fn("SMA", "SMA(symbol, interval, period)", "Simple moving average of closes. interval: 1m 5m 15m 1h 1D", "Indicators", (3, 3))
+def _sma(ctx, a):
+    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]))]
+    n = _period(a[2])
+    if len(closes) < n:
+        raise SheetError("#N/A", f"need {n} candles, have {len(closes)}")
+    return sum(closes[-n:]) / n
+
+
+def ema_series(values: list[float], n: int) -> list[float]:
+    k = 2 / (n + 1)
+    out = [sum(values[:n]) / n]
+    for v in values[n:]:
+        out.append(v * k + out[-1] * (1 - k))
+    return out
+
+
+@fn("EMA", "EMA(symbol, interval, period)", "Exponential moving average of closes", "Indicators", (3, 3))
+def _ema(ctx, a):
+    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]))]
+    n = _period(a[2])
+    if len(closes) < n:
+        raise SheetError("#N/A", f"need {n} candles, have {len(closes)}")
+    return ema_series(closes, n)[-1]
+
+
+@fn("RSI", "RSI(symbol, interval, [period=14])", "Wilder's RSI of closes (0-100)", "Indicators", (2, 3))
+def _rsi(ctx, a):
+    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]))]
+    n = _period(a[2]) if len(a) > 2 else 14
+    if len(closes) <= n:
+        raise SheetError("#N/A", f"need {n + 1} candles, have {len(closes)}")
+    gains = [max(closes[i] - closes[i - 1], 0) for i in range(1, len(closes))]
+    losses = [max(closes[i - 1] - closes[i], 0) for i in range(1, len(closes))]
+    ag, al = sum(gains[:n]) / n, sum(losses[:n]) / n
+    for g, l in zip(gains[n:], losses[n:]):
+        ag, al = (ag * (n - 1) + g) / n, (al * (n - 1) + l) / n
+    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+
+
+@fn("ATR", "ATR(symbol, interval, [period=14])", "Wilder's Average True Range", "Indicators", (2, 3))
+def _atr(ctx, a):
+    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]))
+    n = _period(a[2]) if len(a) > 2 else 14
+    if len(cs) <= n:
+        raise SheetError("#N/A", f"need {n + 1} candles, have {len(cs)}")
+    trs = [max(c["high"] - c["low"], abs(c["high"] - p["close"]), abs(c["low"] - p["close"])) for p, c in zip(cs, cs[1:])]
+    atr = sum(trs[:n]) / n
+    for tr in trs[n:]:
+        atr = (atr * (n - 1) + tr) / n
+    return atr
+
+
+@fn("VWAP", "VWAP(symbol, [interval=1m])", "Today's volume-weighted average price (needs volume, so not for indices)", "Indicators", (1, 2))
+def _vwap(ctx, a):
+    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]) if len(a) > 1 else "1m")
+    today = now_ist().date()
+    pv = vol = 0.0
+    for c in cs:
+        if datetime.fromtimestamp(c["time"], IST).date() == today and c.get("volume"):
+            pv += (c["high"] + c["low"] + c["close"]) / 3 * c["volume"]
+            vol += c["volume"]
+    if not vol:
+        raise SheetError("#N/A", "no volume today for this instrument")
+    return pv / vol
+
+
+@fn("HHV", "HHV(symbol, interval, period)", "Highest high of the last N candles (including the current one)", "Indicators", (3, 3))
+def _hhv(ctx, a):
+    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]))
+    return max(c["high"] for c in cs[-_period(a[2]):])
+
+
+@fn("LLV", "LLV(symbol, interval, period)", "Lowest low of the last N candles (including the current one)", "Indicators", (3, 3))
+def _llv(ctx, a):
+    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]))
+    return min(c["low"] for c in cs[-_period(a[2]):])
+
+
+@fn("CANDLE", "CANDLE(symbol, interval, \"open\"|\"high\"|\"low\"|\"close\"|\"volume\", [back=0])",
+    "A field of a candle; back 0 = current (forming) candle, 1 = previous. CANDLE(\"NIFTY\",\"1D\",\"high\",1) = yesterday's high",
+    "Indicators", (3, 4))
+def _candle(ctx, a):
+    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]))
+    field = to_str(a[2]).lower()
+    if field not in ("open", "high", "low", "close", "volume"):
+        raise SheetError("#VALUE!", "field must be open, high, low, close or volume")
+    back = int(to_num(a[3])) if len(a) > 3 else 0
+    if not 0 <= back < len(cs):
+        raise SheetError("#N/A", f"only {len(cs)} candles available")
+    return float(cs[-1 - back].get(field) or 0)
+
+
+# ---------------------------------------------------------------- positions
+@fn("POS", "POS(symbol)", "Net position quantity in that instrument (+ long / - short / 0 flat)", "Positions", (1, 1))
+def _pos(ctx, a):
+    p = ctx.position(ctx.inst(a[0]))
+    return float(p["qty"]) if p else 0.0
+
+
+@fn("AVGPRICE", "AVGPRICE(symbol)", "Average price of the open position (0 if flat)", "Positions", (1, 1))
+def _avg(ctx, a):
+    p = ctx.position(ctx.inst(a[0]))
+    return float(p["avg_price"]) if p and p["qty"] else 0.0
+
+
+@fn("PNL", "PNL([symbol])", "P&L of one position, or of all positions when no symbol is given", "Positions", (0, 1))
+def _pnl(ctx, a):
+    if a:
+        p = ctx.position(ctx.inst(a[0]))
+        return float(p["pnl"]) if p else 0.0
+    return float(sum(p.get("pnl") or 0 for p in ctx.positions()))
+
+
+# ---------------------------------------------------------------- time
+@fn("TIME", "TIME()", "Current IST time as \"HH:MM:SS\"; compare with text, e.g. TIME()>=\"09:20\"", "Time", (0, 0))
+def _time(ctx, a):
+    return now_ist().strftime("%H:%M:%S")
+
+
+@fn("TODAY", "TODAY()", "Today's date as \"YYYY-MM-DD\"", "Time", (0, 0))
+def _today(ctx, a):
+    return now_ist().date().isoformat()
+
+
+@fn("WEEKDAY", "WEEKDAY()", "Day of week, 1 = Monday ... 7 = Sunday", "Time", (0, 0))
+def _weekday(ctx, a):
+    return float(now_ist().isoweekday())
+
+
+@fn("MARKETOPEN", "MARKETOPEN()", "TRUE on weekdays between 09:15 and 15:30 IST (exchange holidays not included)", "Time", (0, 0))
+def _mkt(ctx, a):
+    n = now_ist()
+    return n.weekday() < 5 and "09:15" <= n.strftime("%H:%M") < "15:30"
+
+
+# ---------------------------------------------------------------- stateful signals
+@fn("CROSSUP", "CROSSUP(a, b)", "TRUE on the recalculation where a crosses above b", "Signals", (2, 2))
+def _crossup(ctx, a):
+    d = to_num(a[0]) - to_num(a[1])
+    prev = ctx.state.get("d")
+    ctx.state["d"] = d
+    return prev is not None and prev <= 0 < d
+
+
+@fn("CROSSDOWN", "CROSSDOWN(a, b)", "TRUE on the recalculation where a crosses below b", "Signals", (2, 2))
+def _crossdown(ctx, a):
+    d = to_num(a[0]) - to_num(a[1])
+    prev = ctx.state.get("d")
+    ctx.state["d"] = d
+    return prev is not None and prev >= 0 > d
+
+
+@fn("ABOVE", "ABOVE(a, b)", "TRUE while a > b (level, not an edge)", "Signals", (2, 2))
+def _above(ctx, a):
+    return to_num(a[0]) > to_num(a[1])
+
+
+@fn("BELOW", "BELOW(a, b)", "TRUE while a < b", "Signals", (2, 2))
+def _below(ctx, a):
+    return to_num(a[0]) < to_num(a[1])
+
+
+@fn("LATCH", "LATCH(set, reset)", "Turns TRUE when set is TRUE and stays TRUE until reset is TRUE", "Signals", (2, 2))
+def _latch(ctx, a):
+    on = ctx.state.get("on", False)
+    if to_bool(a[1]):
+        on = False
+    elif to_bool(a[0]):
+        on = True
+    ctx.state["on"] = on
+    return on
+
+
+@fn("PREV", "PREV(value)", "The value this expression had on the previous recalculation", "Signals", (1, 1))
+def _prev(ctx, a):
+    prev = ctx.state.get("v")
+    ctx.state["v"] = a[0]
+    if prev is None:
+        raise SheetError("#N/A", "no previous value yet")
+    return prev
+
+
+@fn("HOLD", "HOLD(value, seconds)", "TRUE once value has stayed TRUE for at least this many seconds", "Signals", (2, 2))
+def _hold(ctx, a):
+    import time as _t
+    if not to_bool(a[0]):
+        ctx.state.pop("since", None)
+        return False
+    since = ctx.state.setdefault("since", _t.time())
+    return _t.time() - since >= to_num(a[1])
+
+
+# ---------------------------------------------------------------- maths & logic
+@fn("SUM", "SUM(values...)", "Sum", "Math", (1, 255))
+def _sum(ctx, a):
+    return sum(nums(a))
+
+
+@fn("AVERAGE", "AVERAGE(values...)", "Mean", "Math", (1, 255))
+def _average(ctx, a):
+    v = nums(a)
+    if not v:
+        raise SheetError("#DIV/0!", "no numbers to average")
+    return sum(v) / len(v)
+
+
+FUNCS["AVG"] = {**FUNCS["AVERAGE"], "sig": "AVG(values...)", "desc": "Same as AVERAGE"}
+
+
+@fn("MIN", "MIN(values...)", "Smallest value", "Math", (1, 255))
+def _min(ctx, a):
+    v = nums(a)
+    return min(v) if v else 0.0
+
+
+@fn("MAX", "MAX(values...)", "Largest value", "Math", (1, 255))
+def _max(ctx, a):
+    v = nums(a)
+    return max(v) if v else 0.0
+
+
+@fn("COUNT", "COUNT(values...)", "How many numbers", "Math", (1, 255))
+def _count(ctx, a):
+    return float(len(nums(a)))
+
+
+@fn("ABS", "ABS(x)", "Absolute value", "Math", (1, 1))
+def _abs(ctx, a):
+    return abs(to_num(a[0]))
+
+
+@fn("ROUND", "ROUND(x, [digits=0])", "Round to digits", "Math", (1, 2))
+def _round(ctx, a):
+    return round(to_num(a[0]), int(to_num(a[1])) if len(a) > 1 else 0)
+
+
+@fn("MROUND", "MROUND(x, step)", "Round to the nearest multiple of step (MROUND(LTP(\"NIFTY\"),50) = nearest strike)", "Math", (2, 2))
+def _mround(ctx, a):
+    step = to_num(a[1])
+    if step == 0:
+        raise SheetError("#DIV/0!", "step is 0")
+    return round(to_num(a[0]) / step) * step
+
+
+@fn("FLOOR", "FLOOR(x, [step=1])", "Round down to a multiple of step", "Math", (1, 2))
+def _floor(ctx, a):
+    step = to_num(a[1]) if len(a) > 1 else 1
+    if step == 0:
+        raise SheetError("#DIV/0!", "step is 0")
+    return math.floor(to_num(a[0]) / step) * step
+
+
+@fn("CEILING", "CEILING(x, [step=1])", "Round up to a multiple of step", "Math", (1, 2))
+def _ceiling(ctx, a):
+    step = to_num(a[1]) if len(a) > 1 else 1
+    if step == 0:
+        raise SheetError("#DIV/0!", "step is 0")
+    return math.ceil(to_num(a[0]) / step) * step
+
+
+@fn("MOD", "MOD(x, y)", "Remainder", "Math", (2, 2))
+def _mod(ctx, a):
+    y = to_num(a[1])
+    if y == 0:
+        raise SheetError("#DIV/0!", "division by zero")
+    return to_num(a[0]) % y
+
+
+@fn("SQRT", "SQRT(x)", "Square root", "Math", (1, 1))
+def _sqrt(ctx, a):
+    x = to_num(a[0])
+    if x < 0:
+        raise SheetError("#NUM!", "square root of a negative number")
+    return math.sqrt(x)
+
+
+@fn("LN", "LN(x)", "Natural log", "Math", (1, 1))
+def _ln(ctx, a):
+    x = to_num(a[0])
+    if x <= 0:
+        raise SheetError("#NUM!", "log of a non-positive number")
+    return math.log(x)
+
+
+@fn("EXP", "EXP(x)", "e to the power x", "Math", (1, 1))
+def _exp(ctx, a):
+    return math.exp(to_num(a[0]))
+
+
+@fn("AND", "AND(conditions...)", "TRUE if all are TRUE", "Logic", (1, 255))
+def _and(ctx, a):
+    return all(to_bool(v) for v in flat(a))
+
+
+@fn("OR", "OR(conditions...)", "TRUE if any is TRUE", "Logic", (1, 255))
+def _or(ctx, a):
+    return any(to_bool(v) for v in flat(a))
+
+
+@fn("NOT", "NOT(condition)", "Logical not", "Logic", (1, 1))
+def _not(ctx, a):
+    return not to_bool(a[0])
+
+
+@fn("ISERROR", "ISERROR(value)", "TRUE if the value is an error", "Logic", (1, 1))
+def _iserror(ctx, a):  # evaluated lazily by the engine
+    return False
+
+
+@fn("CONCAT", "CONCAT(values...)", "Join as text (same as the & operator)", "Text", (1, 255))
+def _concat(ctx, a):
+    return "".join(to_str(v) for v in flat(a))
+
+
+@fn("TEXT", "TEXT(x, [decimals=2])", "Number as text with fixed decimals", "Text", (1, 2))
+def _text(ctx, a):
+    return f"{to_num(a[0]):.{int(to_num(a[1])) if len(a) > 1 else 2}f}"
+
+
+# IF / IFERROR / ISERROR are evaluated lazily by the engine; listed here for the reference panel.
+FUNCS["IF"] = {"f": None, "sig": "IF(condition, then, [else=FALSE])", "desc": "Choose a value", "cat": "Logic", "min": 2, "max": 3}
+FUNCS["IFERROR"] = {"f": None, "sig": "IFERROR(value, fallback)", "desc": "fallback if value is an error (#N/A, #LOADING ...)",
+                    "cat": "Logic", "min": 2, "max": 2}
+LAZY = {"IF", "IFERROR", "ISERROR"}
+
+
+def reference() -> list[dict]:
+    order = ["Market data", "Options", "Indicators", "Signals", "Positions", "Time", "Logic", "Math", "Text"]
+    rows = [{"name": k, "sig": v["sig"], "desc": v["desc"], "cat": v["cat"]} for k, v in FUNCS.items()]
+    rows.sort(key=lambda r: (order.index(r["cat"]) if r["cat"] in order else 99, r["name"]))
+    return rows

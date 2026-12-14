@@ -6,6 +6,8 @@ let mode = { order_mode: "paper", broker: "paper" };
 let posCells = new Map();
 let positions = [];
 
+export const getOrderMode = () => mode.order_mode;
+
 export function setOrderMode(status) {
   mode = { order_mode: status.order_mode, broker: status.broker.name };
   document.getElementById("paper-reset").classList.toggle("hidden", status.order_mode !== "paper");

@@ -9,13 +9,10 @@ def make_provider(name: str, hub: TickHub) -> Provider:
     if name == "kite":
         from .kite import KiteProvider
         return KiteProvider(hub)
-    if name == "arrow":
-        from .arrow import ArrowProvider
-        return ArrowProvider(hub)
     if name == "mock":
         from .mock import MockProvider
         return MockProvider(hub)
-    raise ValueError(f"unknown provider '{name}' (use arrow, kite or mock)")
+    raise ValueError(f"unknown provider '{name}' (use kite or mock)")
 
 
 __all__ = ["Provider", "ProviderError", "make_provider"]
