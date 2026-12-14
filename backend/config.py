@@ -47,6 +47,8 @@ PAPER_PORT = int(_env("PAPER_PORT", "8001") or 0)
 KITE_API_KEY = _env("KITE_API_KEY")
 KITE_API_SECRET = _env("KITE_API_SECRET")
 KITE_ACCESS_TOKEN = _env("KITE_ACCESS_TOKEN")  # optional: paste a token generated elsewhere
+# Talk to Kite over IPv4 only, so orders come from the static IPv4 you whitelisted (see providers/kite.py)
+KITE_IPV4_ONLY = _flag("KITE_IPV4_ONLY", True)
 
 # Greeks
 RISK_FREE_RATE = float(_env("RISK_FREE_RATE", "0.065"))

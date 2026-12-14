@@ -17,6 +17,15 @@ from .base import Provider, ProviderError
 
 log = logging.getLogger("kite")
 
+if config.KITE_IPV4_ONLY:
+    # Kite accepts API orders only from the whitelisted static IP, and api.kite.trade has IPv6 addresses too.
+    # On a dual-stack connection (Airtel and most Indian ISPs) Windows would otherwise reach Kite over IPv6,
+    # from an address that rotates, so orders would be refused even with the right IPv4 whitelisted.
+    # This makes every HTTP request from this process (kiteconnect uses requests/urllib3) go over IPv4.
+    import socket
+    import urllib3.util.connection as _u3conn
+    _u3conn.allowed_gai_family = lambda: socket.AF_INET
+
 KITE_INTERVAL = {"1m": "minute", "5m": "5minute", "15m": "15minute", "1h": "60minute", "1D": "day"}
 ORDER_TYPE = {"MARKET": "MARKET", "LIMIT": "LIMIT", "SL": "SL", "SL-M": "SL-M"}
 
