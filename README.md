@@ -87,7 +87,10 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 3. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, or when a custom condition turns TRUE.
 4. **Start**. The panel shows live combined P&L, the peak, the trailing stop, a meter between stop loss and target, per-leg P&L, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
 
-**Custom conditions** use the function library. **Test** shows the current value, and **Available functions** lists everything:
+**Custom conditions** use the function library. You don't have to type instrument names. Under the formula box:
+- **Insert [LTP ▾] of [search]** writes, for example, `LTP("BFO:SENSEX26D1885000CE")` at the cursor, the way clicking a cell works in Excel. Choose the function first: LTP, CHGPCT, HIGH, IV, DELTA, POS, PNL … or *name only*.
+- **This algo's legs** inserts a leg in one click. **A premium** / **B premium** inserts that group's sum of price × lots.
+- The operator buttons (`+ - * / > < >= <= ( ) AND( OR(`) finish the formula. **Test** shows its current value, and **Available functions** lists everything:
 
 | Group | Functions |
 |---|---|
@@ -120,7 +123,8 @@ Safety model:
 
 The **Movers** tab lists instruments that moved **X% or more in the last N minutes**. Pick the list (F&O stocks, all NSE stocks, MCX near-month futures, or everything in your watchlists), the direction (up, down or either), the percentage and the minutes (1–60). The settings are remembered.
 
-- The server samples prices every `SCAN_INTERVAL` seconds from the moment it starts, whether or not the tab is open. Kite's `ohlc` endpoint covers up to 1,000 instruments per call.
+- The server samples prices every `SCAN_INTERVAL` seconds from the moment it starts, whether or not the tab is open. F&O stocks, MCX and watchlists are always sampled. *All NSE stocks* (about 2,400 EQ-series lines and ETFs; bonds, SME and BE lines are left out) is sampled only while you use it, so its history starts when you first pick it.
+- Kite's `ohlc` endpoint is GET-only, with the instruments in the URL. Requests send instrument tokens and are split to keep the URL short; a very long URL gets HTTP 414. About 2,400 stocks take 3 requests.
 - Right after a restart there isn't N minutes of history yet. The tab says so, and compares against the oldest sample it has.
 - Click a row to open its chart. **B** / **S** open the order ticket, and **+** adds it to the open watchlist.
 

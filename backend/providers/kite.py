@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
+from urllib.parse import quote
 from datetime import datetime
 from typing import Optional
 
@@ -18,6 +19,9 @@ log = logging.getLogger("kite")
 
 KITE_INTERVAL = {"1m": "minute", "5m": "5minute", "15m": "15minute", "1h": "60minute", "1D": "day"}
 ORDER_TYPE = {"MARKET": "MARKET", "LIMIT": "LIMIT", "SL": "SL", "SL-M": "SL-M"}
+
+
+SNAPSHOT_URL_BUDGET = 8000  # characters of query string per ohlc() call (~14,700 is where 414s start)
 
 
 class KiteProvider(Provider):
@@ -220,13 +224,34 @@ class KiteProvider(Provider):
         } for p in self.kite.positions().get("net", [])]
 
     def snapshot(self, tokens: list[int]) -> dict[int, dict]:
-        keys = [i.extra["q"] for i in (self.instruments.get(t) for t in tokens) if i and i.extra.get("q")]
+        # ohlc() is GET-only with every instrument in the URL, and the server answers 414 once the URL gets too
+        # long. Numeric tokens ("408065") are about half the length of "NSE:RELIANCE", and batches are cut by
+        # encoded length as well as by the documented 1000-instrument cap.
+        keys = [str(t) for t in tokens if self.instruments.get(t)]
+        batches, cur, size = [], [], 0
+        for k in keys:
+            n = len(quote(k, safe="")) + 3   # "i=" + value + "&"
+            if cur and (size + n > SNAPSHOT_URL_BUDGET or len(cur) >= 1000):
+                batches.append(cur)
+                cur, size = [], 0
+            cur.append(k)
+            size += n
+        if cur:
+            batches.append(cur)
         out: dict[int, dict] = {}
-        for n in range(0, len(keys), 1000):   # ohlc() takes up to 1000 instruments per call, ~1 call/s
-            if n:
-                time.sleep(1.05)
-            for v in self.kite.ohlc(keys[n:n + 1000]).values():
-                out[int(v["instrument_token"])] = {"ltp": v.get("last_price"), "close": (v.get("ohlc") or {}).get("close")}
+        errors = []
+        for b, batch in enumerate(batches):
+            if b:
+                time.sleep(1.05)   # quote endpoints allow about one call per second
+            try:
+                for v in self.kite.ohlc(batch).values():
+                    out[int(v["instrument_token"])] = {"ltp": v.get("last_price"), "close": (v.get("ohlc") or {}).get("close")}
+            except Exception as e:   # keep the batches that worked
+                errors.append(str(e))
+        if errors and not out:
+            raise ProviderError(errors[0])
+        if errors:
+            log.warning("snapshot: %d of %d batches failed: %s", len(errors), len(batches), errors[0][:200])
         return out
 
     def holdings(self) -> list[dict]:

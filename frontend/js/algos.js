@@ -81,7 +81,7 @@ function entryText(e) {
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
-    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, group: l.group || "A" })),
+    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, group: l.group || "A" })),
     entry: { ...a.entry }, exits: JSON.parse(JSON.stringify(a.exits)),
   };
 }
@@ -286,7 +286,7 @@ function positionsPicker(f) {
       try {
         const inst = await api(`/api/instrument/${p.token}`);
         f.legs.push({ token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
-          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, group: A.batchGroup || "A" });
+          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange, group: A.batchGroup || "A" });
       } catch (e) { toast(`${p.symbol}: ${e.message}`, "err"); }
     }
     A.picker = null; touch(); renderDetail();
@@ -315,7 +315,7 @@ function searchPicker(f) {
   q.addEventListener("input", run);
   if (q.value) run();
   function add(i, side) {
-    f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, group: A.batchGroup || "A" });
+    f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, group: A.batchGroup || "A" });
     touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
   }
   setTimeout(() => q.focus(), 0);
@@ -336,9 +336,80 @@ function timeIn(obj, key) {
   return el("input", { type: "time", value: obj[key] || "", oninput: (e) => { obj[key] = e.target.value; touch(); } });
 }
 
-function exprBox(obj, key) {
+// what an instrument is called inside a formula: indices by name, everything else exchange-qualified
+function instRef(i) {
+  if (i.kind === "IDX") return `"${i.name || i.symbol}"`;
+  return i.exchange ? `"${i.exchange}:${i.symbol}"` : `"${i.symbol}"`;
+}
+
+const INSERT_FNS = [
+  ["LTP", "LTP · last price"], ["CHGPCT", "CHGPCT · day change %"], ["CHG", "CHG · day change"],
+  ["OPEN", "OPEN · today's open"], ["HIGH", "HIGH · today's high"], ["LOW", "LOW · today's low"],
+  ["CLOSE", "CLOSE · previous close"], ["BID", "BID"], ["ASK", "ASK"], ["VOLUME", "VOLUME"], ["OI", "OI · open interest"],
+  ["IV", "IV · implied vol (options)"], ["DELTA", "DELTA (options)"], ["THETA", "THETA (options)"],
+  ["POS", "POS · position qty"], ["AVGPRICE", "AVGPRICE · position avg"], ["PNL", "PNL · position P&L"],
+  ["", "name only"],
+];
+const OPERATORS = ["+", "-", "*", "/", ">", "<", ">=", "<=", "=", "(", ")", "AND(", "OR(", ","];
+
+function exprBox(obj, key, legs = []) {
   const out = el("span", { class: "test-out muted" });
-  const input = textIn(obj, key, { class: "expr", placeholder: 'e.g.  RSI("NIFTY","5m") > 70   or   CROSSUP(EMA("NIFTY","5m",9), EMA("NIFTY","5m",21))' });
+  const input = textIn(obj, key, { class: "expr", placeholder: 'Build it with the pickers below, or type, e.g.  LTP("NIFTY") > 26000' });
+  // like clicking a cell in Excel: pick an instrument and it is written into the formula at the cursor
+  let caret = null;
+  const remember = () => { caret = [input.selectionStart, input.selectionEnd]; };
+  ["keyup", "click", "select", "input", "blur"].forEach((ev) => input.addEventListener(ev, remember));
+  const insert = (text) => {
+    const v = input.value;
+    const [s, e] = caret || [v.length, v.length];
+    const before = v.slice(0, s), after = v.slice(e);
+    const pad = before && !/[\s(,]$/.test(before) && !/^[),]/.test(text) ? " " : "";
+    input.value = before + pad + text + after;
+    obj[key] = input.value;
+    touch();
+    const pos = (before + pad + text).length;
+    input.focus();
+    input.setSelectionRange(pos, pos);
+    caret = [pos, pos];
+  };
+  const fnSel = el("select", { title: "What to insert for the instrument you pick" },
+    ...INSERT_FNS.map(([v, label]) => el("option", { value: v }, label)));
+  const wrap = (ref) => (fnSel.value ? `${fnSel.value}(${ref})` : ref);
+
+  const legChips = legs.map((l, n) => el("button", { class: "chip", title: `${l.symbol}: inserts ${fnSel.value || "the name"}`,
+    onclick: () => insert(wrap(instRef(l))) }, `Leg ${n + 1}`, l.group && legs.some((x) => x.group === "B") ? el("span", { class: `grp g${l.group}` }, l.group) : null,
+    el("span", { class: "muted" }, l.symbol)));
+  const groupChips = ["A", "B"].map((g) => {
+    const gl = legs.filter((l) => (l.group || "A") === g);
+    if (!gl.length || !legs.some((l) => l.group === "B")) return null;
+    return el("button", { class: "chip", title: `Group ${g}'s combined premium: sum of price × lots`,
+      onclick: () => insert(`(${gl.map((l) => `LTP(${instRef(l)})${Number(l.lots) > 1 ? ` * ${l.lots}` : ""}`).join(" + ")})`) },
+      el("span", { class: `grp g${g}` }, g), "premium");
+  }).filter(Boolean);
+
+  const results = el("div", { class: "xp-results hidden" });
+  const search = el("input", { type: "text", class: "in", placeholder: "Search any instrument: SENSEX 85000 CE, CRUDEOIL FUT, RELIANCE…", style: "flex:1; min-width:220px" });
+  let t = null;
+  search.addEventListener("input", () => {
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      if (!search.value.trim()) { results.classList.add("hidden"); return; }
+      try {
+        const res = await api(`/api/search?q=${encodeURIComponent(search.value)}&limit=12`);
+        results.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "xp-hit", onclick: () => { insert(wrap(instRef(i))); search.value = ""; results.classList.add("hidden"); } },
+          el("span", {}, instLabel(i)), el("span", { class: "muted" }, `${i.exchange} · ${i.symbol}`))) : [el("div", { class: "muted", style: "padding:6px 10px" }, "No match")]));
+        results.classList.remove("hidden");
+      } catch (e) { results.replaceChildren(el("div", { class: "muted" }, e.message)); }
+    }, 150);
+  });
+  search.addEventListener("keydown", (e) => { if (e.key === "Escape") { search.value = ""; results.classList.add("hidden"); } });
+  const ops = el("div", { class: "xp-ops" }, ...OPERATORS.map((o) => el("button", { class: "chip op", onclick: () => insert(o) }, o)),
+    el("button", { class: "chip op", title: "Clear the formula", onclick: () => { input.value = ""; obj[key] = ""; touch(); caret = null; input.focus(); } }, "clear"));
+  const tools = el("div", { class: "xp-tools" },
+    el("div", { class: "xp-row" }, el("span", { class: "muted" }, "Insert"), fnSel, el("span", { class: "muted" }, "of"),
+      el("div", { class: "xp-search" }, search, results)),
+    legChips.length ? el("div", { class: "xp-row" }, el("span", { class: "muted" }, "This algo's legs"), ...legChips, ...groupChips) : null,
+    ops);
   const test = async () => {
     try {
       const r = await api("/api/expr/test", { method: "POST", body: { expr: obj[key] || "" } });
@@ -354,7 +425,7 @@ function exprBox(obj, key) {
     ref.append(...A.functions.map((fn) => el("div", {}, el("code", {}, fn.sig), ` · ${fn.desc}`)));
   });
   return el("div", { style: "display:grid; gap:6px; width:100%" },
-    el("div", { style: "display:flex; gap:8px; align-items:center" }, input, el("button", { class: "btn small", onclick: test }, "Test"), out), ref);
+    el("div", { style: "display:flex; gap:8px; align-items:center" }, input, el("button", { class: "btn small", onclick: test }, "Test"), out), tools, ref);
 }
 
 function secEntry(f) {
@@ -367,7 +438,7 @@ function secEntry(f) {
   if (e.type === "cross_above" || e.type === "cross_below")
     body.append(textIn(e, "symbol", { style: "width:150px", placeholder: "NIFTY" }), el("span", { class: "muted" }, "level"), numIn(e, "level", { step: "0.05" }));
   const sec = el("div", { class: "ad-sec" }, el("h3", {}, "Entry"), body);
-  if (e.type === "expr") sec.append(el("div", { style: "margin-top:8px" }, exprBox(e, "expr")));
+  if (e.type === "expr") sec.append(el("div", { style: "margin-top:8px" }, exprBox(e, "expr", f.legs)));
   if (e.type.startsWith("cross") || e.type === "expr")
     sec.append(el("div", { class: "help", style: "margin:8px 0 0" }, "Fires on the change, not on the state: if it's already true when you start, the algo waits for it to go false and back to true."));
   return sec;
@@ -398,7 +469,7 @@ function secExits(f) {
       selIn(x.compare, "action", [["A", "group A"], ["B", "group B"], ["all", "all legs"]]),
       el("div", { style: "flex-basis:100%; font-size:11px" }, "Combined premium = sum of each leg's price × lots. Selling one group keeps the algo running for the other."),
     ], () => renderDetail()),
-    rule(f, "expr", "Custom", [exprBox(x.expr, "expr")]));
+    rule(f, "expr", "Custom", [exprBox(x.expr, "expr", f.legs)]));
 }
 
 // ---------------------------------------------------------------- live patching

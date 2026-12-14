@@ -19,11 +19,13 @@ log = logging.getLogger("scanner")
 
 UNIVERSES = {
     "fno": "F&O stocks (NSE)",
-    "nse": "All NSE stocks",
+    "nse": "All NSE stocks (EQ series + ETFs)",
     "mcx": "MCX commodities (near-month futures)",
     "watchlists": "My watchlists",
 }
 NAN = float("nan")
+ALWAYS = ("fno", "mcx", "watchlists")   # sampled from server start
+ON_DEMAND_TTL = 30 * 60                   # "nse" (~2,500 stocks on Kite) is sampled only while someone uses it
 
 
 class Scanner:
@@ -41,6 +43,8 @@ class Scanner:
         self.prev_close: dict[int, float] = {}
         self._tokens: list[int] = []
         self._tokens_at = 0.0
+        self._sampled: tuple = ()
+        self._on_demand: dict[str, float] = {}   # universe -> last time it was asked for
         self.last_error: str | None = None
 
     @property
@@ -53,7 +57,8 @@ class Scanner:
         if name == "fno":
             return store.fno_stocks()
         if name == "nse":
-            return store.equities("NSE")
+            # Kite's NSE list also carries bonds, G-secs, SME and BE-series lines; their symbols have a "-" suffix
+            return [i for i in store.equities("NSE") if "-" not in i.symbol]
         if name == "mcx":
             return store.mcx_near_futures()
         if name == "watchlists":
@@ -68,12 +73,14 @@ class Scanner:
         raise ValueError(f"universe must be one of {list(UNIVERSES)}")
 
     def _sample_tokens(self) -> list[int]:
-        # re-resolve every minute so watchlist edits are picked up
-        if time.time() - self._tokens_at > 60 or not self._tokens:
+        now = time.time()
+        names = ALWAYS + tuple(sorted(u for u, t in self._on_demand.items() if now - t < ON_DEMAND_TTL))
+        # re-resolve every minute (watchlist edits) or when an on-demand list starts / stops being used
+        if now - self._tokens_at > 60 or not self._tokens or names != self._sampled:
             toks: set[int] = set()
-            for name in UNIVERSES:
+            for name in names:
                 toks.update(i.token for i in self.universe(name))
-            self._tokens, self._tokens_at = sorted(toks), time.time()
+            self._tokens, self._tokens_at, self._sampled = sorted(toks), now, names
         return self._tokens
 
     # -- sampling -------------------------------------------------------------
@@ -129,6 +136,8 @@ class Scanner:
         if direction not in ("up", "down", "both"):
             raise ValueError("direction must be up, down or both")
         insts = self.universe(universe)
+        if universe not in ALWAYS:
+            self._on_demand[universe] = time.time()
         meta = {"universe": universe, "universe_size": len(insts), "minutes": minutes, "pct": pct,
                 "direction": direction, "interval": self.interval, "max_minutes": self.max_minutes,
                 "error": self.last_error}
