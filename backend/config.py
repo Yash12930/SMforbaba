@@ -39,6 +39,9 @@ ALLOW_LIVE_ORDERS = _flag("ALLOW_LIVE_ORDERS", False)
 HOST = _env("HOST", "127.0.0.1")
 PORT = int(_env("PORT", "8000"))
 PUBLIC_URL = _env("PUBLIC_URL", f"http://{HOST}:{PORT}")
+# A paper-trading desk on a second port of the same server: same login, prices and watchlists, but its own
+# simulated orders, positions and algos. Only when BROKER isn't paper already. 0 turns it off.
+PAPER_PORT = int(_env("PAPER_PORT", "8001") or 0)
 
 # Zerodha Kite Connect
 KITE_API_KEY = _env("KITE_API_KEY")

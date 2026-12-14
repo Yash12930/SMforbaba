@@ -51,6 +51,7 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
 | `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices |
 | `SCAN_MAX_MINUTES` | minutes (default `60`) | Longest look-back the Movers tab can use |
+| `PAPER_PORT` | port (default `8001`, `0` = off) | When `BROKER` isn't `paper`, a paper desk on this port (see below) |
 | `DATA_DIR` | folder (default `data`) | Where the Kite login, watchlists, paper orders and algos are saved |
 
 To run a throwaway test server next to your real one without touching your files, give it its own folder and port:
@@ -64,6 +65,10 @@ Settings given this way win over `.env`, and last only for that terminal.
 Folders named `data-*` are git-ignored.
 
 To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`.
+
+### Paper desk on port 8001
+
+With `BROKER=kite`, the same server also serves a paper desk at http://127.0.0.1:8001. You log in to Kite once, on 8000, and both pages use that login, the same live prices, the same instrument list and the same watchlists, with no second Kite connection. Orders placed on 8001 are simulated, and the paper desk has its own orders, positions and algos (`data/paper_state.json`, `data/algos_paper.json`). Each page has a link to the other in the header, and the paper tab is titled "PAPER · NIFTY Terminal". If port 8001 is taken, the server starts without the paper desk and says so.
 
 ### Zerodha Kite Connect
 

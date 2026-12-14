@@ -25,10 +25,20 @@ function renderStatus(s) {
   setBadge("hdr-feed", `${d.name.toUpperCase()} · ${d.ready ? (Feed.connected ? "LIVE" : "RECONNECTING") : d.message}`,
     d.ready && Feed.connected ? "live" : d.ready ? "warn" : "bad");
 
+  document.title = s.desk === "paper" ? "PAPER · NIFTY Terminal" : "NIFTY Terminal";
   const mode = document.getElementById("hdr-mode");
   if (s.order_mode === "paper") { mode.className = "badge paper"; mode.textContent = "PAPER TRADING"; }
   else if (s.order_mode === "live") { mode.className = "badge real"; mode.textContent = `LIVE ORDERS · ${s.broker.name.toUpperCase()}`; }
   else { mode.className = "badge paper"; mode.textContent = `${s.broker.name.toUpperCase()} · LIVE LOCKED`; }
+
+  // link to the other desk when the server runs both (live on PORT, paper on PAPER_PORT)
+  const other = s.desk === "paper" ? "main" : "paper";
+  const link = document.getElementById("hdr-desk");
+  if (s.desks && s.desks[other]) {
+    link.classList.remove("hidden");
+    link.href = `${location.protocol}//${location.hostname}:${s.desks[other]}/`;
+    link.textContent = other === "paper" ? "Open paper desk ↗" : "Open live desk ↗";
+  } else link.classList.add("hidden");
 
   // banner: anything that needs the user's attention (login, misconfig)
   const banner = document.getElementById("banner");

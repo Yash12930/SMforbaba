@@ -1,7 +1,33 @@
+import logging
+import socket
+
 import uvicorn
 
 from . import config
 
+log = logging.getLogger("terminal")
+
+
+def _listen(host: str, port: int) -> socket.socket:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind((host, port))
+    s.listen(128)
+    s.set_inheritable(True)
+    return s
+
+
 if __name__ == "__main__":
-    print(f"NIFTY Terminal on http://{config.HOST}:{config.PORT}  (data={config.DATA_PROVIDER}, broker={config.BROKER})")
-    uvicorn.run("backend.main:app", host=config.HOST, port=config.PORT, log_level="info")
+    from .main import app, desks  # after config, so the desks are set up from .env
+
+    sockets = [_listen(config.HOST, config.PORT)]
+    lines = [f"NIFTY Terminal on http://{config.HOST}:{config.PORT}  (data={config.DATA_PROVIDER}, broker={config.BROKER})"]
+    if "paper" in desks:
+        try:
+            sockets.append(_listen(config.HOST, config.PAPER_PORT))
+            lines.append(f"Paper desk on   http://{config.HOST}:{config.PAPER_PORT}  (same prices and login, simulated orders)")
+        except OSError as e:
+            desks.pop("paper")  # nothing would reach it: no algo loop, no link in the page
+            lines.append(f"Paper desk NOT started: port {config.PAPER_PORT} is busy ({e.strerror}). Set PAPER_PORT in .env.")
+    print("\n".join(lines), flush=True)
+    # one server, one process: both ports share the feed; the port a request arrives on picks its desk
+    uvicorn.Server(uvicorn.Config(app, host=config.HOST, port=config.PORT, log_level="info")).run(sockets=sockets)

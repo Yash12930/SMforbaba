@@ -3,7 +3,7 @@ import { api, Feed } from "./api.js";
 import { px, int, cls, signed, el, toast, instLabel } from "./fmt.js";
 import { getOrderMode } from "./orders.js";
 
-const A = { list: [], sel: null, form: null, dirty: false, picker: null, functions: null };
+const A = { list: [], sel: null, form: null, dirty: false, picker: null, functions: null, desk: null };
 
 const ACTIVE = ["waiting", "entering", "running", "exiting"];
 const STATE_TEXT = { draft: "draft", waiting: "waiting", entering: "entering", running: "running", exiting: "exiting", stopped: "stopped", done: "done" };
@@ -22,7 +22,9 @@ const blankExits = () => ({
 export async function initAlgos() {
   document.getElementById("al-new").addEventListener("click", newAlgo);
   document.getElementById("al-panic").addEventListener("click", panic);
+  try { A.desk = (await api("/api/status")).desk; } catch { /* events then aren't filtered */ }
   Feed.onEvent((ev) => {
+    if (ev.desk && A.desk && ev.desk !== A.desk) return;  // the other desk's algos (paper vs live)
     if (ev.type === "algos") { A.list = ev.algos; renderList(); patchLive(); }
     else if (ev.type === "algo_log" && ev.entry.level === "error") toast(`${ev.name}: ${ev.entry.msg}`, "err");
     else if (ev.type === "algo_log" && ev.entry.level === "alert") alertUser(ev.name, ev.entry.msg);

@@ -75,13 +75,15 @@ def _default_entry() -> dict:
 
 class AlgoEngine:
     def __init__(self, get_data: Callable, get_broker: Callable, place: Callable, hub, evaluator: Evaluator,
-                 interval: float = 1.0) -> None:
+                 interval: float = 1.0, state_file=STATE_FILE, desk: str = "main") -> None:
         self._get_data = get_data
         self._get_broker = get_broker
         self._place = place   # (token, side, qty, order_type, price, product) -> order id; raises on rejection
         self.hub = hub
         self.ev = evaluator
         self.interval = max(0.5, interval)
+        self.state_file = state_file
+        self.desk = desk  # "main" or "paper": tags websocket events so each page only shows its own algos
         self.lock = threading.RLock()
         self.algos: list[dict] = []
         self._orders_at = 0.0
@@ -95,11 +97,11 @@ class AlgoEngine:
 
     # ---------------------------------------------------------------- persistence
     def _load(self) -> None:
-        if STATE_FILE.exists():
+        if self.state_file.exists():
             try:
-                self.algos = json.loads(STATE_FILE.read_text())
+                self.algos = json.loads(self.state_file.read_text())
             except Exception:
-                log.exception("could not read %s", STATE_FILE)
+                log.exception("could not read %s", self.state_file)
         for a in self.algos:
             a.setdefault("log", [])
             a["_prev"] = {}
@@ -109,13 +111,13 @@ class AlgoEngine:
     def _save(self) -> None:
         with self.lock:
             out = [{k: v for k, v in a.items() if not k.startswith("_")} for a in self.algos]
-        STATE_FILE.write_text(json.dumps(out, indent=1))
+        self.state_file.write_text(json.dumps(out, indent=1))
 
     def _log(self, a: dict, msg: str, level: str = "info", save: bool = True) -> None:
         entry = {"time": datetime.now(IST).strftime("%H:%M:%S"), "msg": msg, "level": level}
         a["log"] = ([entry] + a.get("log", []))[:200]
-        log.info("algo %s: %s", a.get("name"), msg)
-        self.hub.event({"type": "algo_log", "id": a["id"], "name": a.get("name"), "entry": entry})
+        log.info("algo %s%s: %s", "[paper] " if self.desk == "paper" else "", a.get("name"), msg)
+        self.hub.event({"type": "algo_log", "desk": self.desk, "id": a["id"], "name": a.get("name"), "entry": entry})
         if save:
             self._save()
 
@@ -603,7 +605,7 @@ class AlgoEngine:
                     self._step_algo(a)
                 except Exception:
                     log.exception("algo %s step failed", a.get("name"))
-        self.hub.event({"type": "algos", "algos": self.list()})
+        self.hub.event({"type": "algos", "desk": self.desk, "algos": self.list()})
         if work and _now() - self._dirty_at > 5:
             self._dirty_at = _now()
             self._save()
@@ -724,7 +726,7 @@ class AlgoEngine:
         return v
 
     def start_loop(self) -> None:
-        threading.Thread(target=self._loop, daemon=True, name="algo-engine").start()
+        threading.Thread(target=self._loop, daemon=True, name=f"algo-engine-{self.desk}").start()
 
     def _loop(self) -> None:
         while True:

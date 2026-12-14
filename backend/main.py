@@ -42,13 +42,40 @@ else:
     providers[broker.name] = broker
 
 
-def _algo_place(token: int, side: str, qty: int, order_type: str, price: float, product: str) -> str:
-    return _place(OrderIn(token=token, side=side, qty=qty, order_type=order_type, price=price, product=product))
+class Desk:
+    """Where orders go, plus the algos and formula evaluator that trade through it.
+
+    The main desk (PORT) uses BROKER. When BROKER isn't paper, a paper desk is also served on PAPER_PORT: it
+    shares this process's login, price feed, instruments, scanner and watchlists, so it costs no extra Kite
+    connection or rate limit, but it has its own simulated orders, positions and algos.
+    """
+
+    def __init__(self, name: str, brk: Provider, algo_file) -> None:
+        self.name, self.broker = name, brk
+        self.evaluator = Evaluator(lambda: data, lambda: brk, hub)
+        self.algos = AlgoEngine(lambda: data, lambda: brk, self._algo_place, hub, self.evaluator,
+                                config.ALGO_INTERVAL, state_file=algo_file, desk=name)
+
+    @property
+    def paper(self) -> bool:
+        return self.broker is paper
+
+    def _algo_place(self, token: int, side: str, qty: int, order_type: str, price: float, product: str) -> str:
+        return _place(OrderIn(token=token, side=side, qty=qty, order_type=order_type, price=price, product=product), self)
 
 
-evaluator = Evaluator(lambda: data, lambda: broker, hub)
+desks = {"main": Desk("main", broker, config.DATA_DIR / "algos.json")}
+if broker is not paper and config.PAPER_PORT and config.PAPER_PORT != config.PORT:
+    desks["paper"] = Desk("paper", paper, config.DATA_DIR / "algos_paper.json")
 scanner = Scanner(lambda: data, hub, config.SCAN_INTERVAL, config.SCAN_MAX_MINUTES)
-algos = AlgoEngine(lambda: data, lambda: broker, _algo_place, hub, evaluator, config.ALGO_INTERVAL)
+
+
+def _desk(request) -> Desk:
+    """The desk a request came in on, by the port it reached (works for HTTP and websocket requests)."""
+    server = request.scope.get("server") or (None, None)
+    if "paper" in desks and server[1] == config.PAPER_PORT:
+        return desks["paper"]
+    return desks["main"]
 
 
 def _start_in_background(p: Provider) -> None:
@@ -60,7 +87,8 @@ async def lifespan(_app: FastAPI):
     task = asyncio.create_task(hub.run())
     for p in providers.values():
         _start_in_background(p)
-    algos.start_loop()
+    for d in desks.values():
+        d.algos.start_loop()
     scanner.start_loop()
     yield
     task.cancel()
@@ -103,13 +131,16 @@ def _ensure_quotes(tokens: list[int]) -> None:
 
 # -- status & auth ------------------------------------------------------------
 @app.get("/api/status")
-def status():
+def status(request: Request):
+    d = _desk(request)
     return {
         "data": data.status(),
-        "broker": broker.status(),
+        "broker": d.broker.status(),
         "providers": {n: p.status() for n, p in providers.items()},
-        "live_orders": broker is not paper and config.ALLOW_LIVE_ORDERS,
-        "order_mode": "paper" if broker is paper else ("live" if config.ALLOW_LIVE_ORDERS else "live-locked"),
+        "live_orders": not d.paper and config.ALLOW_LIVE_ORDERS,
+        "order_mode": "paper" if d.paper else ("live" if config.ALLOW_LIVE_ORDERS else "live-locked"),
+        "desk": d.name,
+        "desks": {n: (config.PAPER_PORT if n == "paper" else config.PORT) for n in desks},
         "underlying": config.UNDERLYING,
     }
 
@@ -382,8 +413,9 @@ class BasketIn(BaseModel):
     orders: list[OrderIn]
 
 
-def _place(o: OrderIn) -> str:
+def _place(o: OrderIn, desk: Desk) -> str:
     _require_ready()
+    broker = desk.broker
     inst = _inst(o.token)
     side, otype, product = o.side.upper(), o.order_type.upper(), o.product.upper()
     if inst.kind == "IDX":
@@ -426,34 +458,35 @@ def _place(o: OrderIn) -> str:
 
 
 @app.post("/api/orders")
-def place_order(o: OrderIn):
-    return {"order_id": _place(o)}
+def place_order(o: OrderIn, request: Request):
+    return {"order_id": _place(o, _desk(request))}
 
 
 @app.post("/api/orders/basket")
-def place_basket(b: BasketIn):
+def place_basket(b: BasketIn, request: Request):
+    desk = _desk(request)
     # buys first, so hedges are in place before short legs (better margin, less naked risk)
     results = []
     for o in sorted(b.orders, key=lambda x: x.side.upper() != "BUY"):
         try:
-            results.append({"token": o.token, "ok": True, "order_id": _place(o)})
+            results.append({"token": o.token, "ok": True, "order_id": _place(o, desk)})
         except HTTPException as e:
             results.append({"token": o.token, "ok": False, "error": e.detail})
     return {"results": results}
 
 
 @app.get("/api/orders")
-def get_orders():
+def get_orders(request: Request):
     try:
-        return broker.orders()
+        return _desk(request).broker.orders()
     except Exception as e:
         raise HTTPException(502, str(e))
 
 
 @app.delete("/api/orders/{order_id}")
-def cancel_order(order_id: str):
+def cancel_order(order_id: str, request: Request):
     try:
-        broker.cancel_order(order_id)
+        _desk(request).broker.cancel_order(order_id)
     except ProviderError as e:
         raise HTTPException(400, str(e))
     except Exception as e:
@@ -463,7 +496,8 @@ def cancel_order(order_id: str):
 
 
 @app.get("/api/positions")
-def get_positions():
+def get_positions(request: Request):
+    broker = _desk(request).broker
     if broker is paper and data.ready:
         data.subscribe(paper.open_tokens())
     try:
@@ -473,7 +507,8 @@ def get_positions():
 
 
 @app.get("/api/holdings")
-def get_holdings():
+def get_holdings(request: Request):
+    broker = _desk(request).broker
     # Paper trading has no demat account, so show the real account's holdings from the data provider (read-only).
     source = data if broker is paper else broker
     if not source.ready:
@@ -521,52 +556,52 @@ def _algo_call(fn, *args):
 
 
 @app.get("/api/algos")
-def algos_list():
-    return algos.list()
+def algos_list(request: Request):
+    return _desk(request).algos.list()
 
 
 @app.post("/api/algos")
-def algos_create(body: dict):
+def algos_create(body: dict, request: Request):
     _require_ready()
-    return _algo_call(algos.create, body)
+    return _algo_call(_desk(request).algos.create, body)
 
 
 @app.put("/api/algos/{algo_id}")
-def algos_update(algo_id: str, body: dict):
+def algos_update(algo_id: str, body: dict, request: Request):
     _require_ready()
-    return _algo_call(algos.update, algo_id, body)
+    return _algo_call(_desk(request).algos.update, algo_id, body)
 
 
 @app.delete("/api/algos/{algo_id}")
-def algos_delete(algo_id: str):
-    _algo_call(algos.delete, algo_id)
+def algos_delete(algo_id: str, request: Request):
+    _algo_call(_desk(request).algos.delete, algo_id)
     return {"ok": True}
 
 
 @app.post("/api/algos/{algo_id}/start")
-def algos_start(algo_id: str):
-    return _algo_call(algos.start, algo_id)
+def algos_start(algo_id: str, request: Request):
+    return _algo_call(_desk(request).algos.start, algo_id)
 
 
 @app.post("/api/algos/{algo_id}/stop")
-def algos_stop(algo_id: str):
-    return _algo_call(algos.stop, algo_id)
+def algos_stop(algo_id: str, request: Request):
+    return _algo_call(_desk(request).algos.stop, algo_id)
 
 
 @app.post("/api/algos/{algo_id}/exit")
-def algos_exit(algo_id: str):
-    return _algo_call(algos.exit_now, algo_id)
+def algos_exit(algo_id: str, request: Request):
+    return _algo_call(_desk(request).algos.exit_now, algo_id)
 
 
 @app.post("/api/algos/panic")
-def algos_panic():
-    return {"exiting": algos.panic()}
+def algos_panic(request: Request):
+    return {"exiting": _desk(request).algos.panic()}
 
 
 @app.post("/api/expr/test")
-def expr_test(body: ExprIn):
+def expr_test(body: ExprIn, request: Request):
     _require_ready()
-    return evaluator.test(body.expr)
+    return _desk(request).evaluator.test(body.expr)
 
 
 @app.get("/api/expr/functions")
