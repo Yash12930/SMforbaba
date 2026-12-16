@@ -420,6 +420,15 @@ class BasketIn(BaseModel):
     orders: list[OrderIn]
 
 
+def _product(inst, product: str) -> str:
+    """CNC is for stocks, NRML for F&O / MCX; the other one is switched to the right one."""
+    if product == "CNC" and inst.exchange not in ("NSE", "BSE"):
+        return "NRML"
+    if product == "NRML" and inst.exchange in ("NSE", "BSE"):
+        return "CNC"
+    return product
+
+
 def _place(o: OrderIn, desk: Desk) -> str:
     _require_ready()
     broker = desk.broker
@@ -437,10 +446,7 @@ def _place(o: OrderIn, desk: Desk) -> str:
         raise HTTPException(400, "limit price required")
     if otype in ("SL", "SL-M") and o.trigger_price <= 0:
         raise HTTPException(400, "trigger price required")
-    if product == "CNC" and inst.exchange not in ("NSE", "BSE"):
-        product = "NRML"
-    if product == "NRML" and inst.exchange in ("NSE", "BSE"):
-        product = "CNC"
+    product = _product(inst, product)
 
     if broker is paper:
         data.subscribe([inst.token])
@@ -480,6 +486,47 @@ def place_basket(b: BasketIn, request: Request):
         except HTTPException as e:
             results.append({"token": o.token, "ok": False, "error": e.detail})
     return {"results": results}
+
+
+class MarginIn(BaseModel):
+    orders: list[OrderIn]
+
+
+@app.post("/api/margin")
+def margin(body: MarginIn, request: Request):
+    """Kite's margin for these orders placed together (with the hedge benefit), and what is available.
+    On the live desk it counts your open positions and compares with your funds; on a paper desk neither."""
+    _require_ready()
+    kite = providers.get("kite")
+    if not kite:
+        raise HTTPException(501, "margin comes from Kite, which isn't connected here")
+    if not kite.is_authenticated():
+        raise HTTPException(401, "log in to Kite to see margin")
+    if not body.orders:
+        raise HTTPException(400, "no orders")
+    orders, segs = [], set()
+    for o in body.orders:
+        inst = _inst(o.token)
+        target = inst if kite is data else kite.instruments.by_key.get(inst.key)
+        if not target or inst.kind == "IDX":
+            raise HTTPException(400, f"{inst.symbol} can't be traded")
+        otype = o.order_type.upper()
+        orders.append({"inst": target, "side": o.side.upper(), "qty": o.qty, "order_type": otype,
+                       "price": o.price, "trigger_price": o.trigger_price, "product": _product(inst, o.product.upper())})
+        segs.add("commodity" if inst.exchange == "MCX" else "equity")
+    live = _desk(request).broker is kite
+    try:
+        out = kite.basket_margin(orders, consider_positions=live)
+    except Exception as e:
+        raise HTTPException(502, f"Kite margin: {getattr(e, 'message', None) or e}")
+    out.update(live=live, available=None, segment=None)
+    if live and len(segs) == 1:
+        seg = segs.pop()
+        try:
+            out.update(available=kite.funds().get(seg), segment=seg)
+        except Exception as e:
+            log.warning("funds: %s", e)
+    return out
 
 
 # -- baskets ------------------------------------------------------------------

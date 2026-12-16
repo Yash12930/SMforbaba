@@ -358,3 +358,5 @@ fieldset.plain { border: 0; padding: 0; margin: 0; min-width: 0; }
 .rule-card .rstat { font-size: 11px; color: var(--muted); }
 .rule-card > select { justify-self: start; }
 .rule-card select, .rule-card input[type=text], .rule-card input[type=number] { background: var(--panel); border: 1px solid var(--border); border-radius: 3px; padding: 3px 6px; font-size: 12px; color: inherit; }
+.bk-margin { display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; margin-top: 10px; font-size: 12px; }
+.bk-margin:empty { display: none; }

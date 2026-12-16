@@ -128,6 +128,15 @@ class Provider:
         """Delivery holdings: {symbol, exchange, token, qty, t1_qty, avg_price, ltp, close}. Read-only."""
         return []
 
+    def basket_margin(self, orders: list[dict], consider_positions: bool) -> dict:
+        """Margin for orders placed together: {initial, final (with the hedge benefit), charges, orders: [each]}.
+        orders: [{inst, side, qty, order_type, price, trigger_price, product}]."""
+        raise ProviderError(f"{self.name} has no margin calculator; it comes from Kite")
+
+    def funds(self) -> dict:
+        """Margin available to trade, by segment: {"equity": float, "commodity": float}."""
+        raise ProviderError(f"{self.name} has no funds")
+
     # -- token persistence --------------------------------------------------
     def _session_file(self):
         return DATA_DIR / f"session_{self.name}.json"

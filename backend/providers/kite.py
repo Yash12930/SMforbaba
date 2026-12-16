@@ -265,6 +265,24 @@ class KiteProvider(Provider):
             log.warning("snapshot: %d of %d batches failed: %s", len(errors), len(batches), errors[0][:200])
         return out
 
+    def basket_margin(self, orders: list[dict], consider_positions: bool) -> dict:
+        params = [dict(exchange=o["inst"].exchange, tradingsymbol=o["inst"].symbol, transaction_type=o["side"],
+                       variety=self.kite.VARIETY_REGULAR, product=o["product"], order_type=ORDER_TYPE[o["order_type"]],
+                       quantity=int(o["qty"]), price=float(o.get("price") or 0), trigger_price=float(o.get("trigger_price") or 0))
+                  for o in orders]
+        r = self.kite.basket_order_margins(params, consider_positions="true" if consider_positions else "false")
+        total = lambda b: round(float((b or {}).get("total") or 0), 2)
+        each = r.get("orders") or []
+        # per-order charges: the basket's own charges block can leave out transaction tax (Kite's docs)
+        charges = sum(float(((x.get("charges") or {}).get("total")) or 0) for x in each)
+        return {"initial": total(r.get("initial")), "final": total(r.get("final")), "charges": round(charges, 2),
+                "orders": [total(x) for x in each]}
+
+    def funds(self) -> dict:
+        # "net": what is available to trade in that segment
+        return {seg: round(float(v.get("net") or 0), 2) for seg, v in (self.kite.margins() or {}).items()
+                if isinstance(v, dict) and v.get("enabled", True)}
+
     def holdings(self) -> list[dict]:
         return [{
             "symbol": h["tradingsymbol"], "exchange": h["exchange"], "token": h["instrument_token"],

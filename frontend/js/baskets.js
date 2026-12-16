@@ -13,6 +13,55 @@ export async function loadBaskets() {
 }
 export const getBaskets = () => B.list;
 
+// ---------------------------------------------------------------- margin (from Kite)
+const rupees = (v) => `₹${int(Math.round(v))}`;
+const bodyOf = (it) => ({ token: Number(it.token ?? it.instrument?.token), side: it.side, qty: Number(it.qty) || 0, product: it.product,
+  order_type: it.order_type, price: Number(it.price) || 0, trigger_price: Number(it.trigger_price) || 0 });
+
+// Kite's margin for orders placed together: {initial, final, charges, live, available, segment} or {error}
+export async function marginFor(items) {
+  try { return await api("/api/margin", { method: "POST", body: { orders: items.map(bodyOf) } }); }
+  catch (e) { return { error: e.message }; }
+}
+export const marginShort = (m) => (m && !m.error && m.available != null && m.final > m.available ? m.final - m.available : 0);
+
+// one line for a confirmation dialog
+export function marginText(m) {
+  if (!m || m.error) return `Margin: unknown (${m?.error || "not checked"})`;
+  const short = marginShort(m);
+  return `Margin: ${rupees(m.final)}` + (m.initial > m.final + 1 ? ` (${rupees(m.initial)} without hedge benefit)` : "") +
+    (m.available != null ? `, available ${rupees(m.available)}` : m.live ? "" : " (paper: funds not checked)") +
+    (short ? `\n⚠ NOT ENOUGH MARGIN: short by ${rupees(short)}` : "");
+}
+
+function paintMargin(m) {
+  const box = document.getElementById("bk-margin");
+  if (!box) return;
+  if (!m) { box.replaceChildren(el("span", { class: "muted" }, "Margin: checking…")); return; }
+  if (m.error) { box.replaceChildren(el("span", { class: "muted" }, `Margin: ${m.error}`)); return; }
+  const short = marginShort(m);
+  box.replaceChildren(
+    el("span", {}, "Margin ", el("b", {}, rupees(m.final))),
+    m.initial > m.final + 1 ? el("span", { class: "muted" }, `${rupees(m.initial)} without hedge benefit`) : null,
+    m.charges ? el("span", { class: "muted" }, `charges ${rupees(m.charges)}`) : null,
+    m.available != null ? el("span", {}, `available ${rupees(m.available)}`)
+      : el("span", { class: "muted" }, m.live ? "mixed segments: funds not compared" : "paper desk: positions and funds not counted"),
+    short ? el("span", { class: "down" }, `not enough margin: short by ${rupees(short)}`) : null);
+}
+
+let marginTimer = null, marginSeq = 0;
+function refreshMargin(delay = 600) {
+  clearTimeout(marginTimer);
+  const f = B.form;
+  if (!f || !f.items.length) { const box = document.getElementById("bk-margin"); if (box) box.replaceChildren(); return; }
+  paintMargin(null);
+  marginTimer = setTimeout(async () => {
+    const seq = ++marginSeq;
+    const m = await marginFor(f.items);
+    if (seq === marginSeq && B.form === f) paintMargin(m);
+  }, delay);
+}
+
 // ---------------------------------------------------------------- adding from elsewhere
 // Ask which basket (or a new one), then add the orders: [{token, side, qty, product, order_type, price, trigger_price}].
 export async function addToBasket(items, what = "") {
@@ -114,7 +163,7 @@ async function newBasket() {
   } catch (e) { toast(e.message, "err"); }
 }
 
-const touch = () => { B.dirty = true; const s = document.getElementById("bk-save"); if (s) s.disabled = false; };
+const touch = () => { B.dirty = true; const s = document.getElementById("bk-save"); if (s) s.disabled = false; refreshMargin(); };
 const itemBody = (it) => ({ token: it.token, side: it.side, qty: Number(it.qty) || 0, product: it.product, order_type: it.order_type,
   price: Number(it.price) || 0, trigger_price: Number(it.trigger_price) || 0 });
 
@@ -136,7 +185,9 @@ async function execute() {
   const mode = getOrderMode();
   const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
   const lines = [...f.items].sort((a, b) => (a.side !== "BUY") - (b.side !== "BUY")).map((it) => `  ${it.side} ${int(it.qty)} ${it.inst.symbol} · ${priceText(it)} · ${it.product}`);
-  if (!confirm(`Execute basket "${f.name}"?\n\n${lines.join("\n")}\n\nBuys first. Using ${where}.`)) return;
+  const m = await marginFor(f.items);
+  paintMargin(m);
+  if (!confirm(`Execute basket "${f.name}"?\n\n${lines.join("\n")}\n\n${marginText(m)}\n\nBuys first. Using ${where}.`)) return;
   try {
     const res = await api(`/api/baskets/${f.id}/execute`, { method: "POST" });
     const bad = res.results.filter((r) => !r.ok);
@@ -164,11 +215,13 @@ function renderDetail() {
     f.items.length ? el("table", { class: "grid legs2", id: "bk-items" },
       el("thead", {}, el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Side", "Product", "Type"].includes(h) ? "l" : "" }, h)))),
       el("tbody", {}, ...rows)) : el("div", { class: "help" }, "No orders yet."),
-    el("div", { class: "help", style: "margin-top:8px" }, "Execute places every order on this desk, buys first."),
+    el("div", { class: "bk-margin", id: "bk-margin" }),
+    el("div", { class: "help", style: "margin-top:8px" }, "Execute places every order on this desk, buys first. Margin is Kite's, with the hedge benefit; on the live desk it counts your open positions."),
     searchBox(f));
   box.replaceChildren(head, sec);
   Feed.subscribe(f.items.map((i) => i.token));
   paintLtp();
+  refreshMargin(0);
 }
 
 function itemRow(f, it, i) {

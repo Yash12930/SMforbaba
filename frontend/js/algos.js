@@ -1,7 +1,7 @@
 // Algos: legs plus entry / exit rules (custom formulas, joined by AND or OR); the server monitors and acts on them.
 import { api, Feed } from "./api.js";
 import { px, int, cls, signed, el, toast, instLabel, expiryLabel } from "./fmt.js";
-import { addToBasket, getBaskets, loadBaskets } from "./baskets.js";
+import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
 
@@ -210,7 +210,14 @@ async function action(kind) {
       try { const t = await api("/api/expr/test", { method: "POST", body: testBody(r.when) }); now = t.ok && t.value === true ? "  ⚠ TRUE NOW" : ""; } catch { /* the server checks it too */ }
       const does = r.then === "enter" ? "enter" : r.then === "exit" ? (watch ? "alert, close the legs" : "exit")
         : (watch ? "alert: " : "") + (r.then === "basket" ? `execute basket "${basketName(r.basket)}"` : r.actions.map(actionText).join(", "));
-      ruleLines.push(`${label} ${n + 1}: ${r.when} → ${does}${(r.then === "orders" || r.then === "basket") && r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
+      // a basket that will really be executed: its margin, as Kite works it out now
+      let margin = "";
+      const bk = r.then === "basket" && !watch ? getBaskets().find((b) => b.id === r.basket) : null;
+      if (bk?.items.length) {
+        const m = await marginFor(bk.items.filter((it) => it.instrument));
+        margin = m.error ? "" : `, margin ₹${int(Math.round(m.final))}` + (marginShort(m) ? ` ⚠ short by ₹${int(Math.round(marginShort(m)))}` : "");
+      }
+      ruleLines.push(`${label} ${n + 1}: ${r.when} → ${does}${margin}${(r.then === "orders" || r.then === "basket") && r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
     }
     const rulesText = ruleLines.length ? `\n\n${ruleLines.join("\n")}` : "";
     if (watch) {
