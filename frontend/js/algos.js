@@ -95,6 +95,7 @@ function entryText(e) {
   if (e.type === "cross_below") return `Enters when ${e.symbol} crosses below ${e.level}`;
   if (e.type === "pnl_above" || e.type === "pnl_below")
     return `Enters when ${pnlScopeText(e.scope)} P&L ${e.type === "pnl_above" ? "rises above" : "falls below"} ₹${int(e.pnl || 0)}`;
+  if (e.type === "custom") return "Enters when an entry rule says enter";
   return `Enters when ${e.expr} turns TRUE`;
 }
 
@@ -116,12 +117,14 @@ const sideQty = (q) => `${q > 0 ? "BUY" : "SELL"} ${int(Math.abs(q))}`;
 const signedQty = (q) => `${q > 0 ? "+" : ""}${int(q)}`;
 
 // ---------------------------------------------------------------- selection / form
+const ruleForm = (r) => ({ name: r.name, when: r.when, then: r.then, times: r.times, stop: r.stop, actions: r.actions.map((x) => ({ ...x })) });
+
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
     legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, group: l.group || "A", multiplier: l.multiplier || 1, held: !!l.held })),
     entry: { ...a.entry }, exits: JSON.parse(JSON.stringify(a.exits)),
-    rules: (a.rules || []).map((r) => ({ name: r.name, when: r.when, then: r.then, times: r.times, stop: r.stop, actions: r.actions.map((x) => ({ ...x })) })),
+    rules: (a.rules || []).map(ruleForm), entry_rules: (a.entry_rules || []).map(ruleForm),
   };
 }
 
@@ -138,7 +141,7 @@ function newAlgo() {
   if (A.dirty && !confirm("Discard unsaved changes?")) return;
   A.sel = null; A.dirty = true; A.picker = null;
   A.form = { id: null, name: "New algo", mode: "monitor", product: "NRML", legs: [],
-    entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits: blankExits(), rules: [] };
+    entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits: blankExits(), rules: [], entry_rules: [] };
   renderList();
   renderDetail();
 }
@@ -148,9 +151,12 @@ const touch = () => { A.dirty = true; const b = document.getElementById("al-save
 function payload() {
   const f = A.form;
   const body = { name: f.name, mode: f.mode, product: f.product, entry: f.entry, exits: f.exits };
-  if (!ACTIVE.includes(current()?.state))
-    body.rules = f.rules.map((r) => ({ name: r.name, when: r.when, then: f.mode === "watch" ? "exit" : r.then, times: Number(r.times) || 1, stop: !!r.stop,
-      actions: r.then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: Number(x.qty) || 0 })) : [] }));
+  if (!ACTIVE.includes(current()?.state)) {
+    const out = (r, then) => ({ name: r.name, when: r.when, then, times: Number(r.times) || 1, stop: !!r.stop,
+      actions: then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: Number(x.qty) || 0 })) : [] });
+    body.rules = f.rules.map((r) => out(r, f.mode === "watch" ? "exit" : r.then));
+    body.entry_rules = f.mode === "enter" ? f.entry_rules.map((r) => out(r, r.then)) : [];
+  }
   if (legsEditable(current())) body.legs = f.legs.map((l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, group: l.group || "A", held: !!l.held }));
   return body;
 }
@@ -201,13 +207,14 @@ async function action(kind) {
         })();
       const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
       const ruleLines = [];
-      for (const [n, r] of f.rules.entries()) {
-        if (r.then !== "orders") continue;
+      const sets = [["Entry rule", f.mode === "enter" ? f.entry_rules : []], ["Custom rule", f.rules]];
+      for (const [label, rules] of sets) for (const [n, r] of rules.entries()) {
+        if (r.then !== "orders" && r.then !== "enter") continue;
         let now = "";
-        try { const t = await api("/api/expr/test", { method: "POST", body: { expr: r.when } }); now = t.ok && t.value === true ? "\n    ⚠ TRUE NOW: these orders go out as soon as it starts" : ""; } catch { /* the server checks it too */ }
-        ruleLines.push(`Custom rule ${n + 1}: when ${r.when} → ${r.actions.map(actionText).join(", ")}${r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
+        try { const t = await api("/api/expr/test", { method: "POST", body: { expr: r.when } }); now = t.ok && t.value === true ? "\n    ⚠ TRUE NOW: fires as soon as it starts" : ""; } catch { /* the server checks it too */ }
+        ruleLines.push(`${label} ${n + 1}: when ${r.when} → ${r.then === "enter" ? "enter" : r.actions.map(actionText).join(", ")}${r.then === "orders" && r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
       }
-      if (ruleLines.length) what += `\n\nOrders from custom rules:\n${ruleLines.join("\n")}`;
+      if (ruleLines.length) what += `\n\nCustom rules:\n${ruleLines.join("\n")}`;
       if (!confirm(`Start "${f.name}"?\n\n${what}.\n\nUsing ${where}.`)) return;
     }
   }
@@ -526,7 +533,7 @@ function secEntry(f) {
     el("select", { onchange: (ev) => { e.type = ev.target.value; touch(); renderDetail(); } },
       ...[["now", "Immediately when started"], ["time", "At a time"], ["cross_above", "When price crosses above"],
         ["cross_below", "When price crosses below"], ["pnl_above", "When held P&L rises above"], ["pnl_below", "When held P&L falls below"],
-        ["expr", "When a custom condition turns TRUE"]].map(([v, l]) => el("option", { value: v, selected: e.type === v }, l))));
+        ["custom", "Only by an entry rule below"]].map(([v, l]) => el("option", { value: v, selected: e.type === v }, l))));
   if (e.type === "time") body.append(timeIn(e, "time"), el("span", { class: "muted" }, "IST"));
   if (e.type === "cross_above" || e.type === "cross_below")
     body.append(textIn(e, "symbol", { style: "width:150px", placeholder: "NIFTY" }), el("span", { class: "muted" }, "level"), numIn(e, "level", { step: "0.05" }));
@@ -540,8 +547,8 @@ function secEntry(f) {
   if (e.type === "pnl_above" || e.type === "pnl_below")
     sec.append(el("div", { class: "help", style: "margin:8px 0 0" },
       "P&L of the held legs from your average price. Refused at Start if already met."));
-  if (e.type === "expr") sec.append(el("div", { style: "margin-top:8px" }, exprBox(e, "expr", f.legs)));
-  if (e.type.startsWith("cross") || e.type === "expr")
+  sec.append(el("div", { style: "margin-top:10px" }, secCustomRules(f, "entry_rules")));
+  if (e.type.startsWith("cross"))
     sec.append(el("div", { class: "help", style: "margin:8px 0 0" }, "Fires on a change from FALSE to TRUE."));
   return sec;
 }
@@ -557,18 +564,22 @@ function rule(f, key, title, body, onToggle = null) {
 // ---------------------------------------------------------------- custom rules: when <formula> is TRUE, then <what you choose>
 const actionText = (x) => (x.side === "CLOSE" ? `close ${x.symbol || "?"}` : `${x.side} ${int(x.qty || 0)} ${x.symbol || "?"}`);
 
-function secCustomRules(f) {
+// key: "rules" (exit rules: then exit / orders) or "entry_rules" (an Enter algo's entry: then enter / orders)
+function secCustomRules(f, key = "rules") {
   const a = current();
   const editable = !ACTIVE.includes(a?.state);
-  const live = a && a.id === f.id ? a.rules || [] : [];
+  const entry = key === "entry_rules";
+  const act = entry ? "enter" : "exit", label = entry ? "Entry rule" : "Custom rule";
+  const rules = f[key];
+  const live = a && a.id === f.id ? a[key] || [] : [];
   const legInsts = [...new Map(f.legs.map((l) => [Number(l.token), l])).values()];
-  const cards = f.rules.map((r, n) => {
+  const cards = rules.map((r, n) => {
     const thenSel = el("select", { onchange: (e) => {
       r.then = e.target.value;
       if (r.then === "orders" && !r.actions.length && legInsts[0]) r.actions.push({ token: legInsts[0].token, symbol: legInsts[0].symbol, lot_size: legInsts[0].lot_size, side: "BUY", qty: legInsts[0].lot_size });
       touch(); renderDetail();
     } },
-      el("option", { value: "exit", selected: r.then !== "orders" }, f.mode === "watch" ? "alert, and close every leg" : "exit: square off every leg"),
+      el("option", { value: act, selected: r.then !== "orders" }, entry ? "enter: place the legs' orders" : f.mode === "watch" ? "alert, and close every leg" : "exit: square off every leg"),
       f.mode === "watch" ? null : el("option", { value: "orders", selected: r.then === "orders" }, "send these orders"));
     const body = [];
     if (r.then === "orders" && f.mode !== "watch") {
@@ -582,10 +593,10 @@ function secCustomRules(f) {
     }
     const lr = live[n];
     return el("div", { class: "rule-card" },
-      el("div", { class: "rc-head" }, el("b", {}, `Custom rule ${n + 1}`),
+      el("div", { class: "rc-head" }, el("b", {}, `${label} ${n + 1}`),
         textIn(r, "name", { placeholder: "name (optional)", class: "rc-name" }),
-        el("span", { class: "rstat", "data-rule": n }, lr ? ruleStateText(lr, a) : ""), el("span", { class: "spacer" }),
-        el("button", { class: "act", title: "Delete this rule", onclick: () => { f.rules.splice(n, 1); touch(); renderDetail(); } }, "×")),
+        el("span", { class: "rstat", "data-rule": `${key}:${n}` }, lr ? ruleStateText(lr, a) : ""), el("span", { class: "spacer" }),
+        el("button", { class: "act", title: "Delete this rule", onclick: () => { rules.splice(n, 1); touch(); renderDetail(); } }, "×")),
       el("div", { class: "rc-lbl" }, "When this is TRUE"),
       exprBox(r, "when", f.legs),
       el("div", { class: "rc-lbl" }, "Then"),
@@ -595,11 +606,13 @@ function secCustomRules(f) {
     el("span"),  // no on/off box: a custom rule is on while it exists
     el("span", { class: "t" }, "Custom"),
     el("div", { class: "body", style: "display:block" },
-      el("div", { class: "muted", style: "font-size:12px" }, f.mode === "watch"
-        ? "TRUE: alert and mark the legs closed."
-        : "TRUE: square off every leg, or send the listed orders to Kite as they are."),
+      el("div", { class: "muted", style: "font-size:12px" }, entry
+        ? "Checked while waiting for entry. TRUE: enter, or send the listed orders to Kite as they are."
+        : f.mode === "watch"
+          ? "TRUE: alert and mark the legs closed."
+          : "TRUE: square off every leg, or send the listed orders to Kite as they are."),
       el("fieldset", { class: "plain", disabled: !editable }, ...cards,
-        el("button", { class: "btn small", style: "margin-top:8px", onclick: () => { f.rules.push({ name: "", when: "", then: "exit", times: 1, stop: false, actions: [] }); touch(); renderDetail(); } }, "+ Add custom rule"))));
+        el("button", { class: "btn small", style: "margin-top:8px", onclick: () => { rules.push({ name: "", when: "", then: act, times: 1, stop: false, actions: [] }); touch(); renderDetail(); } }, `+ Add ${label.toLowerCase()}`))));
 }
 
 // one order of a custom rule: instrument (a leg, or any other), BUY / SELL / close, quantity in units
@@ -654,7 +667,7 @@ function actionRow(r, x, k, legInsts) {
 function ruleStateText(r, a) {
   if (!ACTIVE.includes(a.state) && !r.fired) return "";
   const now = r.error ? `⚠ ${r.error}` : r.now === true ? "TRUE now" : r.now === false ? "FALSE now" : "";
-  if (r.then !== "orders") return now;
+  if (r.then !== "orders") return ACTIVE.includes(a.state) ? now : "";
   const left = r.fired >= r.times ? "done" : ACTIVE.includes(a.state) ? (r.armed ? "armed" : "waits for FALSE to fire again") : "";
   return [`fired ${r.fired}/${r.times}`, left, now].filter(Boolean).join(" · ");
 }
@@ -696,7 +709,8 @@ function patchLive() {
   }
   const live = document.getElementById("al-live");
   if (live) paintLive(live, a);
-  (a.rules || []).forEach((r, n) => { const s = document.querySelector(`.rstat[data-rule="${n}"]`); if (s) s.textContent = ruleStateText(r, a); });
+  for (const key of ["rules", "entry_rules"])
+    (a[key] || []).forEach((r, n) => { const s = document.querySelector(`.rstat[data-rule="${key}:${n}"]`); if (s) s.textContent = ruleStateText(r, a); });
   const legs = document.getElementById("al-legs");
   if (legs) for (const l of a.legs) {
     const tr = legs.querySelector(`tr[data-key="${legKey(l)}"]`);

@@ -115,6 +115,8 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 
 A rule that sends orders fires once, or up to the number of times you set. After firing it waits for its condition to go FALSE before it can fire again, so it never repeats every second. A rule that is already TRUE when you press Start fires straight away; the Start confirmation warns you. Tick *then stop the algo* to stop everything once that rule's orders are sent. On a watch-only algo a custom rule can only alert.
 
+**Entry rules** (Enter algos) work the same way while the algo waits for entry. *Then* is **enter** (place the legs' orders) or **send these orders**. With the entry set to *Only by an entry rule*, only a rule that enters starts the trade.
+
 
 **Groups.** Each leg is in group A or B (the Group column). With the group rule on, each batch of legs you add goes into the next group. Pick 2 options and add them (group A), then pick 2 more and add them (group B).
 
@@ -126,7 +128,7 @@ A rule that sends orders fires once, or up to the number of times you set. After
 
 **🔔 Sound on / 🔕 Sound off** in the Algos toolbar turns them off and on; turning them on plays a sample. Browsers only allow sound after you've clicked somewhere on the page once.
 
-4. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, when the P&L of your held legs rises above or falls below ₹X, or when a custom condition turns TRUE. The P&L entry counts all held legs, or one group's. Start refuses if it is already met.
+4. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, when the P&L of your held legs rises above or falls below ₹X, or only by an entry rule. The P&L entry counts all held legs, or one group's. Start refuses if it is already met.
 5. **Start**. The panel shows live combined P&L, the peak, the trailing stop, a meter between stop loss and target, per-leg P&L, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
 
 **Custom conditions** use the function library. You don't have to type instrument names. Under the formula box:
