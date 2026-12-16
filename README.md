@@ -88,13 +88,9 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 
 1. **+ New algo**, then pick a type:
    - **Monitor positions I hold**: add legs with **+ From my positions**. The algo uses your average price as the entry and only ever exits.
-   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met. You can also add positions you already hold with **+ From my positions**. Set such a leg to the position you want *after* entry. When you press Start, what you hold is adopted at your average price, and when the entry condition is met only the difference is ordered:
-     - You hold 200 and the leg says 200 (or less): no order. The leg is only tracked; its P&L can drive the entry condition.
-     - You hold 200 and the leg says 400: it buys 200 more.
-     - You're short 200 and the leg says BUY 200: one BUY 400.
-     - You no longer hold it: the whole leg is ordered, like a new trade.
+   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met. You can also add positions you already hold with **+ From my positions**; they are adopted at your average price at Start. A held leg left unchanged gets no order. A changed side or quantity is the order sent at entry, as typed. A held leg you no longer hold is ordered in full.
 
-     The Status column shows the plan for each leg before you start (e.g. `held -130 · SELL 130 at entry`), and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
+     The Status column shows the plan for each leg before you start, and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
    - **Watch only (no orders)**: add any instruments or groups with **+ Add instrument**, including ones you don't hold. P&L counts from the prices when you press Start. When a rule is met you get an alert (a message that stays on screen, a beep, and a desktop notification if the tab is in the background) and the legs are marked closed at their last price. Nothing is ever sent to the broker.
 
    In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then the nearest expiry's options closest to the money. Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`), or type the trading symbol for another expiry (`NIFTY26D22`).
@@ -105,7 +101,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 |---|---|
 | Target | combined P&L of the legs ≥ ₹X |
 | Stop loss | combined P&L ≤ −₹X |
-| P&L floor | combined P&L falls below ₹X. Use it to protect a profit (1500); a negative number works as a loss limit (−500). |
+| P&L floor | combined P&L falls below ₹X |
 | Trailing stop | profit has reached ₹A, then falls ₹T from its peak |
 | Time | the clock reaches HH:MM IST |
 | Price level | a symbol (default NIFTY) goes above or below a level |
@@ -115,11 +111,10 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 
 **Custom rules.** Under Exit rules, **+ Add custom rule** as many times as you like. Each rule is *when this is TRUE, then …*:
 - **exit: square off every leg**: the algo exits, like the other exit rules. Start refuses if it is already TRUE.
-- **send these orders**: the orders you list, at market, in that order. Each order is an instrument (one of the legs, or *other instrument…* to search any), BUY or SELL a quantity in units (a whole number of lots), or *close position* (whatever you hold of it at that moment). The orders go to Kite as they are and Kite adds them to your positions: short 200 and SELL 40 makes it short 240. An order on one of the algo's legs also updates that leg when it fills (its size and average price), so a later exit closes the right amount.
+- **send these orders**: the orders you list, at market, in that order. Each order is an instrument (one of the legs, or *other instrument…* to search any), BUY or SELL a quantity in units (a whole number of lots), or *close position* (whatever you hold of it at that moment). The orders go to Kite as they are and Kite nets them into your positions. An order on one of the algo's legs also updates that leg when it fills (its size and average price), so a later exit closes the right amount.
 
 A rule that sends orders fires once, or up to the number of times you set. After firing it waits for its condition to go FALSE before it can fire again, so it never repeats every second. A rule that is already TRUE when you press Start fires straight away; the Start confirmation warns you. Tick *then stop the algo* to stop everything once that rule's orders are sent. On a watch-only algo a custom rule can only alert.
 
-Example: you are short 200 of an option and want to sell 40 more when its profit reaches ₹2,500. Make a **Monitor** algo with that position, add a custom rule `PNL("NFO:<symbol>") >= 2500`, choose *send these orders*, and set SELL 40 of that leg.
 
 **Groups.** Each leg is in group A or B (the Group column). With the group rule on, each batch of legs you add goes into the next group. Pick 2 options and add them (group A), then pick 2 more and add them (group B).
 
@@ -131,7 +126,7 @@ Example: you are short 200 of an option and want to sell 40 more when its profit
 
 **🔔 Sound on / 🔕 Sound off** in the Algos toolbar turns them off and on; turning them on plays a sample. Browsers only allow sound after you've clicked somewhere on the page once.
 
-4. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, when the P&L of your held legs rises above or falls below ₹X, or when a custom condition turns TRUE. The P&L entry counts all held legs, or just group A's or group B's. For example, to buy a 4th option when 3 options you hold are up ₹1,000 together: add the 3 with **+ From my positions** (group A), add the 4th with **+ Add instrument** (group B), and pick *When held P&L rises above* 1000, counting *group A's held legs*. Start refuses if the condition is already met.
+4. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, when the P&L of your held legs rises above or falls below ₹X, or when a custom condition turns TRUE. The P&L entry counts all held legs, or one group's. Start refuses if it is already met.
 5. **Start**. The panel shows live combined P&L, the peak, the trailing stop, a meter between stop loss and target, per-leg P&L, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
 
 **Custom conditions** use the function library. You don't have to type instrument names. Under the formula box:

@@ -396,8 +396,9 @@ class AlgoEngine:
                     # difference ordered at entry, a leg you don't hold at all is ordered like a new trade
                     self._adopt_positions(a, held, flexible=True)
                 if not any(l["status"] == "pending" or l.get("adjust") for l in a["legs"]):
-                    raise AlgoError("nothing to order: every leg matches a position you already hold. Make a leg bigger "
-                                    "than what you hold (or add one with + Add instrument), or use Monitor positions I hold")
+                    raise AlgoError("nothing to order: every leg is exactly a position you already hold. Change a leg's "
+                                    "side or quantity to the order you want sent at entry (or add one with + Add instrument), "
+                                    "or use Monitor positions I hold")
                 en = a["entry"]
                 if en["type"] in ("pnl_above", "pnl_below"):
                     pnl = self._scope_pnl(a, en["scope"])
@@ -465,9 +466,10 @@ class AlgoEngine:
     def _adopt_positions(self, a: dict, legs: Optional[list[dict]] = None, flexible: bool = False) -> None:
         """Monitor mode (and held legs of an enter algo): take entry prices from the broker's positions.
 
-        flexible (enter algos): the leg is the position you want after entry. Whatever you hold is adopted and
-        the difference is ordered at entry (adjust, signed units): hold 200 with a 400 leg -> BUY 200 more;
-        short 200 with a BUY 200 leg -> BUY 400. Not held at all -> ordered like a new trade."""
+        flexible (enter algos): whatever you hold is adopted at your average price. A leg left exactly as your
+        position (side and quantity) gets no order; any other side / quantity is the order sent at entry, as
+        typed (adjust, signed units): short 200 with a BUY 100 leg -> BUY 100, leaving -100. Not held at all ->
+        ordered like a new trade."""
         pos = self.ev.positions(max_age=0)
         for l in a["legs"] if legs is None else legs:
             p = next((p for p in pos if (p.get("token") and int(p["token"]) == l["token"]) or p.get("symbol") == l["symbol"]), None)
@@ -477,10 +479,10 @@ class AlgoEngine:
                 if held == 0:
                     l["note"] = "not held at Start: ordered at entry like a new trade"
                     continue  # stays pending
-                if (held > 0) == (want > 0) and abs(want) <= abs(held):
+                if want == held:  # left as your position: tracked only
                     l.update(entry_price=float(p["avg_price"]), status="open")
                     continue
-                l.update(qty=held, entry_price=float(p["avg_price"]), status="open", adjust=want - held)
+                l.update(qty=held, entry_price=float(p["avg_price"]), status="open", adjust=want)
                 continue
             if held == 0:
                 raise AlgoError(f"no open position in {l['symbol']}")
