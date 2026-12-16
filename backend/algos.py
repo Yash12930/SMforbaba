@@ -4,8 +4,9 @@ An algo is either
 - enter:  it places orders. Legs are optional: new trades (ordered at entry) and positions you already hold
           ("held": adopted at Start at your average price; left unchanged they get no order, changed they get
           that order at entry, as typed). Or
-- watch:  no orders at all. Legs are any instruments, priced from Start; when an exit rule is TRUE you get an
-          alert and the legs are marked closed at the last price.
+- watch:  no orders at all: an alert. Legs (optional) are any instruments, priced from Start. Its rules only
+          alert: an exit rule marks the legs closed at the last price; an order / basket rule names what it
+          would send (and may fire up to N times). The same rules send for real if the algo is switched to enter.
 
 Rules are "when this formula is TRUE, then ...". Each list (entry rules, exit rules) is joined by OR (each rule
 acts on its own) or AND (every rule acts once all of them are TRUE at the same time).
@@ -228,8 +229,6 @@ class AlgoEngine:
             then = r.get("then") or act
             if then not in (act, *SENDS):
                 raise AlgoError(f"{what}: then must be {act}, orders or basket")
-            if then in SENDS and mode == "watch":
-                raise AlgoError(f"{what}: a watch-only algo never sends orders")
             basket = str(r.get("basket") or "") if then == "basket" else ""
             if then == "basket" and not baskets.get(basket):
                 raise AlgoError(f"{what}: pick the basket to execute")
@@ -393,10 +392,10 @@ class AlgoEngine:
             raise AlgoError("data feed is not ready")
         ers, xrs = a["entry_rules"], a["rules"]
         if a["mode"] == "watch":
-            if not a["legs"]:
-                raise AlgoError("add the instruments to watch")
             if not xrs:
-                raise AlgoError("add an exit rule to watch for")
+                raise AlgoError("add a rule to watch for")
+            if not a["legs"] and not any(r["then"] in SENDS for r in xrs):
+                raise AlgoError("add the instruments to watch, or a rule with orders or a basket")
         elif not a["legs"] and not any(r["then"] in SENDS for r in ers + xrs):
             raise AlgoError("add legs, or a rule that sends orders or executes a basket")
         self._set_vars(a)
@@ -590,6 +589,8 @@ class AlgoEngine:
         """Act on the rules that are TRUE: send their orders / baskets (armed ones, up to N times). Returns
         "stop: <why>" to stop the algo, or "<enter|exit>: <why>" when a rule that enters / exits is TRUE."""
         _, rule_label, act, join = RULE_SETS[key]
+        if a["mode"] == "watch":
+            rule_label = "Rule"
         every = a.get(join) == "and" and len(a[key]) > 1
         hit = None
         for n, (r, v) in enumerate(zip(a[key], vals)):
@@ -607,8 +608,14 @@ class AlgoEngine:
                 continue
             r["armed"] = False
             r["fired"] += 1
-            self._log(a, f"{label} is TRUE: {r['when']}" + (f" (time {r['fired']} of {r['times']})" if r["times"] > 1 else ""),
-                      "warn", notify="condition")
+            times = f" (time {r['fired']} of {r['times']})" if r["times"] > 1 else ""
+            if a["mode"] == "watch":  # alert only: say what it would send
+                self._log(a, f"ALERT: {label} is TRUE: {r['when']}{times}. Watch only, nothing sent. "
+                             f"It would {self._would_send(r)}", "alert", notify="condition")
+                if r.get("stop"):
+                    return f"stop: {label} stops the algo"
+                continue
+            self._log(a, f"{label} is TRUE: {r['when']}{times}", "warn", notify="condition")
             pos = None
             actions = r["actions"] if r["then"] == "orders" else self._basket_actions(a, r, label)
             for x in actions:
@@ -630,6 +637,18 @@ class AlgoEngine:
             if r.get("stop"):
                 return f"stop: {label} stops the algo"
         return hit
+
+    def _would_send(self, r: dict) -> str:
+        """What a rule's orders / basket are, in words, for a watch-only alert."""
+        if r["then"] == "orders":
+            return "send: " + ", ".join(f"close {x['symbol']}" if x["side"] == "CLOSE" else f"{x['side']} {x['qty']} {x['symbol']}"
+                                        for x in r["actions"])
+        b = baskets.get(r.get("basket") or "")
+        if not b:
+            return "execute a basket that was deleted"
+        name = lambda k: getattr(self.data.instruments.by_key.get(k), "symbol", None) or k
+        items = [f"{it['side']} {it['qty']} {name(it['key'])}" for it in sorted(b["items"], key=lambda x: x["side"] != "BUY")]
+        return f"execute basket {b['name']}: " + (", ".join(items) or "no orders")
 
     @staticmethod
     def _sends_left(rules: list[dict]) -> bool:
@@ -776,8 +795,8 @@ class AlgoEngine:
             if ltp is not None and l["entry_price"] is not None:
                 a["realised"] += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
             names.append(f"{'SELL' if l['qty'] > 0 else 'BUY'} {l['symbol']}" + (f" @ {ltp:.2f}" if ltp is not None else ""))
-        self._log(a, f"ALERT: {why or 'rule met'}. Watch only, nothing sent. "
-                     f"You would now: {', '.join(names)}", "alert", notify="condition")
+        self._log(a, f"ALERT: {why or 'rule met'}. Watch only, nothing sent."
+                     + (f" You would now: {', '.join(names)}" if names else ""), "alert", notify="condition")
 
     def _track(self, a: dict) -> None:
         """Move legs along as their orders fill or fail."""
@@ -818,7 +837,12 @@ class AlgoEngine:
     def _finish(self, a: dict, why: str) -> None:
         """Done; any open legs are still your positions, just no longer managed (and the algo can be edited)."""
         for l in a["legs"]:
-            if l["status"] == "open":
+            if l["status"] == "open" and a["mode"] == "watch":
+                ltp = self._ltp(l["token"])
+                l.update(status="closed", exit_price=ltp, note="closed at last price (watch only, no order)")
+                if ltp is not None and l["entry_price"] is not None:
+                    a["realised"] += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
+            elif l["status"] == "open":
                 l["status"] = "left"
         a.update(state="done", ended=_now(), pnl=self._pnl(a), exit_reason=a.get("exit_reason") or why)
         self._log(a, f"Done: {why}")
@@ -901,6 +925,8 @@ class AlgoEngine:
                     a["_exit_pending"] = True
                     self._log(a, f"Exit: {res[6:]}", "warn", notify=None if a["mode"] == "watch" else "condition")
                 else:
+                    if a["mode"] == "watch":
+                        self._watch_close(a, [], res[6:])
                     self._finish(a, res[6:])
                     return
             else:
@@ -910,7 +936,8 @@ class AlgoEngine:
                 has_open = any(l["status"] == "open" for l in a["legs"])
                 can_exit = has_open and any(r["then"] == "exit" for r in a["rules"])
                 if not self._sends_left(a["rules"]) and not can_exit:
-                    self._finish(a, "all legs closed" if a["legs"] and not has_open else "every exit rule has fired")
+                    self._finish(a, "all legs closed" if a["legs"] and not has_open else
+                                 "every rule has fired" if a["mode"] == "watch" else "every exit rule has fired")
                 return
 
         if a["state"] == "exiting":
