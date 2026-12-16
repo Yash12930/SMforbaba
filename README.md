@@ -128,7 +128,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a set of l
 | at 15:15 | `TIME() >= "15:15"` |
 | NIFTY above 26,500 | `LTP("NIFTY") >= 26500` |
 
-`ALGOPNL()` is the algo's combined P&L (its legs, plus P&L booked by its exits). `ALGOPEAK()` is the highest ALGOPNL() since entry. Both work only in an algo's rules.
+`ALGOPNL()` is the algo's combined P&L (its legs, plus P&L booked by its exits). `ALGOPEAK()` is the highest ALGOPNL() since entry. Both work only in an algo's rules. Before Start, **Test** shows what they would be if it started now: held legs from your average price, new trades at 0.
 
 You don't have to type instrument names. Under the formula box:
 - **Insert [LTP ▾] of [search]** writes, for example, `LTP("BFO:SENSEX26D1885000CE")` at the cursor, the way clicking a cell works in Excel. Choose the function first: LTP, CHGPCT, HIGH, IV, DELTA, POS, PNL … or *name only*.

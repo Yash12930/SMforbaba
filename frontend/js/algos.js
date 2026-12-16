@@ -222,7 +222,7 @@ async function action(kind) {
       const ruleLines = [];
       for (const [label, rules] of [["Entry rule", f.entry_rules], ["Exit rule", f.rules]]) for (const [n, r] of rules.entries()) {
         let now = "";
-        try { const t = await api("/api/expr/test", { method: "POST", body: { expr: r.when, algo: f.id } }); now = t.ok && t.value === true ? "  ⚠ TRUE NOW" : ""; } catch { /* the server checks it too */ }
+        try { const t = await api("/api/expr/test", { method: "POST", body: testBody(r.when) }); now = t.ok && t.value === true ? "  ⚠ TRUE NOW" : ""; } catch { /* the server checks it too */ }
         const does = r.then === "enter" ? "enter" : r.then === "exit" ? "exit" : r.then === "basket" ? `execute basket "${basketName(r.basket)}"` : r.actions.map(actionText).join(", ");
         ruleLines.push(`${label} ${n + 1}: ${r.when} → ${does}${(r.then === "orders" || r.then === "basket") && r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
       }
@@ -474,6 +474,11 @@ const ALGO_FNS = [
   ["ALGOPEAK()", "Highest ALGOPNL() since entry"],
   ["TIME()", "IST time as \"HH:MM:SS\"; compare with text"],
 ];
+// a formula test in the algo being edited: ALGOPNL() / ALGOPEAK() of this algo, or (not started) from these legs
+const testBody = (expr) => {
+  const f = A.form;
+  return f ? { expr, algo: f.id || null, mode: f.mode, legs: f.legs.map((l) => ({ token: Number(l.token), held: !!l.held })) } : { expr };
+};
 const OPERATORS = ["+", "-", "*", "/", ">", "<", ">=", "<=", "=", "(", ")", "AND(", "OR(", ","];
 
 function exprBox(obj, key, legs = []) {
@@ -529,7 +534,7 @@ function exprBox(obj, key, legs = []) {
     ops);
   const test = async () => {
     try {
-      const r = await api("/api/expr/test", { method: "POST", body: { expr: obj[key] || "", algo: A.form?.id || null } });
+      const r = await api("/api/expr/test", { method: "POST", body: testBody(obj[key] || "") });
       out.className = `test-out ${r.ok ? (r.value === true ? "up" : "muted") : "down"}`;
       out.textContent = r.ok ? `now: ${typeof r.value === "number" ? r.value.toFixed(2) : String(r.value).toUpperCase()}` : `${r.error} ${r.message}`;
     } catch (e) { out.textContent = e.message; }

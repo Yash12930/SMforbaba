@@ -339,13 +339,42 @@ class AlgoEngine:
             self.algos.remove(a)
             self._save()
 
-    def test(self, algo_id: Optional[str], expr: str) -> dict:
-        """The Test button: a formula's value now, with ALGOPNL / ALGOPEAK of this algo when given."""
+    def test(self, algo_id: Optional[str], expr: str, mode: Optional[str] = None, legs: Optional[list] = None) -> dict:
+        """The Test button: a formula's value now. In an algo's rule, ALGOPNL() / ALGOPEAK() are the algo's own
+        while it holds legs; before that (a draft, even unsaved) what they would be if it started now."""
         with self.lock:
             a = next((x for x in self.algos if x["id"] == algo_id), None) if algo_id else None
-            if a:
+            key = a["id"] if a else "preview"
+            if a and (a["state"] in ACTIVE or any(l["status"] == "open" for l in a["legs"])):
                 self._set_vars(a)
-            return self.ev.test(expr, f"{a['id'] if a else 'preview'}:test")
+            elif a or legs is not None:
+                pnl = self._preview_pnl(legs if legs is not None else a["legs"], mode or (a["mode"] if a else "enter"))
+                self.ev.algo_vars[key] = {"pnl": pnl, "peak": pnl}
+            return self.ev.test(expr, f"{key}:test")
+
+    def _preview_pnl(self, legs: list, mode: str) -> Optional[float]:
+        """ALGOPNL() if the algo started now: held legs count from your average price (as adopted at Start);
+        new trades and watch-only legs start at 0. None while a held leg has no price yet."""
+        if mode != "enter":
+            return 0.0
+        held = [l for l in legs if l.get("held") and l.get("token")]
+        if not held:
+            return 0.0
+        pos = self.ev.positions(max_age=0)
+        self.data.subscribe([int(l["token"]) for l in held])
+        total = 0.0
+        for l in held:
+            tok = int(l["token"])
+            p = next((p for p in pos if p.get("token") and int(p["token"]) == tok), None)
+            qty = int(p["qty"]) if p else 0
+            if not qty:
+                continue  # not held: ordered at entry like a new trade
+            ltp = self._ltp(tok)
+            if ltp is None:
+                return None
+            inst = self.data.instruments.get(tok)
+            total += (ltp - float(p["avg_price"])) * qty * (inst.multiplier if inst else 1)
+        return round(total, 2)
 
     def start(self, algo_id: str) -> dict:
         with self.lock:

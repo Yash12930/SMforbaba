@@ -643,6 +643,8 @@ def paper_reset():
 class ExprIn(BaseModel):
     expr: str
     algo: Optional[str] = None  # the algo whose rule this is: ALGOPNL() / ALGOPEAK() then have a value
+    mode: Optional[str] = None  # the algo as being edited (maybe unsaved): ALGOPNL() before Start from these
+    legs: Optional[list[dict]] = None
 
 
 def _algo_call(fn, *args):
@@ -700,7 +702,7 @@ def algos_panic(request: Request):
 @app.post("/api/expr/test")
 def expr_test(body: ExprIn, request: Request):
     _require_ready()
-    return _desk(request).algos.test(body.algo, body.expr)
+    return _desk(request).algos.test(body.algo, body.expr, body.mode, body.legs)
 
 
 @app.get("/api/expr/functions")
