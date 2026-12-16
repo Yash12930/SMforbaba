@@ -88,7 +88,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 
 1. **+ New algo**, then pick a type:
    - **Monitor positions I hold**: add legs with **+ From my positions**. The algo uses your average price as the entry and only ever exits.
-   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met.
+   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met. You can mix in positions you already hold with **+ From my positions**: those legs are marked *held position*, get no entry order, are adopted at your average price when you press Start, and exit together with the new trades. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
    - **Watch only (no orders)**: add any instruments or groups with **+ Add instrument**, including ones you don't hold. P&L counts from the prices when you press Start. When a rule is met you get an alert (a message that stays on screen, a beep, and a desktop notification if the tab is in the background) and the legs are marked closed at their last price. Nothing is ever sent to the broker.
 
    In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then the nearest expiry's options closest to the money. Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`), or type the trading symbol for another expiry (`NIFTY26D22`).

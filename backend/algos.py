@@ -2,7 +2,9 @@
 
 An algo is either
 - monitor: legs are positions you already hold (entry price = position average), or
-- enter:   the algo places the entry orders itself when its entry condition is met, or
+- enter:   the algo places the entry orders itself when its entry condition is met. Legs marked "held" are
+           positions you already have: they are adopted at Start (entry = your average price) and get no entry
+           order, so one algo can combine existing positions with new trades; or
 - watch:   no orders at all. Legs are any instruments, priced from the moment you press Start; when a rule is
            met you get an alert and the legs are marked closed at the last price.
 
@@ -150,6 +152,8 @@ class AlgoEngine:
                 "qty": units if side == "BUY" else -units,
                 "entry_price": None, "exit_price": None, "status": "pending",
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
+                # an existing position (picked from your positions): never gets an entry order
+                "held": bool(l.get("held")),
             }
             if mode in ("monitor", "watch"):
                 leg["entry_price"] = float(l["entry_price"]) if l.get("entry_price") not in (None, "") else None
@@ -287,16 +291,25 @@ class AlgoEngine:
             else:
                 if a["entry"]["type"] == "time" and _hhmm_now() >= a["entry"]["time"]:
                     raise AlgoError(f"entry time {a['entry']['time']} has already passed today")
+                held = [l for l in a["legs"] if l.get("held")]
+                if len(held) == len(a["legs"]):
+                    raise AlgoError("every leg is a held position, so there is nothing to enter: use Monitor positions I hold")
                 for l in a["legs"]:
                     l.update(status="pending", entry_price=None, exit_price=None, entry_order=None,
                              exit_order=None, exit_tries=0, note="")
+                    l.pop("exit_qty", None)
                 a.update(state="waiting", pnl=0.0, peak=None, realised=0.0, exit_reason=None)
+                if held:
+                    self._adopt_positions(a, held)  # open from now, at your average price; refuses if not held
             a["_prev"] = {}
             a["started"], a["ended"] = _now(), None
             for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
                 self.ev.reset(owner)
             self.data.subscribe([l["token"] for l in a["legs"]])
             how = "watching; no orders will be sent" if a["mode"] == "watch" else "monitoring" if a["state"] == "running" else "waiting for entry"
+            n_held = sum(1 for l in a["legs"] if l.get("held") and l["status"] == "open") if a["mode"] == "enter" else 0
+            if n_held and a["state"] == "waiting":
+                how += f"; {n_held} held position(s) adopted, no orders for them"
             self._log(a, f"Started ({how})")
             return self.view(a)
 
@@ -340,10 +353,10 @@ class AlgoEngine:
         return n
 
     # ---------------------------------------------------------------- monitoring
-    def _adopt_positions(self, a: dict) -> None:
-        """Monitor mode: take entry prices and live quantities from the broker's positions."""
+    def _adopt_positions(self, a: dict, legs: Optional[list[dict]] = None) -> None:
+        """Monitor mode (and held legs of an enter algo): take entry prices from the broker's positions."""
         pos = self.ev.positions(max_age=0)
-        for l in a["legs"]:
+        for l in a["legs"] if legs is None else legs:
             p = next((p for p in pos if (p.get("token") and int(p["token"]) == l["token"]) or p.get("symbol") == l["symbol"]), None)
             held = int(p["qty"]) if p else 0
             if held == 0:
@@ -513,8 +526,8 @@ class AlgoEngine:
         return oid
 
     def _do_entry(self, a: dict) -> None:
-        # buys first, so hedges are in place before short legs
-        for l in sorted(a["legs"], key=lambda x: x["side"] != "BUY"):
+        # buys first, so hedges are in place before short legs; held positions are already in place
+        for l in sorted((x for x in a["legs"] if x["status"] == "pending"), key=lambda x: x["side"] != "BUY"):
             oid = self._send(a, l, l["side"], abs(l["qty"]), "Entry")
             if oid:
                 l.update(entry_order=oid, status="entering")
@@ -637,7 +650,7 @@ class AlgoEngine:
                 self._log(a, f"{len(bad)} leg(s) failed to enter. Algo stopped; filled legs are still open. "
                              "Exit them or restart the algo to monitor them.", "error")
             else:
-                a.update(state="running", peak=0.0)
+                a.update(state="running", peak=self._pnl(a))  # held legs may already carry P&L
                 self._log(a, "All legs filled; monitoring")
             return
 
