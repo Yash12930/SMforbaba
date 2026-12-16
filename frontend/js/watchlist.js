@@ -1,13 +1,15 @@
-// Watchlists (user lists + the F&O universe) and instrument search.
+// Watchlists (user lists + the F&O universe), your positions and orders, and instrument search.
 import { api, Feed, emit } from "./api.js";
 import { px, pct, cls, el, instLabel, toast, flash, expiryLabel } from "./fmt.js";
-import { openTicket } from "./orders.js";
+import { openTicket, showBook, algoButton } from "./orders.js";
+import { addToAlgo } from "./algos.js";
 
 let lists = [];
 let active = localStorage.getItem("wl-active") || "indices";
 let fnoRows = null;
 let fnoFilter = "";
 let cells = new Map(); // token -> [{ltp, chg, row, last}]
+const BUILTIN = ["fno", "positions", "orders"];
 
 export async function initWatchlists() {
   Feed.onTicks(onTicks);
@@ -21,7 +23,7 @@ async function reload() {
   } catch (e) {
     toast(`Watchlists: ${e.message}`, "err");
   }
-  if (active !== "fno" && !lists.find((l) => l.id === active)) active = lists[0] ? lists[0].id : "fno";
+  if (!BUILTIN.includes(active) && !lists.find((l) => l.id === active)) active = lists[0] ? lists[0].id : "fno";
   render();
 }
 
@@ -36,9 +38,14 @@ function render() {
   tabs.replaceChildren(
     ...lists.map((l) => el("button", { class: `tab ${l.id === active ? "active" : ""}`, onclick: () => setActive(l.id) }, l.name)),
     el("button", { class: `tab ${active === "fno" ? "active" : ""}`, onclick: () => setActive("fno"), title: "All F&O underlyings" }, "F&O"),
+    el("button", { class: `tab ${active === "positions" ? "active" : ""}`, onclick: () => setActive("positions") }, "Positions"),
+    el("button", { class: `tab ${active === "orders" ? "active" : ""}`, onclick: () => setActive("orders") }, "Orders"),
     el("button", { class: "tab add", title: "New watchlist", onclick: createList }, "+"),
   );
-  if (active === "fno") renderFno();
+  const book = active === "positions" || active === "orders";
+  showBook(book ? active : null);
+  if (book) cells = new Map();
+  else if (active === "fno") renderFno();
   else renderList(lists.find((l) => l.id === active));
 }
 
@@ -79,6 +86,7 @@ function renderList(w) {
     return row(i, instLabel(i), sub, [
       ...(i.tradable ? [el("button", { class: "act b", title: "Buy", onclick: (e) => { e.stopPropagation(); openTicket(i, "BUY"); } }, "B"),
         el("button", { class: "act s", title: "Sell", onclick: (e) => { e.stopPropagation(); openTicket(i, "SELL"); } }, "S")] : []),
+      algoButton(() => addToAlgo(i)),
       el("button", { class: "act", title: "Remove", onclick: (e) => { e.stopPropagation(); removeItem(w, it.key); } }, "×"),
     ]);
   }));
@@ -126,7 +134,7 @@ async function removeItem(w, key) {
 
 export async function addToActive(inst) {
   const w = lists.find((l) => l.id === active);
-  if (!w) { toast("Pick one of your watchlists first (not F&O)", "err"); return; }
+  if (!w) { toast("Pick one of your watchlists first", "err"); return; }
   try {
     const nw = await api(`/api/watchlists/${w.id}/items`, { method: "POST", body: { token: inst.token } });
     lists = lists.map((l) => (l.id === w.id ? nw : l));
@@ -166,6 +174,7 @@ function paintFno() {
     const node = row(show, r.name, sub, fut ? [
       el("button", { class: "act b", title: `Buy ${fut.symbol}`, onclick: (e) => { e.stopPropagation(); openTicket(fut, "BUY"); } }, "B"),
       el("button", { class: "act s", title: `Sell ${fut.symbol}`, onclick: (e) => { e.stopPropagation(); openTicket(fut, "SELL"); } }, "S"),
+      algoButton(() => addToAlgo(fut)),
       el("button", { class: "act", title: "Add to watchlist", onclick: (e) => { e.stopPropagation(); pickListAndAdd(show); } }, "+"),
     ] : []);
     if (fut) {
@@ -230,6 +239,7 @@ function initSearch() {
     el("span", { class: "kind" }, i.kind), el("span", { class: "sym" }, instLabel(i)),
     i.tradable ? el("button", { class: "act b", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); openTicket(i, "BUY"); } }, "B") : null,
     i.tradable ? el("button", { class: "act s", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); openTicket(i, "SELL"); } }, "S") : null,
+    el("button", { class: "act w", title: "Add to algo", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; addToAlgo(i); } }, "Algo"),
     el("button", { class: "act", title: "Add to current watchlist", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); addToActive(i); } }, "+"),
     )));
     box.classList.remove("hidden");

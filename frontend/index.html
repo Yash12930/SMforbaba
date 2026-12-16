@@ -53,7 +53,6 @@
         <button class="tab" data-view="movers">Movers</button>
         <button class="tab" data-view="strategy">Strategy Builder</button>
         <button class="tab" data-view="algos">Algos</button>
-        <button class="tab" data-view="orders">Orders &amp; Positions</button>
         <button class="tab" data-view="holdings">Holdings</button>
       </nav>
 
@@ -159,23 +158,6 @@
           <div class="algo-list" id="al-list"></div>
           <div class="splitter" data-split="algos" data-var="--al-list-w" data-min="200" data-min-after="420"></div>
           <div class="algo-detail" id="al-detail"></div>
-        </div>
-      </section>
-
-      <!-- orders -->
-      <section class="view" id="view-orders">
-        <div class="orders">
-          <div class="panel-head" style="border-top:0">
-            <h3>Positions</h3>
-            <span class="num" id="pos-pnl"></span>
-            <div class="spacer"></div>
-            <button class="btn small" id="paper-reset">Reset paper account</button>
-            <button class="btn small" id="pos-refresh">Refresh</button>
-          </div>
-          <div class="scroll"><table class="grid" id="pos-table"></table></div>
-          <div class="splitter h" data-split="orders" data-var="--pos-h" data-min="60" data-min-after="140"></div>
-          <div class="panel-head"><h3>Order book</h3><div class="spacer"></div><button class="btn small" id="ord-refresh">Refresh</button></div>
-          <div class="scroll"><table class="grid" id="ord-table"></table></div>
         </div>
       </section>
 

@@ -6,7 +6,8 @@ A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, st
 - **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (Black-Scholes, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain and ATM IV
 - **Multiple watchlists**: create, rename, delete and search, stored by instrument rather than broker token, so they survive a provider switch
 - **F&O watchlist**: every F&O underlying with spot, near-month future and lot size
-- **Order book and positions**: live P&L, cancel, one-click exit
+- **Positions and Orders** (sidebar tabs): live P&L, B / S, cancel, one-click exit
+- **Algo** on hover (watchlists, F&O, search, positions, orders): adds the instrument as a leg of the algo being edited, or of a new algo. A position is added as a held leg; an order as a new leg with its side and quantity
 - **Movers**: stocks (or commodities, or your watchlists) that moved X% or more in the last N minutes. You set X, N and the direction
 - **Holdings**: your demat stocks with invested value, current value, total and day's P&L, updated live. While paper trading, it reads your real Kite holdings read-only and offers no Sell button
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, and one-click basket orders
@@ -68,7 +69,7 @@ To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`
 
 ### Layout
 
-Drag the thin lines between panels to resize them: the watchlist sidebar, the Positions / Order book split, the Algos list, and the Strategy Builder's two halves. Sizes are remembered in the browser. Double-click a line to reset it.
+Drag the thin lines between panels to resize them: the watchlist sidebar, the Algos list, and the Strategy Builder's two halves. Sizes are remembered in the browser. Double-click a line to reset it.
 
 ### Paper desk on port 8001
 
@@ -189,10 +190,10 @@ frontend/          plain HTML/CSS/ES modules, no build step
   js/chart.js      TradingView lightweight-charts candles
   js/chain.js      option chain
   js/strategy.js   strategy builder and payoff chart
-  js/orders.js     order ticket, order book, positions
+  js/orders.js     order ticket; Positions and Orders sidebar tabs
   js/holdings.js   holdings tab
   js/movers.js     movers tab
-  js/watchlist.js  watchlists, F&O list, search
+  js/watchlist.js  watchlists, F&O list, sidebar tabs, search
   js/algos.js      algos tab: legs, rules, live P&L, activity log
 ```
 

@@ -146,6 +146,31 @@ function newAlgo() {
   renderDetail();
 }
 
+// From the sidebar (watchlist, positions, orders): add an instrument as a leg of the algo being edited, or of a
+// new one if the selected algo can't take legs now. leg: { side, qty (units; signed for a held position), held, avg_price }
+export function addToAlgo(inst, leg = {}) {
+  document.querySelector('#main-tabs [data-view="algos"]')?.click();
+  if (!A.form || !legsEditable(current())) {
+    newAlgo();
+    if (!A.form || A.form.id) return;  // kept the unsaved changes instead
+  }
+  const f = A.form;
+  if (!inst.tradable && f.mode !== "watch") { toast(`${instLabel(inst)}: not tradable; only a Watch-only algo can take it`, "err"); return; }
+  const held = !!leg.held;
+  if (f.legs.some((l) => Number(l.token) === inst.token && !!l.held === held)) { toast(`${instLabel(inst)} is already a leg`, "err"); return; }
+  const lot = inst.lot_size || 1;
+  if (held) {
+    (A.posAvg ||= new Map()).set(inst.token, Number(leg.avg_price) || 0);
+    (A.posQty ||= new Map()).set(inst.token, Number(leg.qty));
+  }
+  const side = held ? (leg.qty > 0 ? "BUY" : "SELL") : leg.side || "BUY";
+  const lots = Math.max(1, Math.round(Math.abs(Number(leg.qty) || lot) / lot));
+  f.legs.push({ token: inst.token, symbol: inst.symbol, side, lots, lot_size: lot, kind: inst.kind, exchange: inst.exchange,
+    group: "A", multiplier: inst.multiplier || 1, ...(held ? { held: true } : {}) });
+  touch(); renderDetail();
+  toast(`Added ${held ? "held " : ""}${side} ${int(lots * lot)} ${instLabel(inst)} to "${f.name}"`, "ok");
+}
+
 const touch = () => { A.dirty = true; const b = document.getElementById("al-save"); if (b) b.disabled = false; paintDraftLegs(); };
 
 function payload() {

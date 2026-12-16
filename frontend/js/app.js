@@ -5,7 +5,7 @@ import { initChart } from "./chart.js";
 import { initWatchlists } from "./watchlist.js";
 import { initChain, setChainActive } from "./chain.js";
 import { initStrategy } from "./strategy.js";
-import { initOrders, setOrderMode, refreshAll } from "./orders.js";
+import { initOrders, setOrderMode } from "./orders.js";
 import { initAlgos } from "./algos.js";
 import { initHoldings, refreshHoldings } from "./holdings.js";
 import { initMovers, setMoversActive } from "./movers.js";
@@ -104,7 +104,6 @@ function initTabs() {
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${t.dataset.view}`));
     setChainActive(t.dataset.view === "chain");
     if (started) setMoversActive(t.dataset.view === "movers");
-    if (t.dataset.view === "orders" && started) refreshAll();
     if (t.dataset.view === "holdings" && started) refreshHoldings();
     if (t.dataset.view === "strategy") window.dispatchEvent(new Event("resize"));
   }));
