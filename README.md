@@ -88,12 +88,18 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 
 1. **+ New algo**, then pick a type:
    - **Monitor positions I hold**: add legs with **+ From my positions**. The algo uses your average price as the entry and only ever exits.
-   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met. You can mix in positions you already hold with **+ From my positions**: those legs are marked *held position*, get no entry order, are adopted at your average price when you press Start, and exit together with the new trades. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
+   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met. You can also add positions you already hold with **+ From my positions**. Set such a leg to the position you want *after* entry. When you press Start, what you hold is adopted at your average price, and when the entry condition is met only the difference is ordered:
+     - You hold 200 and the leg says 200 (or less): no order. The leg is only tracked; its P&L can drive the entry condition.
+     - You hold 200 and the leg says 400: it buys 200 more.
+     - You're short 200 and the leg says BUY 200: one BUY 400.
+     - You no longer hold it: the whole leg is ordered, like a new trade.
+
+     The Status column shows the plan for each leg before you start (e.g. `held -130 · SELL 130 at entry`), and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
    - **Watch only (no orders)**: add any instruments or groups with **+ Add instrument**, including ones you don't hold. P&L counts from the prices when you press Start. When a rule is met you get an alert (a message that stays on screen, a beep, and a desktop notification if the tab is in the background) and the legs are marked closed at their last price. Nothing is ever sent to the broker.
 
    In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then the nearest expiry's options closest to the money. Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`), or type the trading symbol for another expiry (`NIFTY26D22`).
 2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. A Qty that isn't a whole number of lots turns red.
-3. Tick the **exit rules** you want. When any ticked rule is met, every open leg is squared off at market.
+3. Tick the **exit rules** you want. When any ticked rule is met, every open leg is squared off at market. For **Enter new trades** they are optional: with none ticked, the algo stops once its orders fill and leaves all your positions alone (legs show *left open*).
 
 | Rule | Exits when |
 |---|---|
@@ -117,7 +123,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 
 **🔔 Sound on / 🔕 Sound off** in the Algos toolbar turns them off and on; turning them on plays a sample. Browsers only allow sound after you've clicked somewhere on the page once.
 
-4. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, or when a custom condition turns TRUE.
+4. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, when the P&L of your held legs rises above or falls below ₹X, or when a custom condition turns TRUE. The P&L entry counts all held legs, or just group A's or group B's. For example, to buy a 4th option when 3 options you hold are up ₹1,000 together: add the 3 with **+ From my positions** (group A), add the 4th with **+ Add instrument** (group B), and pick *When held P&L rises above* 1000, counting *group A's held legs*. Start refuses if the condition is already met.
 5. **Start**. The panel shows live combined P&L, the peak, the trailing stop, a meter between stop loss and target, per-leg P&L, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
 
 **Custom conditions** use the function library. You don't have to type instrument names. Under the formula box:

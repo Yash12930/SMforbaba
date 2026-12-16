@@ -74,7 +74,8 @@ def _default_exits() -> dict:
 
 
 def _default_entry() -> dict:
-    return {"type": "now", "time": "09:20", "symbol": "NIFTY", "level": None, "expr": ""}
+    # pnl / scope: for pnl_above / pnl_below, the level and whose P&L ("all" held legs, or group "A" / "B")
+    return {"type": "now", "time": "09:20", "symbol": "NIFTY", "level": None, "expr": "", "pnl": None, "scope": "all"}
 
 
 class AlgoEngine:
@@ -184,8 +185,14 @@ class AlgoEngine:
         a["mode"], a["product"] = mode, product
 
         entry = {**_default_entry(), **(a.get("entry") or {}), **(body.get("entry") or {})}
-        if entry["type"] not in ("now", "time", "cross_above", "cross_below", "expr"):
+        if entry["type"] not in ("now", "time", "cross_above", "cross_below", "expr", "pnl_above", "pnl_below"):
             raise AlgoError("unknown entry type")
+        if entry["type"] in ("pnl_above", "pnl_below"):
+            if entry.get("pnl") in (None, ""):
+                raise AlgoError("entry: enter the P&L level")
+            entry["pnl"] = float(entry["pnl"])
+            if entry.get("scope") not in ("all", "A", "B"):
+                entry["scope"] = "all"
         a["entry"] = entry
 
         exits = _default_exits()
@@ -270,7 +277,7 @@ class AlgoEngine:
             if not a["legs"]:
                 raise AlgoError("add at least one leg")
             ex = a["exits"]
-            if not any(ex[k]["on"] for k in ex):
+            if not any(ex[k]["on"] for k in ex) and a["mode"] != "enter":
                 raise AlgoError("turn on at least one exit rule")
             if ex["time"]["on"] and _hhmm_now() >= ex["time"]["at"]:
                 raise AlgoError(f"exit time {ex['time']['at']} has already passed today")
@@ -279,7 +286,10 @@ class AlgoEngine:
                 if groups != {"A", "B"}:
                     raise AlgoError("the group rule needs at least one leg in group A and one in group B")
             open_legs = [l for l in a["legs"] if l["status"] == "open"]
-            resuming = a["state"] == "stopped" and open_legs
+            # resume monitoring only if it had entered; an enter algo stopped while waiting (its open legs are just
+            # adopted held positions) starts over and waits for its entry condition again
+            entered = a["mode"] != "enter" or any(l.get("entry_order") or l.get("adjust_order") for l in a["legs"])
+            resuming = a["state"] == "stopped" and open_legs and entered
             if a["mode"] == "monitor" and not resuming:
                 self._adopt_positions(a)
             if a["mode"] == "watch" and not resuming:
@@ -295,15 +305,32 @@ class AlgoEngine:
                 if a["entry"]["type"] == "time" and _hhmm_now() >= a["entry"]["time"]:
                     raise AlgoError(f"entry time {a['entry']['time']} has already passed today")
                 held = [l for l in a["legs"] if l.get("held")]
-                if len(held) == len(a["legs"]):
-                    raise AlgoError("every leg is a held position, so there is nothing to enter: use Monitor positions I hold")
                 for l in a["legs"]:
+                    # back to the leg as defined (an earlier run may have changed it with an order at entry)
+                    l["qty"] = (1 if l["side"] == "BUY" else -1) * l["lots"] * l["lot_size"]
                     l.update(status="pending", entry_price=None, exit_price=None, entry_order=None,
-                             exit_order=None, exit_tries=0, note="")
+                             exit_order=None, exit_tries=0, note="", adjust=0, adjust_order=None,
+                             adjusting=False, adjusted=False, adjust_failed=False)
                     l.pop("exit_qty", None)
                 a.update(state="waiting", pnl=0.0, peak=None, realised=0.0, exit_reason=None)
                 if held:
-                    self._adopt_positions(a, held)  # open from now, at your average price; refuses if not held
+                    # adopted at your average price; a leg bigger than (or opposite to) what you hold gets the
+                    # difference ordered at entry, a leg you don't hold at all is ordered like a new trade
+                    self._adopt_positions(a, held, flexible=True)
+                if not any(l["status"] == "pending" or l.get("adjust") for l in a["legs"]):
+                    raise AlgoError("nothing to order: every leg matches a position you already hold. Make a leg bigger "
+                                    "than what you hold (or add one with + Add instrument), or use Monitor positions I hold")
+                en = a["entry"]
+                if en["type"] in ("pnl_above", "pnl_below"):
+                    pnl = self._scope_pnl(a, en["scope"])
+                    scope = "held legs" if en["scope"] == "all" else f"group {en['scope']}'s held legs"
+                    if pnl is None:
+                        raise AlgoError(f"the P&L entry needs {scope} with prices: add them with + From my positions"
+                                        + ("" if en["scope"] == "all" else f" and put them in group {en['scope']}"))
+                    if (pnl > en["pnl"]) if en["type"] == "pnl_above" else (pnl < en["pnl"]):
+                        raise AlgoError(f"the entry condition is already met: P&L of {scope} is ₹{pnl:,.0f}, "
+                                        f"{'above' if en['type'] == 'pnl_above' else 'below'} ₹{en['pnl']:,.0f}. "
+                                        "Use Immediately, or change the level")
             a["_prev"] = {}
             a["started"], a["ended"] = _now(), None
             for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
@@ -312,7 +339,8 @@ class AlgoEngine:
             how = "watching; no orders will be sent" if a["mode"] == "watch" else "monitoring" if a["state"] == "running" else "waiting for entry"
             n_held = sum(1 for l in a["legs"] if l.get("held") and l["status"] == "open") if a["mode"] == "enter" else 0
             if n_held and a["state"] == "waiting":
-                how += f"; {n_held} held position(s) adopted, no orders for them"
+                n_adj = sum(1 for l in a["legs"] if l.get("adjust"))
+                how += f"; {n_held} held position(s) adopted" + (f", {n_adj} of them get an order at entry" if n_adj else "")
             self._log(a, f"Started ({how})")
             return self.view(a)
 
@@ -356,12 +384,26 @@ class AlgoEngine:
         return n
 
     # ---------------------------------------------------------------- monitoring
-    def _adopt_positions(self, a: dict, legs: Optional[list[dict]] = None) -> None:
-        """Monitor mode (and held legs of an enter algo): take entry prices from the broker's positions."""
+    def _adopt_positions(self, a: dict, legs: Optional[list[dict]] = None, flexible: bool = False) -> None:
+        """Monitor mode (and held legs of an enter algo): take entry prices from the broker's positions.
+
+        flexible (enter algos): the leg is the position you want after entry. Whatever you hold is adopted and
+        the difference is ordered at entry (adjust, signed units): hold 200 with a 400 leg -> BUY 200 more;
+        short 200 with a BUY 200 leg -> BUY 400. Not held at all -> ordered like a new trade."""
         pos = self.ev.positions(max_age=0)
         for l in a["legs"] if legs is None else legs:
             p = next((p for p in pos if (p.get("token") and int(p["token"]) == l["token"]) or p.get("symbol") == l["symbol"]), None)
             held = int(p["qty"]) if p else 0
+            if flexible:
+                want = l["qty"]
+                if held == 0:
+                    l["note"] = "not held at Start: ordered at entry like a new trade"
+                    continue  # stays pending
+                if (held > 0) == (want > 0) and abs(want) <= abs(held):
+                    l.update(entry_price=float(p["avg_price"]), status="open")
+                    continue
+                l.update(qty=held, entry_price=float(p["avg_price"]), status="open", adjust=want - held)
+                continue
             if held == 0:
                 raise AlgoError(f"no open position in {l['symbol']}")
             if (held > 0) != (l["qty"] > 0):
@@ -404,6 +446,20 @@ class AlgoEngine:
             if l["status"] in ("open", "exiting") and l["entry_price"] is not None and self._ltp(l["token"]) is None:
                 return None
         return self._pnl(a)
+
+    def _scope_pnl(self, a: dict, scope: str) -> Optional[float]:
+        """P&L of the open legs (before entry: the held positions), all or one group's. None if none or a price is missing."""
+        legs = [l for l in a["legs"] if l["status"] == "open" and l["entry_price"] is not None
+                and (scope == "all" or l.get("group", "A") == scope)]
+        if not legs:
+            return None
+        total = 0.0
+        for l in legs:
+            ltp = self._ltp(l["token"])
+            if ltp is None:
+                return None
+            total += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
+        return round(total, 2)
 
     def _leg_loss_pct(self, l: dict) -> Optional[float]:
         ltp = self._ltp(l["token"])
@@ -490,6 +546,11 @@ class AlgoEngine:
             return True
         if t == "time":
             return _hhmm_now() >= en["time"]
+        if t in ("pnl_above", "pnl_below"):
+            pnl = self._scope_pnl(a, en.get("scope", "all"))
+            if pnl is None:
+                return False  # never act on a P&L with a price missing
+            return pnl > en["pnl"] if t == "pnl_above" else pnl < en["pnl"]
         if t in ("cross_above", "cross_below"):
             try:
                 ltp = self.ev.tick(self.ev.resolve(en["symbol"]))["ltp"]
@@ -541,12 +602,39 @@ class AlgoEngine:
 
     def _do_entry(self, a: dict) -> None:
         # buys first, so hedges are in place before short legs; held positions are already in place
-        for l in sorted((x for x in a["legs"] if x["status"] == "pending"), key=lambda x: x["side"] != "BUY"):
+        todo = [x for x in a["legs"] if x["status"] == "pending" or (x["status"] == "open" and x.get("adjust"))]
+        side_of = lambda x: ("BUY" if x["adjust"] > 0 else "SELL") if x["status"] == "open" else x["side"]
+        for l in sorted(todo, key=lambda x: side_of(x) != "BUY"):
+            if l["status"] == "open":  # held position: one order for the difference, e.g. hold 200, leg 400 -> BUY 200
+                oid = self._send(a, l, side_of(l), abs(l["adjust"]), "Order on held position")
+                if oid:
+                    l.update(adjust_order=oid, adjusting=True, status="entering")
+                else:
+                    l.update(adjust_failed=True, note="order on held position failed")
+                continue
             oid = self._send(a, l, l["side"], abs(l["qty"]), "Entry")
             if oid:
                 l.update(entry_order=oid, status="entering")
             else:
                 l.update(status="error", note="entry order failed")
+
+    def _apply_adjust(self, a: dict, l: dict, fill: float) -> None:
+        """A held position's order at entry filled: work out the new position, its price, and any P&L booked."""
+        q0, p0, d, m = l["qty"], l["entry_price"], l["adjust"], l.get("multiplier", 1)
+        q1 = q0 + d
+        if (d > 0) != (q0 > 0):  # reduces, closes or reverses the position: the closed part is booked
+            closed = min(abs(d), abs(q0))
+            a["realised"] += (fill - p0) * closed * (1 if q0 > 0 else -1) * m
+            p1 = p0 if q1 and (q1 > 0) == (q0 > 0) else fill
+        else:  # adds to it: average price
+            p1 = (p0 * abs(q0) + fill * abs(d)) / abs(q1)
+        l.update(adjusting=False, adjusted=True)
+        if q1 == 0:
+            l.update(status="closed", exit_price=fill, exit_qty=q0)
+        else:
+            l.update(qty=q1, entry_price=round(p1, 4), status="open")
+        self._log(a, f"Order filled: {'BUY' if d > 0 else 'SELL'} {abs(d)} {l['symbol']} @ {fill:.2f}. "
+                     f"Position now {q1:+d}" + (f" @ {p1:.2f}" if q1 else " (closed)"), notify="fill")
 
     def _do_exit(self, a: dict, legs: list[dict], why: Optional[str] = None) -> None:
         if a.get("mode") == "watch":
@@ -602,7 +690,15 @@ class AlgoEngine:
         """Move legs along as their orders fill or fail."""
         self._refresh_orders()
         for l in a["legs"]:
-            if l["status"] == "entering":
+            if l["status"] == "entering" and l.get("adjusting"):
+                o = self._orders.get(str(l["adjust_order"]))
+                st = str(o.get("status", "")).upper() if o else ""
+                if st in FILLED:
+                    self._apply_adjust(a, l, float(o.get("avg_price") or self._ltp(l["token"]) or 0))
+                elif st in FAILED:
+                    l.update(status="open", adjusting=False, adjust_failed=True, note=f"order {st.lower()}: {o.get('message', '')}")
+                    self._log(a, f"Order on held position {st} for {l['symbol']}: {o.get('message', '')}", "error")
+            elif l["status"] == "entering":
                 o = self._orders.get(str(l["entry_order"]))
                 st = str(o.get("status", "")).upper() if o else ""
                 if st in FILLED:
@@ -658,13 +754,20 @@ class AlgoEngine:
             legs = a["legs"]
             if any(l["status"] == "entering" for l in legs):
                 return
-            bad = [l for l in legs if l["status"] == "error"]
+            bad = [l for l in legs if l["status"] == "error" or l.get("adjust_failed")]
             if bad:
                 a["state"] = "stopped"
                 self._log(a, f"{len(bad)} leg(s) failed to enter. Algo stopped; filled legs are still open. "
                              "Exit them or restart the algo to monitor them.", "error")
+            elif not any(r["on"] for r in a["exits"].values()):
+                a.update(state="done", ended=_now(), pnl=self._pnl(a), exit_reason="orders filled; no exit rules")
+                for l in legs:  # still your positions, just no longer managed (and the algo can be edited again)
+                    if l["status"] == "open":
+                        l["status"] = "left"
+                self._log(a, "All orders filled. No exit rules are ticked, so the algo is done; "
+                             "your positions are left as they are")
             else:
-                a.update(state="running", peak=self._pnl(a))  # held legs may already carry P&L
+                a.update(state="running", peak=self._pnl(a))  # held legs may already carry P&L  # held legs may already carry P&L
                 self._log(a, "All legs filled; monitoring")
             return
 
@@ -748,6 +851,8 @@ class AlgoEngine:
         v["legs"] = legs
         if a["state"] in ("running", "stopped", "exiting") or (a["state"] == "waiting" and any(l["status"] == "open" for l in a["legs"])):
             v["pnl"] = self._pnl(a)
+        if a["state"] == "waiting" and a["entry"]["type"] in ("pnl_above", "pnl_below"):
+            v["entry_pnl"] = self._scope_pnl(a, a["entry"].get("scope", "all"))
         tr = a["exits"]["trail"]
         v["trail_stop"] = (a["peak"] - tr["trail"]) if tr["on"] and a.get("peak") is not None and a["peak"] >= tr["activate"] else None
         v["cond_error"] = a.get("_cond_error")
