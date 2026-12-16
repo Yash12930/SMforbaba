@@ -76,7 +76,7 @@ function renderList() {
   const cards = A.list.map((a) => {
     const open = a.legs.filter((l) => l.status === "open").length;
     const sub = a.state === "waiting" ? entryText(a.entry) : a.state === "done" ? (a.exit_reason || "finished") :
-      `${a.mode === "monitor" ? "Monitoring" : a.mode === "watch" ? "Watching" : "Trading"} ${a.legs.length} leg(s)${open && open !== a.legs.length ? ` · ${open} open` : ""}`;
+      `${a.mode === "watch" ? "Watching" : "Trading"} ${a.legs.length} leg(s)${open && open !== a.legs.length ? ` · ${open} open` : ""}`;
     const showPnl = !["draft", "waiting"].includes(a.state);
     return el("div", { class: `algo-card ${a.id === A.sel ? "sel" : ""}`, onclick: () => select(a.id) },
       el("div", { class: "row" }, el("span", { class: "nm" }, a.name), el("span", { class: `st ${a.state}` }, STATE_TEXT[a.state] || a.state)),
@@ -140,13 +140,13 @@ function select(id) {
 function newAlgo() {
   if (A.dirty && !confirm("Discard unsaved changes?")) return;
   A.sel = null; A.dirty = true; A.picker = null;
-  A.form = { id: null, name: "New algo", mode: "monitor", product: "NRML", legs: [],
+  A.form = { id: null, name: "New algo", mode: "enter", product: "NRML", legs: [],
     entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits: blankExits(), rules: [], entry_rules: [] };
   renderList();
   renderDetail();
 }
 
-const touch = () => { A.dirty = true; const b = document.getElementById("al-save"); if (b) b.disabled = false; };
+const touch = () => { A.dirty = true; const b = document.getElementById("al-save"); if (b) b.disabled = false; paintDraftLegs(); };
 
 function payload() {
   const f = A.form;
@@ -188,9 +188,7 @@ async function action(kind) {
     if (f.mode === "watch") {
       if (!confirm(`Start watching "${f.name}"?\n\nIt tracks ${f.legs.length} leg(s) from their prices right now and alerts you when a rule is met. No orders are sent.`)) return;
     } else {
-      let what = f.mode === "monitor"
-        ? `watch ${f.legs.length} position leg(s) and square them off when an exit rule is met`
-        : (() => {
+      let what = (() => {
           // spell out every order it will send, so nothing comes as a surprise
           const orders = [];
           for (const l of f.legs) {
@@ -269,7 +267,7 @@ function renderDetail() {
   box.replaceChildren(...parts);
   if (f.legs.length) {
     Feed.subscribe(f.legs.map((l) => Number(l.token)));
-    if (f.mode === "monitor" || (f.mode === "enter" && f.legs.some((l) => l.held))) loadPositionAverages();
+    if (f.mode === "enter" && f.legs.some((l) => l.held)) loadPositionAverages();
   }
   paintDraftLegs();
   patchLive();
@@ -285,14 +283,12 @@ function secMode(f, a) {
   return el("div", { class: "ad-sec" },
     el("h3", {}, "Type"),
     el("div", { style: "display:flex; gap:14px; align-items:center; flex-wrap:wrap" },
-      seg([["monitor", "Monitor positions I hold"], ["enter", "Enter new trades"], ["watch", "Watch only (no orders)"]], f.mode, (v) => { f.mode = v; touch(); renderDetail(); }, locked),
+      seg([["enter", "Enter new trades"], ["watch", "Watch only (no orders)"]], f.mode, (v) => { f.mode = v; touch(); renderDetail(); }, locked),
       el("label", { class: "muted", style: "font-size:12px" }, "Product ",
         el("select", { onchange: (e) => { f.product = e.target.value; touch(); } }, ...["NRML", "MIS", "CNC"].map((p) => el("option", { selected: p === f.product }, p))))),
-    el("div", { class: "help", style: "margin:8px 0 0" }, f.mode === "monitor"
-      ? "Legs from your positions, entered at your average price. Exits only."
-      : f.mode === "watch"
-        ? "No orders. P&L from the prices at Start; a met rule alerts and marks the legs closed."
-        : "Sends the legs' orders when the entry condition is met, then exits by the rules. Held legs: unchanged = no order; changed side / quantity = that order at entry."));
+    el("div", { class: "help", style: "margin:8px 0 0" }, f.mode === "watch"
+      ? "No orders. P&L from the prices at Start; a met rule alerts and marks the legs closed."
+      : "Sends the legs' orders when the entry condition is met, then exits by the rules. Held legs (+ From my positions): unchanged = monitored, no order; changed side / quantity = that order at entry."));
 }
 
 function secLegs(f, a) {
@@ -337,12 +333,12 @@ function secLegs(f, a) {
   });
   const tools = editable ? el("div", { style: "display:flex; gap:8px; margin-top:10px" },
     el("button", { class: "btn small", onclick: () => openPicker("positions") }, "+ From my positions"),
-    f.mode !== "monitor" ? el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument") : null) : null;
+    el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument")) : null;
   const sec = el("div", { class: "ad-sec" },
     el("h3", {}, "Legs", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.legs.length ? `${f.legs.length} leg(s)` : "")),
     grouped && editable ? el("div", { class: "help" }, "Each added batch goes to the next group: A, then B.") : null,
     f.legs.length ? el("table", { class: "grid legs2", id: "al-legs" }, el("thead", {}, head), el("tbody", {}, ...rows))
-      : el("div", { class: "help" }, f.mode === "monitor" ? "No legs yet. Add them from your open positions." : "No legs yet. Add instruments or pick from your positions."),
+      : el("div", { class: "help" }, "No legs yet."),
     el("div", { class: "block-warn", id: "al-block", hidden: true }),  // why Start would be refused (paintDraftLegs)
     tools);
   if (A.picker && editable) sec.append(A.picker === "positions" ? positionsPicker(f) : searchPicker(f));
@@ -739,7 +735,7 @@ function patchLive() {
 }
 
 // Legs that aren't running yet (just added, unsaved, or a saved draft) still show live numbers:
-// LTP from the browser's own price feed; for "Monitor positions" also the entry (your position's average
+// LTP from the browser's own price feed; for held legs also the entry (your position's average
 // price) and P&L. Enter / watch-only legs get their entry price when they fill / when you press Start.
 async function loadPositionAverages() {
   if (A.posAt && Date.now() - A.posAt < 15000) return;
@@ -764,14 +760,14 @@ function paintDraftLegs() {
     const tr = box.querySelector(`tr[data-key="${legKey(l)}"]`);
     if (!tr) continue;
     const ltp = Feed.get(l.token)?.ltp;
-    const fromPosition = f.mode === "monitor" || (f.mode === "enter" && l.held);
+    const fromPosition = f.mode === "enter" && l.held;
     const entry = fromPosition && A.posAvg ? A.posAvg.get(Number(l.token)) : undefined;
     const qty = (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1);
     const plan = f.mode === "enter" && l.held ? heldPlan(l) : null;
     const pnlQty = plan ? plan.adopt : qty;  // an Enter held leg: P&L of what you hold now, not of the target
     const pnl = entry != null && ltp != null && pnlQty ? (ltp - entry) * pnlQty * (l.multiplier || 1) : null;
     tr.querySelector('[data-c="entry"]').textContent = entry != null ? px(entry) : "-";
-    tr.querySelector('[data-c="entry"]').title = entry != null ? "Your position's average price" : f.mode === "monitor" ? "" : "Set when the algo enters (or, for watch-only, when you press Start)";
+    tr.querySelector('[data-c="entry"]').title = entry != null ? "Your position's average price" : "Set at entry (watch-only: at Start)";
     tr.querySelector('[data-c="ltp"]').textContent = ltp != null ? px(ltp) : "-";
     const p = tr.querySelector('[data-c="pnl"]');
     p.textContent = pnl != null ? signed(pnl, 0) : "-";
@@ -780,6 +776,12 @@ function paintDraftLegs() {
     const st = tr.querySelector('[data-c="status"]');
     st.textContent = label; st.title = why; st.className = `l lst ${tone}`;
     if (tone === "down") blocked.push(`${l.symbol}: ${why}`);
+  }
+  if (f.mode === "enter" && f.legs.length && !ACTIVE.includes(a?.state) && A.posQty) {
+    const sends = f.legs.some((l) => !l.held || heldPlan(l).order) ||
+      [...(f.entry_rules || []), ...(f.rules || [])].some((r) => r.then === "orders");
+    const exits = Object.values(f.exits).some((r) => r.on) || (f.rules || []).length;
+    if (!sends && !exits) blocked.push("Nothing to do: no orders to send and no exit rules");
   }
   // say it in plain sight, not just on hover: these legs stop the algo from starting
   const warn = document.getElementById("al-block");
@@ -811,17 +813,11 @@ function draftStatus(mode, l, qty) {
   if (mode === "watch") return ["not started", "Tracked from its price at Start", "muted"];
   if (!A.posQty) return ["checking…", "Looking up your positions", "muted"];
   const held = A.posQty.get(Number(l.token)) || 0;
-  if (mode === "enter") {  // the leg is the position you want: the difference is ordered at entry
-    const p = heldPlan(l);
-    if (!p.order) return ["held ✓", `Holding ${signedQty(held)}. No order`, "up"];
-    if (!held) return [`not held · ${sideQty(p.order)} at entry`, `Not held. ${sideQty(p.order)} at entry`, "warn"];
-    return [`held ${signedQty(held)} · ${sideQty(p.order)} at entry`, `Holding ${signedQty(held)}. ${sideQty(p.order)} at entry → ${p.after ? signedQty(p.after) : "flat"}`, "warn"];
-  }
-  // Monitor only exits: a held leg has to match your position
-  if (!held) return ["✗ not held", "No open position", "down"];
-  if ((held > 0) !== (qty > 0)) return ["✗ wrong side", `Position ${signedQty(held)}; leg is ${l.side}`, "down"];
-  if (Math.abs(qty) > Math.abs(held)) return ["✗ too many", `Leg ${int(Math.abs(qty))} > held ${int(Math.abs(held))}`, "down"];
-  return ["held ✓", `Holding ${signedQty(held)}${Math.abs(qty) < Math.abs(held) ? `; covers ${int(Math.abs(qty))}` : ""}`, "up"];
+  // a held leg: unchanged = monitored, no order; changed = that order at entry
+  const p = heldPlan(l);
+  if (!p.order) return ["held ✓", `Holding ${signedQty(held)}. No order`, "up"];
+  if (!held) return [`not held · ${sideQty(p.order)} at entry`, `Not held. ${sideQty(p.order)} at entry`, "warn"];
+  return [`held ${signedQty(held)} · ${sideQty(p.order)} at entry`, `Holding ${signedQty(held)}. ${sideQty(p.order)} at entry → ${p.after ? signedQty(p.after) : "flat"}`, "warn"];
 }
 
 function paintLive(box, a) {

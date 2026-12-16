@@ -87,8 +87,7 @@ Kite's historical candles need the Historical Data add-on on your Kite Connect s
 The **Algos** tab is where you automate entries and exits. An algo is a group of legs plus rules. The server runs it every second from the live Kite feed. It keeps running when the browser tab is closed, and an active algo resumes after a server restart.
 
 1. **+ New algo**, then pick a type:
-   - **Monitor positions I hold**: add legs with **+ From my positions**. The algo uses your average price as the entry and only ever exits.
-   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met. You can also add positions you already hold with **+ From my positions**; they are adopted at your average price at Start. A held leg left unchanged gets no order. A changed side or quantity is the order sent at entry, as typed. A held leg you no longer hold is ordered in full.
+   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the entry orders itself, when the entry condition is met. You can also add positions you already hold with **+ From my positions**; they are adopted at your average price at Start. A held leg left unchanged gets no order and is only monitored. A changed side or quantity is the order sent at entry, as typed. A held leg you no longer hold is ordered in full. Only unchanged held legs with entry **Immediately**: it monitors them from Start (old *Monitor* algos are converted to this).
 
      The Status column shows the plan for each leg before you start, and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
    - **Watch only (no orders)**: add any instruments or groups with **+ Add instrument**, including ones you don't hold. P&L counts from the prices when you press Start. When a rule is met you get an alert (a message that stays on screen, a beep, and a desktop notification if the tab is in the background) and the legs are marked closed at their last price. Nothing is ever sent to the broker.
@@ -149,7 +148,7 @@ A rule that sends orders fires once, or up to the number of times you set. After
 Instruments can be written as `"NIFTY"`, `"SENSEX"`, `"RELIANCE"` (NSE), `"BSE:RELIANCE"`, `"NIFTY FUT"`, `"SENSEX 85000 CE"` (nearest expiry) or an exact Kite symbol such as `"NFO:NIFTY26DEC26000CE"` or `"BFO:SENSEX..."`.
 
 Safety model:
-- **Start refuses** if no exit rule is ticked, if a rule would already trigger (for example, profit is already past the target), or if the exit or entry time has passed. In monitor mode it also refuses if a leg doesn't match what you hold (wrong side, or more lots than you have).
+- **Start refuses** if there is nothing to do (no orders to send and no exit rules), if a rule would already trigger, or if the exit or entry time has passed. The **Can't start yet** box says why before you press Start.
 - Cross and custom **entries fire on a change**, not on a state. If the condition is already TRUE when you start, the algo waits for it to turn FALSE and then TRUE again.
 - Before exiting, the algo re-reads your positions and skips any leg you already closed by hand, so it never reverses a position. Shorts are bought back before longs are sold.
 - A failed exit order is retried up to 3 times. After that the algo stops and the log says **EXIT FAILED**: close those legs yourself.
