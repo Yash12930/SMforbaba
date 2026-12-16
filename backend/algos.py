@@ -156,15 +156,7 @@ class AlgoEngine:
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
                 # an existing position (picked from your positions): never gets an entry order
                 "held": bool(l.get("held")),
-                # units bought/sold beyond the square-off when an exit rule fires: short 200 with reverse 200 exits
-                # with one BUY 400, leaving you long 200 (one order, one brokerage)
-                "reverse": 0,
             }
-            rev = abs(int(l.get("reverse") or 0))
-            if rev and mode != "watch":
-                if rev % inst.lot_size:
-                    raise AlgoError(f"{inst.symbol}: the exit order must be a multiple of the lot size ({inst.lot_size})")
-                leg["reverse"] = rev
             if mode in ("monitor", "watch"):
                 leg["entry_price"] = float(l["entry_price"]) if l.get("entry_price") not in (None, "") else None
             out.append(leg)
@@ -313,11 +305,6 @@ class AlgoEngine:
                 if held:
                     self._adopt_positions(a, held)  # open from now, at your average price; refuses if not held
             a["_prev"] = {}
-            a.pop("_flatten", None)
-            if not resuming:
-                for l in a["legs"]:
-                    l.pop("reverse_sent", None)
-                    l.pop("reverse_failed", None)
             a["started"], a["ended"] = _now(), None
             for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
                 self.ev.reset(owner)
@@ -350,7 +337,6 @@ class AlgoEngine:
             a["state"] = "exiting"
             a["exit_reason"] = "manual exit"
             a["_exit_pending"] = True
-            a["_flatten"] = True  # a manual exit only squares off; the legs' reverse is for exit rules
             self._log(a, "Manual exit requested", "warn")
             return self.view(a)
 
@@ -365,7 +351,6 @@ class AlgoEngine:
                     a["state"] = "exiting"
                     a["exit_reason"] = "square off all"
                     a["_exit_pending"] = True
-                    a["_flatten"] = True
                     self._log(a, "Square off all requested", "warn")
                     n += 1
         return n
@@ -583,12 +568,10 @@ class AlgoEngine:
                 continue
             qty = min(abs(l["qty"]), abs(h))
             side = "SELL" if l["qty"] > 0 else "BUY"
-            # an exit rule can also reverse the leg in the same order (BUY 400 against -200 leaves +200)
-            rev = 0 if a.get("_flatten") or l.get("reverse_failed") else int(l.get("reverse") or 0)
-            oid = self._send(a, l, side, qty + rev, f"Exit + reverse {rev}" if rev else "Exit")
+            oid = self._send(a, l, side, qty, "Exit")
             l["exit_tries"] += 1
             if oid:
-                l.update(exit_order=oid, status="exiting", exit_qty=qty if l["qty"] > 0 else -qty, reverse_sent=rev)
+                l.update(exit_order=oid, status="exiting", exit_qty=qty if l["qty"] > 0 else -qty)
             else:
                 l["note"] = "exit order failed"
 
@@ -636,17 +619,11 @@ class AlgoEngine:
                     px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l.update(exit_price=px, status="closed")
                     a["realised"] += (px - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
-                    rev = int(l.get("reverse_sent") or 0)
-                    self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}" + (
-                        f". Also opened {'long' if l['qty'] < 0 else 'short'} {rev} @ {px:.2f} in the same order; "
-                        "that new position is yours, not watched by this algo" if rev else ""), notify="fill")
+                    self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}", notify="fill")
                 elif st in FAILED:
                     l["status"] = "open"
                     l["note"] = f"exit {st.lower()}: {o.get('message', '')}"
                     self._log(a, f"Exit {st} for {l['symbol']}: {o.get('message', '')}", "error")
-                    if l.get("reverse_sent"):  # e.g. no margin for the extra: get out first, plain square-off next try
-                        l["reverse_failed"] = True
-                        self._log(a, f"{l['symbol']}: retrying as a plain square-off, without the reverse", "warn")
 
     # ---------------------------------------------------------------- loop
     def step(self) -> None:
