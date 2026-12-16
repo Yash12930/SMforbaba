@@ -340,6 +340,8 @@ select.grp { border: 1px solid var(--border); }
 .toast.err { border-left-color: var(--down); }
 .toast.ok { border-left-color: var(--up); }
 #al-sound.off { color: var(--faint); }
+td.lst { cursor: help; white-space: nowrap; }
+td.lst.up { color: var(--up); } td.lst.down { color: var(--down); } td.lst.warn { color: var(--warn); } td.lst.muted { color: var(--muted); }
 .toast.alert { border-left-color: var(--warn); border-color: var(--warn); cursor: pointer; }
 .toast.alert b { color: var(--warn); display: block; margin-bottom: 3px; }
 

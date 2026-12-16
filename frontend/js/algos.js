@@ -263,7 +263,7 @@ function secLegs(f, a) {
       el("td", { class: "num", "data-c": "entry" }, lv.entry_price != null ? px(lv.entry_price) : "-"),
       el("td", { class: "num", "data-c": "ltp" }, "-"),
       el("td", { class: "num", "data-c": "pnl" }, "-"),
-      el("td", { class: "l", "data-c": "status", title: lv.note || "" }, lv.status || "-"),
+      el("td", { class: "l lst", "data-c": "status" }, "-"),
       el("td", {}, editable ? el("button", { class: "act", title: "Remove", onclick: () => { f.legs.splice(i, 1); touch(); renderDetail(); } }, "×") : null));
     return row;
   });
@@ -310,6 +310,7 @@ function positionsPicker(f) {
     if (!picked.length) { toast("Tick the positions to add", "err"); return; }
     for (const p of picked) {
       (A.posAvg ||= new Map()).set(Number(p.token), Number(p.avg_price));
+      (A.posQty ||= new Map()).set(Number(p.token), Number(p.qty));
       try {
         const inst = await api(`/api/instrument/${p.token}`);
         f.legs.push({ token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
@@ -525,8 +526,10 @@ function patchLive() {
     p.textContent = l.pnl != null ? signed(l.pnl, 0) : "-";
     p.className = `num ${cls(l.pnl)}`;
     const s = tr.querySelector('[data-c="status"]');
-    s.textContent = l.status + (l.loss_pct != null && A.form.exits.leg_sl.on ? ` (${l.loss_pct >= 0 ? "-" : "+"}${Math.abs(l.loss_pct).toFixed(0)}%)` : "");
-    s.title = l.note || "";
+    const [label, why, tone] = legStatus(l.status, a.mode);
+    s.textContent = label + (l.loss_pct != null && A.form.exits.leg_sl.on ? ` (${l.loss_pct >= 0 ? "-" : "+"}${Math.abs(l.loss_pct).toFixed(0)}%)` : "");
+    s.title = why + (l.note ? `\n${l.note}` : "");
+    s.className = `l lst ${tone}`;
   }
   const log = document.getElementById("al-log");
   if (log) log.replaceChildren(...(a.log.length ? a.log.map((e) => el("div", { class: `e ${e.level}` }, el("span", { class: "muted" }, e.time), el("span", {}, e.msg)))
@@ -542,6 +545,7 @@ async function loadPositionAverages() {
   try {
     const pos = await api("/api/positions");
     A.posAvg = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), Number(p.avg_price)]));
+    A.posQty = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), Number(p.qty)]));
   } catch { A.posAvg = A.posAvg || new Map(); }
   paintDraftLegs();
 }
@@ -566,7 +570,37 @@ function paintDraftLegs() {
     const p = tr.querySelector('[data-c="pnl"]');
     p.textContent = pnl != null ? signed(pnl, 0) : "-";
     p.className = `num ${cls(pnl)}`;
+    const [label, why, tone] = draftStatus(f.mode, l, qty);
+    const st = tr.querySelector('[data-c="status"]');
+    st.textContent = label; st.title = why; st.className = `l lst ${tone}`;
   }
+}
+
+// Status of a leg, with what it means (shown on hover) and a colour.
+const LEG_STATUS = {
+  pending: ["waiting", "Waiting for the entry condition; no order sent yet", "muted"],
+  entering: ["entering", "Entry order sent; waiting for it to fill", "warn"],
+  open: ["open", "In the position; the exit rules are being checked every second", "up"],
+  exiting: ["exiting", "Exit order sent; waiting for it to fill", "warn"],
+  closed: ["closed", "Exited. Its P&L is now fixed", "muted"],
+  error: ["error", "Its order failed; see the note and the activity log", "down"],
+};
+function legStatus(status, mode) {
+  if (mode === "watch" && status === "open") return ["watching", "Being tracked from its price at Start; no orders are ever sent", "up"];
+  if (mode === "watch" && status === "closed") return ["closed", "A rule was met; marked closed at the last price (no order sent)", "muted"];
+  return LEG_STATUS[status] || [status || "-", "", ""];
+}
+
+// Before the algo starts: what will happen to this leg when you press Start.
+function draftStatus(mode, l, qty) {
+  if (mode === "enter") return ["not entered", "The algo places this order when its entry condition is met after Start", "muted"];
+  if (mode === "watch") return ["not started", "Starts being tracked, from its price at that moment, when you press Start", "muted"];
+  if (!A.posQty) return ["checking…", "Looking up your positions", "muted"];
+  const held = A.posQty.get(Number(l.token)) || 0;
+  if (!held) return ["not held", "You have no open position in this. Start will refuse until you do", "down"];
+  if ((held > 0) !== (qty > 0)) return ["wrong side", `You are ${held > 0 ? "long" : "short"} ${Math.abs(held)}, but this leg says ${l.side}. Start will refuse`, "down"];
+  if (Math.abs(qty) > Math.abs(held)) return ["too many", `This leg is ${Math.abs(qty)} but you hold ${Math.abs(held)}. Start will refuse`, "down"];
+  return ["held ✓", `You hold ${Math.abs(held)}${Math.abs(qty) < Math.abs(held) ? `; this algo watches ${Math.abs(qty)} of it` : ""}. Ready to monitor`, "up"];
 }
 
 function paintLive(box, a) {
