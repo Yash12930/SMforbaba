@@ -16,7 +16,10 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import baskets, config, watchlists
+from . import baskets, config, strategies, watchlists
+from . import forward as fwdmod
+from .analytics import Analytics
+from .forward import current_rate, forward, parity_tokens
 from .greeks import expiry_close, greeks, implied_vol, years_to_expiry
 from .hub import Client, TickHub
 from .paper import PaperBroker
@@ -121,14 +124,18 @@ def _inst(token: int):
 
 
 def _ensure_quotes(tokens: list[int]) -> None:
-    """Subscribe, and REST-fill anything the feed hasn't ticked yet."""
-    data.subscribe(tokens)
-    missing = [t for t in tokens if t not in hub.latest]
+    """Subscribe, and REST-fill anything the feed hasn't ticked yet or can't stream (at its token limit)."""
+    over = set(data.subscribe(tokens) or [])
+    missing = [t for t in tokens if t in over or t not in hub.latest]
     if missing:
         try:
             data.quotes(missing)
         except Exception as e:
             log.warning("quote snapshot failed: %s", e)
+
+
+fwdmod.RATE = fwdmod.MarketRate(lambda: data)
+analytics = Analytics(data, hub, _ensure_quotes)
 
 
 # -- status & auth ------------------------------------------------------------
@@ -256,15 +263,15 @@ def expiries(underlying: str = config.UNDERLYING):
     return [e.isoformat() for e in data.instruments.expiries(underlying)]
 
 
-def _leg(inst, spot: float, t: float) -> dict:
+def _leg(inst, spot: float, t: float, r: float) -> dict:
     q = hub.latest.get(inst.token) or {}
     ltp = q.get("ltp")
     bid, ask = q.get("bid"), q.get("ask")
     # price IV off the mid when the book is two-sided, else the last trade
     ref = (bid + ask) / 2 if bid and ask and ask >= bid else ltp
     is_call = inst.kind == "CE"
-    iv = implied_vol(ref, spot, inst.strike, t, config.RISK_FREE_RATE, is_call) if ref else None
-    g = greeks(spot, inst.strike, t, config.RISK_FREE_RATE, iv, is_call) if iv else {}
+    iv = implied_vol(ref, spot, inst.strike, t, r, is_call) if ref else None
+    g = greeks(spot, inst.strike, t, r, iv, is_call) if iv else {}
     return {
         "token": inst.token, "symbol": inst.symbol, "ltp": ltp, "change": q.get("change"),
         "change_pct": q.get("change_pct"), "oi": q.get("oi"), "volume": q.get("volume"),
@@ -276,6 +283,7 @@ def _leg(inst, spot: float, t: float) -> dict:
 @app.get("/api/optionchain")
 def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = None,
                  strikes: int = config.OPTION_CHAIN_STRIKES):
+    """strikes: how many each side of ATM; 0 = every strike."""
     _require_ready()
     store = data.instruments
     exps = store.expiries(underlying)
@@ -299,19 +307,25 @@ def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = No
     all_strikes = sorted(chain)
     atm = min(all_strikes, key=lambda k: abs(k - spot))
     i = all_strikes.index(atm)
-    window = all_strikes[max(0, i - strikes): i + strikes + 1]
+    window = all_strikes if strikes <= 0 else all_strikes[max(0, i - strikes): i + strikes + 1]
     legs = [chain[k][side] for k in window for side in ("CE", "PE") if side in chain[k]]
-    _ensure_quotes([leg.token for leg in legs])
-
     t = years_to_expiry(exp, exchange=any_leg.exchange)
-    # options on a future (Black-76) = Black-Scholes on the discounted future
-    s_eff = spot * math.exp(-config.RISK_FREE_RATE * t) if und_is_fut else spot
+    r = current_rate()
+    _ensure_quotes(list({leg.token for leg in legs} | (set() if und_is_fut else set(parity_tokens(chain, spot, t, r)))))
+
+    # priced off the forward (Black-76) = Black-Scholes on the discounted forward. The forward is the future itself
+    # for options on a future, else implied by the market (put-call parity; see forward.py)
+    if und_is_fut:
+        fwd, fwd_src = spot, "future"
+    else:
+        fwd, fwd_src = forward(store, lambda x: hub.latest.get(x.token), underlying, exp, spot, t, r, chain)
+    s_eff = fwd * math.exp(-r * t)
     rows, ce_oi, pe_oi = [], 0, 0
     for k in window:
         row = {"strike": k}
         for side in ("CE", "PE"):
             if side in chain[k]:
-                row[side.lower()] = _leg(chain[k][side], s_eff, t)
+                row[side.lower()] = _leg(chain[k][side], s_eff, t, r)
         ce_oi += (row.get("ce") or {}).get("oi") or 0
         pe_oi += (row.get("pe") or {}).get("oi") or 0
         rows.append(row)
@@ -320,16 +334,22 @@ def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = No
         return sum(((r.get("ce") or {}).get("oi") or 0) * max(s - r["strike"], 0) +
                    ((r.get("pe") or {}).get("oi") or 0) * max(r["strike"] - s, 0) for r in rows)
 
-    atm_row = next(r for r in rows if r["strike"] == atm)
+    # ATM IV: at the strike nearest the forward (ATM-forward)
+    atm_f = min((row["strike"] for row in rows), key=lambda k: abs(k - fwd))
+    atm_row = next(row for row in rows if row["strike"] == atm_f)
     ivs = [x for x in ((atm_row.get("ce") or {}).get("iv"), (atm_row.get("pe") or {}).get("iv")) if x]
     lot = next(iter(chain[atm].values())).lot_size
     return {
         "underlying": underlying, "exchange": legs[0].exchange if legs else None, "expiry": exp.isoformat(), "expiries": [e.isoformat() for e in exps],
         "spot": spot, "spot_token": und.token if und else None, "underlying_is_future": und_is_fut,
-        "future": {"token": fut.token, "symbol": fut.symbol, "ltp": hub.ltp(fut.token)} if fut else None,
+        "future": {"token": fut.token, "symbol": fut.symbol, "expiry": fut.expiry.isoformat() if fut.expiry else None,
+                   "ltp": hub.ltp(fut.token)} if fut else None,
         "multiplier": any_leg.multiplier, "expiry_close": expiry_close(exp, any_leg.exchange).strftime("%H:%M"),
-        "pricing_rate": 0.0 if und_is_fut else config.RISK_FREE_RATE,
-        "atm": atm, "lot_size": lot, "dte": round(t * 365, 2), "years": t, "rate": config.RISK_FREE_RATE,
+        # forward = spot * e^(carry * years): what the Strategy Builder prices with (0 when spot is the future)
+        "forward": round(fwd, 2), "forward_source": fwd_src,
+        "carry": 0.0 if und_is_fut or t <= 0 else math.log(fwd / spot) / t,
+        "atm": atm, "lot_size": lot, "dte": round(t * 365, 2), "years": t, "rate": r,
+        "rate_source": fwdmod.RATE.source() if fwdmod.RATE else "default (RISK_FREE_RATE)",
         "pcr": round(pe_oi / ce_oi, 3) if ce_oi else None,
         "max_pain": min((r["strike"] for r in rows), key=pain) if ce_oi or pe_oi else None,
         "atm_iv": round(sum(ivs) / len(ivs), 2) if ivs else None,
@@ -338,6 +358,53 @@ def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = No
 
 
 # -- F&O list -----------------------------------------------------------------
+# -- analytics ------------------------------------------------------------------
+@app.get("/api/analytics/oi")
+def analytics_oi(underlying: str = config.UNDERLYING, expiry: Optional[str] = None, strikes: int = 15, track: str = ""):
+    """OI by strike (+ change since the previous session); PCR, max pain and the tracked contracts' OI through the
+    session. track: comma-separated tokens."""
+    _require_ready()
+    exps = data.instruments.expiries(underlying)
+    if not exps:
+        raise HTTPException(404, f"no options listed for {underlying}")
+    try:
+        exp = date.fromisoformat(expiry) if expiry else exps[0]
+        return analytics.oi(underlying, exp, max(1, min(strikes, 40)),
+                            [int(t) for t in track.split(",") if t.strip().isdigit()][:8])
+    except ValueError:
+        raise HTTPException(400, "expiry must be YYYY-MM-DD")
+    except LookupError as e:
+        raise HTTPException(503, str(e))
+
+
+@app.get("/api/analytics/buildup")
+def analytics_buildup(segment: str = "stocks"):
+    """Near-month futures: price change and OI change since the previous session."""
+    _require_ready()
+    if segment not in ("stocks", "indices", "all"):
+        raise HTTPException(400, "segment must be stocks, indices or all")
+    try:
+        return analytics.buildup(segment)
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
+@app.get("/api/analytics/vol")
+def analytics_vol(underlying: str = config.UNDERLYING, smile: str = "", strikes: int = 12):
+    """ATM IV of every expiry (term structure) and the IV smile of the chosen expiries (comma-separated)."""
+    _require_ready()
+    try:
+        chosen = [date.fromisoformat(x) for x in smile.split(",") if x.strip()][:4]
+    except ValueError:
+        raise HTTPException(400, "smile: expiries as YYYY-MM-DD")
+    try:
+        return analytics.vol(underlying, chosen, max(3, min(strikes, 30)))
+    except LookupError as e:
+        raise HTTPException(503, str(e))
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
 @app.get("/api/fno")
 def fno():
     _require_ready()
@@ -618,6 +685,63 @@ def execute_basket(basket_id: str, request: Request):
         orders.append(OrderIn(token=inst.token, side=it["side"], qty=it["qty"], order_type=it["order_type"],
                               price=it["price"], trigger_price=it["trigger_price"], product=it["product"]))
     return place_basket(BasketIn(orders=orders), request)
+
+
+# -- saved strategies (Strategy Builder) ---------------------------------------
+class StrategyIn(BaseModel):
+    name: str = ""
+    underlying: str
+    legs: list[dict]
+
+
+def _strategy_body(body: StrategyIn) -> dict:
+    try:
+        return strategies.clean(body.name, body.underlying, body.legs)
+    except strategies.StrategyError as e:
+        raise HTTPException(400, str(e))
+
+
+def _strategy_out(s: dict) -> dict:
+    """Each leg with the contract it is today: token / symbol, None once expired or unlisted."""
+    store = data.instruments if data.ready else None
+    legs = []
+    for leg in s["legs"]:
+        inst = None
+        if store:
+            exp = date.fromisoformat(leg["expiry"])
+            if leg["kind"] == "FUT":
+                inst = next((f for f in store.futures(s["underlying"]) if f.expiry == exp), None)
+            else:
+                inst = store.chain(s["underlying"], exp).get(leg["strike"], {}).get(leg["kind"])
+        legs.append({**leg, "token": inst.token if inst else None, "symbol": inst.symbol if inst else None})
+    return {**s, "legs": legs}
+
+
+@app.get("/api/strategies")
+def get_strategies():
+    return [_strategy_out(s) for s in strategies.all_strategies()]
+
+
+@app.post("/api/strategies")
+def create_strategy(body: StrategyIn):
+    return _strategy_out(strategies.create(_strategy_body(body)))
+
+
+@app.put("/api/strategies/{sid}")
+def save_strategy(sid: str, body: StrategyIn):
+    try:
+        return _strategy_out(strategies.update(sid, _strategy_body(body)))
+    except KeyError:
+        raise HTTPException(404, "strategy not found")
+
+
+@app.delete("/api/strategies/{sid}")
+def delete_strategy(sid: str):
+    try:
+        strategies.delete(sid)
+    except KeyError:
+        raise HTTPException(404, "strategy not found")
+    return {"ok": True}
 
 
 @app.get("/api/orders")

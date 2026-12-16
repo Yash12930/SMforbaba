@@ -5,6 +5,7 @@ import { initChart } from "./chart.js";
 import { initWatchlists } from "./watchlist.js";
 import { initChain, setChainActive } from "./chain.js";
 import { initStrategy } from "./strategy.js";
+import { initAnalytics, setAnalyticsActive } from "./analytics.js";
 import { initOrders, setOrderMode } from "./orders.js";
 import { initAlgos } from "./algos.js";
 import { initHoldings, refreshHoldings } from "./holdings.js";
@@ -94,6 +95,7 @@ async function start(s) {
   await initWatchlists();
   await initChain();
   await initStrategy();
+  await initAnalytics();
   await initAlgos();
   initHoldings();
   await initMovers();
@@ -106,6 +108,7 @@ function initTabs() {
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${t.dataset.view}`));
     setChainActive(t.dataset.view === "chain");
     if (started) setMoversActive(t.dataset.view === "movers");
+    if (started) setAnalyticsActive(t.dataset.view === "analytics");
     if (t.dataset.view === "holdings" && started) refreshHoldings();
     if (t.dataset.view === "baskets" && started) refreshBaskets();
     if (t.dataset.view === "strategy") window.dispatchEvent(new Event("resize"));

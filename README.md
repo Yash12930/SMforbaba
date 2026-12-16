@@ -3,7 +3,7 @@
 A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, stocks, F&O and commodities), built on Zerodha Kite Connect, with a Python (FastAPI) backend.
 
 - **Live NIFTY chart**: candlesticks with volume (1m / 5m / 15m / 1h / 1D) that update from the live feed
-- **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (Black-Scholes, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain and ATM IV
+- **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (priced off the market forward, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain, ATM IV and the forward. ±10 to ±30 strikes, or all
 - **Multiple watchlists**: create, rename, delete and search, stored by instrument rather than broker token, so they survive a provider switch
 - **F&O watchlist**: every F&O underlying with spot, near-month future and lot size
 - **Positions and Orders** (sidebar tabs): live P&L, B / S, cancel, one-click exit
@@ -11,7 +11,8 @@ A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, st
 - **Movers**: stocks (or commodities, or your watchlists) that moved X% or more in the last N minutes. You set X, N and the direction
 - **Baskets**: named lists of orders, executed together (buys first). Filled from the order ticket (**Add to basket**), **Basket** on hover in every sidebar row (a position as held, an order as placed, anything else 1 lot BUY), the Strategy Builder and Algos (**Save to basket**: every leg as written). Execute places one order per row, each filled or rejected on its own. The basket shows Kite's margin for it (with the hedge benefit and, on the live desk, your open positions) against your available funds, and Execute warns when it is short. An algo rule can execute one
 - **Holdings**: your demat stocks with invested value, current value, total and day's P&L, updated live. While paper trading, it reads your real Kite holdings read-only and offers no Sell button
-- **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, and one-click basket orders
+- **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, Kite's margin for the legs, and one-click basket orders. **From positions** loads your open F&O positions as legs at their average price. Strategies can be saved, loaded and **compared** (up to 4: payoffs on one chart, figures side by side)
+- **Analytics**: OI and change in OI by strike, PCR and max pain through the session, OI of chosen contracts through the session, the IV smile and ATM IV term structure, and futures long / short buildup (price change against OI change since the previous session)
 - **Algos**: a few legs (positions you already hold, or new trades) plus entry and exit rules, such as "square everything off when the combined profit reaches ₹1,000" (`ALGOPNL() >= 1000`). The server watches them and places the orders itself. Rules are formulas written with a function library, joined by AND or OR (`RSI("NIFTY","5m") > 70`, `CROSSUP(EMA("NIFTY","5m",9), EMA("NIFTY","5m",21))` …)
 - **Data provider**: **Zerodha Kite Connect** (`kiteconnect`), plus a **mock** feed that works with no keys
 - **Paper trading by default**: real orders only go out when you explicitly enable them
@@ -193,6 +194,9 @@ backend/
   paper.py         paper broker (market / limit / SL / SL-M, positions, P&L)
   watchlists.py    watchlists in data/watchlists.json
   baskets.py       baskets in data/baskets.json (shared by the live and paper desks)
+  strategies.py    saved Strategy Builder strategies in data/strategies.json
+  forward.py       each expiry's forward (put-call parity) and the market-implied rate
+  analytics.py     OI / PCR / max pain history, futures buildup, IV smile and term structure
   algos.py         algo engine: legs, entry/exit rules, order tracking, data/algos.json
   scanner.py       movers scanner: price samples in ring buffers, X% in N minutes
   expr/            custom conditions: formula.py (parser), functions.py (library), evaluator.py
@@ -206,9 +210,12 @@ frontend/          plain HTML/CSS/ES modules, no build step
   js/movers.js     movers tab
   js/watchlist.js  watchlists, F&O list, sidebar tabs, search
   js/algos.js      algos tab: legs, rules, live P&L, activity log
+  js/analytics.js  analytics tab (OI, volatility, futures buildup); js/charts.js its canvas charts
 ```
 
-- Greeks use spot, `RISK_FREE_RATE` (default 6.5%) and expiry at 15:30 IST. IV is solved from the bid/ask mid when both sides are quoted, and from LTP otherwise. Theta is per calendar day; vega is per 1 vol point.
+- IV and Greeks are priced off each expiry's forward (Black-76), not spot: the forward is read from put-call parity at the strikes nearest it, else the same-expiry future. Options on a future (MCX) use that future. The rate only discounts the premium; it is read from the market too (a box spread on the NIFTY expiry 25 to 120 days out, refreshed every 15 minutes), with `RISK_FREE_RATE` (default 5.5%) as the fallback. Expiry is at 15:30 IST (MCX: its own close). IV is solved from the bid/ask mid when both sides are quoted, and from LTP otherwise. Theta is per calendar day; vega is per 1 vol point.
+- Analytics history (previous session's OI, OI through the session) comes from Kite's historical API at 2 calls a second, in the background, so a new expiry or the futures list takes a while to fill in the first time; progress shows top right.
+- Kite's live stream takes 3000 instruments. Past that, the rest are quoted by REST instead of streamed.
 - The option chain subscribes its strikes to the live stream and refreshes every 1.5 s from the server's tick cache, so it doesn't hammer the REST API.
 
 ## Safety

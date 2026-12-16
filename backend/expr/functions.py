@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from .. import config
 from ..greeks import IST, greeks, implied_vol, now_ist, years_to_expiry
+from ..forward import current_rate, forward, parity_tokens
 from .formula import SheetError, to_bool, to_num, to_str
 
 FUNCS: dict[str, dict] = {}
@@ -165,13 +166,19 @@ def _greek(name: str):
         bid, ask = q.get("bid"), q.get("ask")
         ref = (bid + ask) / 2 if bid and ask and ask >= bid else q["ltp"]
         t = years_to_expiry(inst.expiry, exchange=inst.exchange)
-        spot = ctx.tick(und)["ltp"] * (math.exp(-config.RISK_FREE_RATE * t) if is_fut else 1.0)
-        iv = implied_vol(ref, spot, inst.strike, t, config.RISK_FREE_RATE, inst.kind == "CE")
+        r = current_rate()
+        s = ctx.tick(und)["ltp"]
+        if not is_fut:  # priced off the market's forward for that expiry, like the option chain (forward.py)
+            chain = ctx.store.chain(inst.name, inst.expiry)
+            ctx.ev.data.subscribe(parity_tokens(chain, s, t, r))
+            s, _ = forward(ctx.store, lambda x: ctx.ev.hub.latest.get(x.token), inst.name, inst.expiry, s, t, r, chain)
+        spot = s * math.exp(-r * t)  # Black-76: Black-Scholes on the discounted forward
+        iv = implied_vol(ref, spot, inst.strike, t, r, inst.kind == "CE")
         if iv is None:
             raise SheetError("#N/A", "implied volatility not solvable at this price")
         if name == "IV":
             return iv * 100
-        return greeks(spot, inst.strike, t, config.RISK_FREE_RATE, iv, inst.kind == "CE")[name.lower()]
+        return greeks(spot, inst.strike, t, r, iv, inst.kind == "CE")[name.lower()]
     return f
 
 

@@ -51,7 +51,7 @@ KITE_ACCESS_TOKEN = _env("KITE_ACCESS_TOKEN")  # optional: paste a token generat
 KITE_IPV4_ONLY = _flag("KITE_IPV4_ONLY", True)
 
 # Greeks
-RISK_FREE_RATE = float(_env("RISK_FREE_RATE", "0.065"))
+RISK_FREE_RATE = float(_env("RISK_FREE_RATE", "0.055"))  # discounting only: options are priced off the market forward
 OPTION_CHAIN_STRIKES = int(_env("OPTION_CHAIN_STRIKES", "20"))  # strikes each side of ATM
 
 # Algos: seconds between checks of entry / exit rules

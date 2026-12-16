@@ -35,6 +35,8 @@ SNAPSHOT_URL_BUDGET = 8000  # characters of query string per ohlc() call (~14,70
 
 class KiteProvider(Provider):
     name = "kite"
+    max_subscriptions = 2900  # Kite's websocket takes 3000 tokens; some room kept
+    hist_rate = 2.0           # historical-API calls a second (Kite allows 3; the Chart tab needs some)
     can_trade = True
 
     def __init__(self, hub) -> None:
@@ -190,7 +192,7 @@ class KiteProvider(Provider):
     def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
         rows = self.kite.historical_data(inst.token, start, end, KITE_INTERVAL[interval], oi=inst.exchange in ("NFO", "BFO", "MCX"))
         return [{"time": int(r["date"].timestamp()), "open": r["open"], "high": r["high"], "low": r["low"],
-                 "close": r["close"], "volume": r.get("volume", 0)} for r in rows]
+                 "close": r["close"], "volume": r.get("volume", 0), **({"oi": r["oi"]} if "oi" in r else {})} for r in rows]
 
     # -- broker -----------------------------------------------------------
     def place_order(self, inst, side, qty, order_type, price, trigger_price, product) -> str:

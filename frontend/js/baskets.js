@@ -34,8 +34,8 @@ export function marginText(m) {
     (short ? `\n⚠ NOT ENOUGH MARGIN: short by ${rupees(short)}` : "");
 }
 
-function paintMargin(m) {
-  const box = document.getElementById("bk-margin");
+// the margin line (Baskets tab, Strategy Builder); m null = checking
+export function paintMargin(m, box = document.getElementById("bk-margin")) {
   if (!box) return;
   if (!m) { box.replaceChildren(el("span", { class: "muted" }, "Margin: checking…")); return; }
   if (m.error) { box.replaceChildren(el("span", { class: "muted" }, `Margin: ${m.error}`)); return; }

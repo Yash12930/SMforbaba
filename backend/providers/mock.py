@@ -257,7 +257,7 @@ class MockProvider(Provider):
         if inst.kind not in ("CE", "PE", "FUT"):
             return 0
         if inst.kind == "FUT":
-            return 12_000_000 if inst.name == "NIFTY" else 3_000_000
+            return 12_000_000 if inst.name == "NIFTY" else int(3_000_000 * (0.5 + (inst.token * 2654435761) % 1000 / 1000))
         d = (inst.strike - spot) / (spot * 0.02)
         bias = math.exp(-((d - 0.6) ** 2)) if inst.kind == "CE" else math.exp(-((d + 0.6) ** 2))
         roundness = 1.6 if inst.strike % 500 == 0 else (1.25 if inst.strike % 100 == 0 else 1.0)
@@ -294,14 +294,21 @@ class MockProvider(Provider):
         vol = self._underlying(inst)["vol"] if inst.kind in ("IDX", "EQ", "FUT") else 0.6
         bar_vol = vol * math.sqrt(step.total_seconds() / (6.25 * 3600) / 252) if not daily else vol / math.sqrt(252)
         px = self._price(inst)
+        # F&O: open interest too, walked back from today's (changes a few % a day)
+        oi = self._oi(inst, self._underlying(inst)["price"]) or None
+        oi_vol = 0.05 if daily else 0.05 * math.sqrt(step.total_seconds() / (6.25 * 3600))
         rows = []
         for t in reversed(times):
             c = px
             o = c * math.exp(-bar_vol * rng.gauss(0, 1))
             hi = max(o, c) * (1 + abs(rng.gauss(0, bar_vol / 2)))
             lo = min(o, c) * (1 - abs(rng.gauss(0, bar_vol / 2)))
-            rows.append({"time": int(t.timestamp()), "open": round(o, 2), "high": round(hi, 2),
-                         "low": round(lo, 2), "close": round(c, 2), "volume": rng.randint(1000, 90000)})
+            row = {"time": int(t.timestamp()), "open": round(o, 2), "high": round(hi, 2),
+                   "low": round(lo, 2), "close": round(c, 2), "volume": rng.randint(1000, 90000)}
+            if oi:
+                row["oi"] = int(round(oi / inst.lot_size)) * inst.lot_size
+                oi /= math.exp(rng.gauss(0.002, oi_vol))
+            rows.append(row)
             px = o
         rows.reverse()
         return rows

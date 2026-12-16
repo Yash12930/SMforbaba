@@ -3,7 +3,8 @@ import { api, Feed, on } from "./api.js";
 import { px, money, signed, el, expiryLabel, toast, fixed } from "./fmt.js";
 import * as BS from "./bs.js";
 import { fetchChain, getChain } from "./chain.js";
-import { addToBasket } from "./baskets.js";
+import { addToBasket, marginFor, paintMargin } from "./baskets.js";
+import { Chart, PALETTE } from "./charts.js";
 
 const COL_EXPIRY = "#338ced", COL_TARGET = "#e76624", COL_PROFIT = "rgba(31,185,74,.14)", COL_LOSS = "rgba(235,98,99,.14)";
 
@@ -14,6 +15,7 @@ const st = {
   legs: [],           // {id, on, side, kind: CE|PE|FUT, expiry, strike, lots, entry, token, symbol, iv}
   days: 0, ivShift: 0, range: 6,
   curve: null,
+  saved: [], savedId: null,  // saved strategies; the one loaded
 };
 let nextId = 1;
 
@@ -44,6 +46,7 @@ async function setUnderlying(name) {
   st.underlying = name;
   st.chains = new Map();
   st.legs = [];
+  st.savedId = null;
   st.expiry = null;
   document.getElementById("st-underlying").value = name;
   try {
@@ -78,7 +81,7 @@ function makeLeg(chain, side, kind, strike, lots = 1) {
     const f = chain.future;
     if (!f) return null;
     const t = Feed.get(f.token);
-    return { id: nextId++, on: true, side, kind, expiry: chain.expiry, strike: null, lots, entry: t ? t.ltp : f.ltp, token: f.token, symbol: f.symbol, iv: null };
+    return { id: nextId++, on: true, side, kind, expiry: f.expiry || chain.expiry, strike: null, lots, entry: t ? t.ltp : f.ltp, token: f.token, symbol: f.symbol, iv: null };
   }
   const q = legFromChain(chain, kind, strike);
   if (!q) return null;
@@ -115,48 +118,60 @@ function refreshLegQuotes() {
 }
 
 // ---------- maths ----------
+// Options are priced off each expiry's forward (from the chain: put-call parity, else its future), not spot at a fixed
+// rate: forward = spot * e^(carry * T). Black-Scholes on the discounted forward, rate only for discounting.
+function rateOf() { const c = currentChain(); return c && c.rate != null ? c.rate : 0.055; }
+function carryOf(expiry) {
+  const c = st.chains.get(expiry) || currentChain();
+  return c && c.carry != null ? c.carry : rateOf();
+}
+// the spot Black-Scholes is run on: the forward discounted at the rate
+const sEffFactor = (expiry, T, r) => Math.exp((carryOf(expiry) - r) * T);
+
 function legValue(l, S, atMs, ivShift, r) {
-  if (l.kind === "FUT") return S;
   const T = BS.yearsTo(l.expiry, atMs, closeOf());
+  if (l.kind === "FUT") return S * Math.exp(carryOf(l.expiry) * T);
   const iv = Math.max((l.liveIv || l.iv || 0.15) * (1 + ivShift / 100), 0.001);
-  return BS.price(S, l.strike, T, r, iv, l.kind === "CE");
+  return BS.price(S * sEffFactor(l.expiry, T, r), l.strike, T, r, iv, l.kind === "CE");
 }
 
-function pnlAt(S, atMs, ivShift, r) {
+function pnlAt(legs, S, atMs, ivShift, r) {
   let total = 0;
-  for (const l of st.legs) {
-    if (!l.on) continue;
+  for (const l of legs) {
     const qty = l.lots * lotSize() * mult() * (l.side === "BUY" ? 1 : -1);
     total += qty * (legValue(l, S, atMs, ivShift, r) - l.entry);
   }
   return total;
 }
 
-function analyse() {
+// legs: the ticked legs of one strategy. days / ivShift / range: the sliders.
+function analyse(legs = st.legs.filter((l) => l.on), { days = st.days, ivShift = st.ivShift, range = st.range } = {}) {
   const S0 = spot();
-  const legs = st.legs.filter((l) => l.on);
   if (!S0 || !legs.length) return null;
   const c = currentChain();
-  const r = c ? (c.pricing_rate ?? c.rate) : 0.065; // 0 when the underlying is a future (Black-76)
+  const r = rateOf();
   const firstExp = legs.map((l) => l.expiry).sort()[0];
   const expMs = BS.expiryTime(firstExp, closeOf());
   const nowMs = Date.now();
-  const targetMs = Math.min(nowMs + st.days * 86400000, expMs);
+  const targetMs = Math.min(nowMs + days * 86400000, expMs);
 
-  const lo = S0 * (1 - st.range / 100), hi = S0 * (1 + st.range / 100);
+  const lo = S0 * (1 - range / 100), hi = S0 * (1 + range / 100);
   const N = 400, xs = [], yExp = [], yT = [];
   for (let i = 0; i <= N; i++) {
     const S = lo + ((hi - lo) * i) / N;
     xs.push(S);
-    yExp.push(pnlAt(S, expMs, 0, r));
-    yT.push(pnlAt(S, targetMs, st.ivShift, r));
+    yExp.push(pnlAt(legs, S, expMs, 0, r));
+    yT.push(pnlAt(legs, S, targetMs, ivShift, r));
   }
 
-  // max profit / loss on a wide grid; slope at the far right tells if it's unbounded
+  // max profit / loss on a wide grid (plus every strike, where the expiry payoff bends); the slope at the far right
+  // tells if it's unbounded
   const W = [];
   for (let i = 0; i <= 2000; i++) W.push((S0 * 3 * i) / 2000);
-  const wv = W.map((S) => pnlAt(S, expMs, 0, r));
-  const slope = wv[2000] - wv[1999];
+  for (const l of legs) if (l.strike) W.push(l.strike);
+  W.sort((a, b) => a - b);
+  const wv = W.map((S) => pnlAt(legs, S, expMs, 0, r));
+  const slope = wv[W.length - 1] - wv[W.length - 2];
   let maxP = Math.max(...wv), maxL = Math.min(...wv);
   if (slope > 1e-6) maxP = Infinity;
   if (slope < -1e-6) maxL = -Infinity;
@@ -172,7 +187,7 @@ function analyse() {
   let pop = 0;
   for (let i = 1; i < W.length; i++) {
     const mid = (wv[i - 1] + wv[i]) / 2;
-    if (mid > 0) pop += BS.probBetween(S0, W[i - 1], i === W.length - 1 ? Infinity : W[i], T, r, sigma);
+    if (mid > 0) pop += BS.probBetween(S0, W[i - 1], i === W.length - 1 ? Infinity : W[i], T, carryOf(firstExp), sigma);
   }
 
   // net premium and Greeks
@@ -180,12 +195,18 @@ function analyse() {
   const g = { delta: 0, gamma: 0, theta: 0, vega: 0 };
   for (const l of legs) {
     const qty = l.lots * lotSize() * mult() * (l.side === "BUY" ? 1 : -1);
-    if (l.kind === "FUT") { g.delta += qty; continue; }
+    if (l.kind === "FUT") { g.delta += qty * Math.exp(carryOf(l.expiry) * BS.yearsTo(l.expiry, nowMs, closeOf())); continue; }
     premium -= qty * l.entry;
-    const gg = BS.greeks(S0, l.strike, BS.yearsTo(l.expiry, nowMs, closeOf()), r, l.liveIv || l.iv || 0.15, l.kind === "CE");
-    for (const k in g) g[k] += qty * gg[k];
+    const Tl = BS.yearsTo(l.expiry, nowMs, closeOf());
+    const f = sEffFactor(l.expiry, Tl, r), se = S0 * f;
+    const gg = BS.greeks(se, l.strike, Tl, r, l.liveIv || l.iv || 0.15, l.kind === "CE");
+    // per point of spot: the forward moves with spot, and drifts to spot as time passes
+    g.delta += qty * gg.delta * f;
+    g.gamma += qty * gg.gamma * f * f;
+    g.theta += qty * (gg.theta + (gg.delta * se * (r - carryOf(l.expiry))) / 365);
+    g.vega += qty * gg.vega;
   }
-  return { S0, xs, yExp, yT, maxP, maxL, bes, pop, premium, g, firstExp, targetMs, nowPnl: pnlAt(S0, nowMs, 0, r) };
+  return { S0, xs, yExp, yT, maxP, maxL, bes, pop, premium, g, firstExp, targetMs, nowPnl: pnlAt(legs, S0, nowMs, 0, r) };
 }
 
 // ---------- UI ----------
@@ -206,8 +227,19 @@ export async function initStrategy() {
   document.getElementById("st-add-ce").addEventListener("click", () => addAtm("CE"));
   document.getElementById("st-add-pe").addEventListener("click", () => addAtm("PE"));
   document.getElementById("st-add-fut").addEventListener("click", () => addAtm("FUT"));
-  document.getElementById("st-clear").addEventListener("click", () => { st.legs = []; renderAll(); });
+  document.getElementById("st-clear").addEventListener("click", () => { st.legs = []; st.savedId = null; fillSaved(); renderAll(); });
   document.getElementById("st-place").addEventListener("click", placeBasket);
+  document.getElementById("st-product").addEventListener("change", () => refreshMargin());
+  document.getElementById("st-otype").addEventListener("change", () => refreshMargin());
+  document.getElementById("st-save").addEventListener("click", saveStrategy);
+  document.getElementById("st-del").addEventListener("click", deleteStrategy);
+  document.getElementById("st-compare").addEventListener("click", openCompare);
+  document.getElementById("st-positions").addEventListener("click", fromPositions);
+  document.getElementById("st-saved").addEventListener("change", (e) => {
+    const s = st.saved.find((x) => x.id === e.target.value);
+    if (s) loadStrategy(s);
+  });
+  loadSavedList();
   document.getElementById("st-save-basket").addEventListener("click", saveToBasket);
 
   const bind = (id, key, fmt) => {
@@ -280,6 +312,8 @@ async function applyTemplate(name) {
     const strikes = c.rows.map((r) => r.strike);
     const ai = strikes.indexOf(c.atm);
     st.legs = [];
+    st.savedId = null;
+    fillSaved();
     for (const [side, kind, off, lots = 1] of TEMPLATES[name]) {
       const k = strikes[Math.min(Math.max(ai + off, 0), strikes.length - 1)];
       const leg = makeLeg(c, side, kind, k, lots);
@@ -315,11 +349,15 @@ function renderLegs() {
   }
   tbl.replaceChildren(head, ...st.legs.map((l) => {
     const c = st.chains.get(l.expiry);
+    const strikes = c ? c.rows.map((r) => r.strike) : [];
+    if (l.strike != null && !strikes.includes(l.strike)) strikes.push(l.strike), strikes.sort((a, b) => a - b);
     const strikeSel = l.kind === "FUT" ? el("span", { class: "muted" }, "-") :
       el("select", { onchange: (e) => changeStrike(l, Number(e.target.value)) },
-        ...(c ? c.rows.map((r) => el("option", { value: r.strike, selected: r.strike === l.strike }, r.strike)) : []));
-    const expSel = el("select", { onchange: (e) => changeExpiry(l, e.target.value) },
-      ...((c || st.chains.get(st.expiry))?.expiries || [l.expiry]).map((e) => el("option", { value: e, selected: e === l.expiry }, expiryLabel(e))));
+        ...strikes.map((k) => el("option", { value: k, selected: k === l.strike }, k)));
+    const exps = (c || st.chains.get(st.expiry))?.expiries || [l.expiry];
+    const expSel = l.kind === "FUT" ? el("span", { class: "muted" }, expiryLabel(l.expiry)) :
+      el("select", { onchange: (e) => changeExpiry(l, e.target.value) },
+        ...(exps.includes(l.expiry) ? exps : [l.expiry, ...exps]).map((e) => el("option", { value: e, selected: e === l.expiry }, expiryLabel(e))));
     const kindSel = el("select", { onchange: (e) => changeKind(l, e.target.value) }, ...["CE", "PE", "FUT"].map((k) => el("option", { value: k, selected: k === l.kind }, k)));
     const lots = el("input", { class: "lots num", type: "number", min: "1", value: l.lots, oninput: (e) => { l.lots = Math.max(1, Number(e.target.value) || 1); draw(); } });
     const entry = el("input", { class: "n num", type: "number", step: "0.05", value: fixed(l.entry, 2), oninput: (e) => { l.entry = Number(e.target.value) || 0; draw(); } });
@@ -347,6 +385,9 @@ function updateLegLtps() {
 }
 
 async function replaceLeg(l, kind, expiry, strike) {
+  // a future's expiry may have no options: fall back to the selected expiry
+  const exps = currentChain()?.expiries || [];
+  if (kind === "FUT" || !exps.includes(expiry)) expiry = st.expiry;
   try {
     const c = await chainFor(expiry);
     const k = kind === "FUT" ? null : (c.rows.find((r) => r.strike === strike) ? strike : c.atm);
@@ -396,6 +437,7 @@ function renderSummary(a) {
 const PAD = { l: 70, r: 18, t: 16, b: 34 };
 
 function draw(hoverX = null) {
+  refreshMargin();
   const a = analyse();
   st.curve = a;
   renderSummary(a);
@@ -542,4 +584,206 @@ async function placeBasket() {
     if (bad.length) toast(`${bad.length} leg(s) failed: ${bad.map((b) => b.error).join("; ")}`, "err");
     else toast(`Basket placed: ${res.results.length} orders`, "ok");
   } catch (e) { toast(e.message, "err"); }
+}
+
+// ---------- margin (Kite, for the ticked legs as orders) ----------
+let marginTimer = null, marginSeq = 0, marginSig = "";
+function refreshMargin() {
+  const box = document.getElementById("st-margin");
+  const legs = st.legs.filter((l) => l.on);
+  const orders = legs.length ? basketOrders(legs) : [];
+  const sig = JSON.stringify(orders.map((o) => [o.token, o.side, o.qty, o.product, o.order_type, o.price]));
+  if (sig === marginSig) return;
+  marginSig = sig;
+  clearTimeout(marginTimer);
+  if (!orders.length) { box.replaceChildren(); return; }
+  paintMargin(null, box);
+  marginTimer = setTimeout(async () => {
+    const seq = ++marginSeq;
+    const m = await marginFor(orders);
+    if (seq === marginSeq) paintMargin(m, box);
+  }, 700);
+}
+
+// ---------- saved strategies ----------
+async function loadSavedList() {
+  try { st.saved = await api("/api/strategies"); } catch (e) { toast(`Strategies: ${e.message}`, "err"); }
+  fillSaved();
+}
+
+function fillSaved() {
+  const sel = document.getElementById("st-saved");
+  sel.replaceChildren(el("option", { value: "" }, st.saved.length ? "Saved strategies" : "No saved strategies"),
+    ...st.saved.map((s) => el("option", { value: s.id, selected: s.id === st.savedId }, `${s.name} · ${s.underlying}`)));
+}
+
+const specOf = (l) => ({ on: l.on, side: l.side, kind: l.kind, expiry: l.expiry, strike: l.strike, lots: l.lots, entry: l.entry });
+
+async function saveStrategy() {
+  if (!st.legs.length) { toast("No legs to save", "err"); return; }
+  const cur = st.saved.find((s) => s.id === st.savedId && s.underlying === st.underlying);
+  const name = prompt(cur ? "Strategy name (same name overwrites)" : "Strategy name", cur ? cur.name : `${st.underlying} ${st.saved.length + 1}`);
+  if (name == null) return;
+  const body = { name: name.trim(), underlying: st.underlying, legs: st.legs.map(specOf) };
+  try {
+    const s = cur && body.name === cur.name
+      ? await api(`/api/strategies/${cur.id}`, { method: "PUT", body })
+      : await api("/api/strategies", { method: "POST", body });
+    const i = st.saved.findIndex((x) => x.id === s.id);
+    if (i >= 0) st.saved[i] = s; else st.saved.push(s);
+    st.savedId = s.id;
+    fillSaved();
+    toast(`Saved "${s.name}"`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function deleteStrategy() {
+  const id = document.getElementById("st-saved").value;
+  const s = st.saved.find((x) => x.id === id);
+  if (!s) { toast("Pick a saved strategy", "err"); return; }
+  if (!confirm(`Delete "${s.name}"?`)) return;
+  try {
+    await api(`/api/strategies/${id}`, { method: "DELETE" });
+    st.saved = st.saved.filter((x) => x.id !== id);
+    if (st.savedId === id) st.savedId = null;
+    fillSaved();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+// a leg from a saved / position spec {side, kind, expiry, strike, lots, entry, token, symbol, on}; null if not listed
+async function legFromSpec(x) {
+  if (!x.token) return null;
+  const leg = { id: nextId++, on: x.on !== false, side: x.side, kind: x.kind, expiry: x.expiry, strike: x.kind === "FUT" ? null : x.strike,
+    lots: x.lots, entry: x.entry, token: x.token, symbol: x.symbol, iv: null };
+  if (x.kind !== "FUT") {
+    try {
+      const c = await chainFor(x.expiry);
+      const q = legFromChain(c, x.kind, x.strike);
+      leg.iv = q && q.iv ? q.iv / 100 : (c.atm_iv || 15) / 100;
+      if (q) leg.ltp = q.ltp;
+    } catch { leg.iv = 0.15; }
+  }
+  return leg;
+}
+
+async function useLegs(underlying, specs, savedId = null) {
+  if (underlying !== st.underlying) await setUnderlying(underlying);
+  const legs = [];
+  for (const x of specs) { const l = await legFromSpec(x); if (l) legs.push(l); }
+  st.legs = legs;
+  st.savedId = savedId;
+  fillSaved();
+  renderAll();
+  const gone = specs.length - legs.length;
+  if (gone) toast(`${gone} leg(s) skipped: expired or not listed`, "err");
+}
+
+async function loadStrategy(s) {
+  if (st.legs.length && !confirm(`Replace the current legs with "${s.name}"?`)) { fillSaved(); return; }
+  await useLegs(s.underlying, s.legs, s.id);
+}
+
+// ---------- current positions as legs ----------
+async function fromPositions() {
+  let pos;
+  try { pos = (await api("/api/positions")).filter((p) => p.qty); } catch (e) { toast(e.message, "err"); return; }
+  const insts = await Promise.all(pos.map((p) => api(`/api/instrument/${p.token}`).catch(() => null)));
+  const by = new Map();
+  pos.forEach((p, i) => {
+    const inst = insts[i];
+    if (!inst || !["CE", "PE", "FUT"].includes(inst.kind)) return;
+    if (!by.has(inst.name)) by.set(inst.name, []);
+    by.get(inst.name).push({ on: true, side: p.qty > 0 ? "BUY" : "SELL", kind: inst.kind, expiry: inst.expiry,
+      strike: inst.kind === "FUT" ? null : inst.strike, lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)),
+      entry: p.avg_price, token: inst.token, symbol: inst.symbol });
+  });
+  if (!by.size) { toast("No open F&O positions", "err"); return; }
+  const name = by.size === 1 ? [...by.keys()][0]
+    : await pick("Positions of", [...by].map(([n, legs]) => ({ value: n, label: n, note: `${legs.length} leg(s)` })));
+  if (!name) return;
+  if (st.legs.length && !confirm(`Replace the current legs with the ${name} positions?`)) return;
+  await useLegs(name, by.get(name));
+}
+
+// a small dialog listing choices; resolves the value picked or null
+function pick(title, items) {
+  return new Promise((resolve) => {
+    const done = (v) => { bg.remove(); resolve(v); };
+    const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) done(null); } },
+      el("div", { class: "modal" },
+        el("div", { class: "mh", style: "background:var(--panel-3)" }, el("span", { class: "sym" }, title)),
+        el("div", { class: "mb" }, el("div", { class: "bk-pick" }, ...items.map((it) => el("button", { class: "btn", onclick: () => done(it.value) },
+          el("span", {}, it.label), el("span", { class: "muted" }, it.note || ""))))),
+        el("div", { class: "mf" }, el("span", { class: "spacer" }), el("button", { class: "btn", onclick: () => done(null) }, "Cancel"))));
+    document.body.append(bg);
+  });
+}
+
+// ---------- compare ----------
+async function openCompare() {
+  const cands = [];
+  const cur = st.legs.filter((l) => l.on);
+  if (cur.length) cands.push({ id: "", name: "Current", legs: cur });
+  for (const s of st.saved.filter((x) => x.underlying === st.underlying)) {
+    const legs = [];
+    for (const x of s.legs.filter((y) => y.on)) { const l = await legFromSpec(x); if (l) legs.push(l); }
+    if (legs.length) cands.push({ id: s.id, name: s.name, legs });
+  }
+  if (cands.length < 2) { toast(`Nothing to compare: save another ${st.underlying} strategy`, "err"); return; }
+  cands.slice(0, 4).forEach((c, i) => { c.slot = i; });
+
+  const chartBox = el("div", { class: "cmp-chart" });
+  const table = el("table", { class: "grid cmp-table" });
+  const picks = el("div", { class: "an-chips" });
+  const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) bg.remove(); } },
+    el("div", { class: "modal cmp" },
+      el("div", { class: "mh", style: "background:var(--panel-3)" }, el("span", { class: "sym" }, `Compare · ${st.underlying}`),
+        el("span", { class: "muted", style: "font-size:12px" }, "P&L at each strategy's first expiry")),
+      el("div", { class: "mb" }, picks, chartBox, table),
+      el("div", { class: "mf" }, el("span", { class: "spacer" }), el("button", { class: "btn", onclick: () => bg.remove() }, "Close"))));
+  document.body.append(bg);
+  const chart = new Chart(chartBox);
+  const margins = new Map();
+
+  const render = () => {
+    const on = cands.filter((c) => c.slot != null);
+    picks.replaceChildren(...cands.map((c) => el("label", { class: "chip" },
+      el("input", { type: "checkbox", checked: c.slot != null, onchange: (e) => {
+        if (e.target.checked) {
+          const used = cands.filter((x) => x.slot != null).map((x) => x.slot);
+          if (used.length >= 4) { e.target.checked = false; toast("At most 4", "err"); return; }
+          c.slot = [0, 1, 2, 3].find((i) => !used.includes(i));
+        } else c.slot = null;
+        render();
+      } }),
+      c.slot != null ? el("i", { style: `background:${PALETTE[c.slot]}` }) : null, c.name)));
+    const res = on.map((c) => ({ c, a: analyse(c.legs, { days: 0, ivShift: 0 }) })).filter((x) => x.a);
+    chart.set({
+      kind: "line", xName: "Spot", xFmt: (v) => Math.round(v),
+      series: res.map(({ c, a }) => ({ name: c.name, color: PALETTE[c.slot], points: a.xs.map((x, i) => [x, a.yExp[i]]) })),
+      yFmt: (v) => signed(v, 0), yAxisFmt: compactMoney, yZero: true,
+      marks: res.length ? [{ x: res[0].a.S0, label: `Spot ${Math.round(res[0].a.S0)}` }] : [],
+    });
+    const money0 = (v) => (v === Infinity ? "Unlimited" : v === -Infinity ? "Unlimited" : money(v));
+    const lines = [
+      ["Net credit / debit", (a) => `${a.premium >= 0 ? "Credit" : "Debit"} ${money(Math.abs(a.premium))}`],
+      ["Max profit", (a) => money0(a.maxP)],
+      ["Max loss", (a) => money0(a.maxL)],
+      ["Breakeven(s)", (a) => (a.bes.length ? a.bes.map((b) => Math.round(b)).join(" / ") : "None")],
+      ["Prob. of profit", (a) => `${(a.pop * 100).toFixed(1)}%`],
+      ["Delta", (a) => fixed(a.g.delta, 1)],
+      ["Theta / day", (a) => money(a.g.theta)],
+      ["Vega / 1%", (a) => money(a.g.vega)],
+      ["First expiry", (a) => expiryLabel(a.firstExp)],
+      ["Margin", (a, c) => { const m = margins.get(c); return !m ? "…" : m.error ? "-" : money(m.final); }],
+    ];
+    table.replaceChildren(
+      el("tr", {}, el("th", { class: "l" }, ""), ...res.map(({ c }) => el("th", {}, el("i", { class: "sw", style: `background:${PALETTE[c.slot]}` }), c.name))),
+      ...lines.map(([k, f]) => el("tr", {}, el("td", { class: "l muted" }, k), ...res.map(({ c, a }) => el("td", { class: "num" }, f(a, c))))));
+    for (const { c } of res) if (!margins.has(c)) {
+      margins.set(c, null);
+      marginFor(basketOrders(c.legs)).then((m) => { margins.set(c, m); if (document.body.contains(bg)) render(); });
+    }
+  };
+  render();
 }

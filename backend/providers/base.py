@@ -23,6 +23,8 @@ class ProviderError(Exception):
 
 class Provider:
     name = "base"
+    max_subscriptions: Optional[int] = None  # the live feed's token limit, if it has one
+    hist_rate: Optional[float] = None        # historical-API calls a second, if limited
     can_trade = False
 
     def __init__(self, hub: TickHub) -> None:
@@ -83,12 +85,20 @@ class Provider:
     def start_feed(self) -> None:
         raise NotImplementedError
 
-    def subscribe(self, tokens: list[int]) -> None:
+    def subscribe(self, tokens: list[int]) -> list[int]:
+        """Stream these tokens. Returns the ones left out because the feed is at its token limit (quote them by REST)."""
         with self._sub_lock:
-            new = [int(t) for t in tokens if int(t) not in self._subscribed]
+            new = list(dict.fromkeys(int(t) for t in tokens if int(t) not in self._subscribed))
+            over = []
+            if self.max_subscriptions is not None:
+                room = max(self.max_subscriptions - len(self._subscribed), 0)
+                new, over = new[:room], new[room:]
             self._subscribed.update(new)
+        if over:
+            log.warning("%s feed is at its %s-token limit: %d token(s) not streamed", self.name, self.max_subscriptions, len(over))
         if new and self.ready:
             self._do_subscribe(new)
+        return over
 
     def _do_subscribe(self, tokens: list[int]) -> None:
         raise NotImplementedError
@@ -98,7 +108,7 @@ class Provider:
         raise NotImplementedError
 
     def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
-        """Rows of {time (epoch seconds, UTC), open, high, low, close, volume}."""
+        """Rows of {time (epoch seconds, UTC), open, high, low, close, volume} (+ oi for F&O)."""
         raise NotImplementedError
 
     # -- broker -------------------------------------------------------------

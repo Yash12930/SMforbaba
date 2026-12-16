@@ -52,6 +52,7 @@
         <button class="tab" data-view="chain">Option Chain</button>
         <button class="tab" data-view="movers">Movers</button>
         <button class="tab" data-view="strategy">Strategy Builder</button>
+        <button class="tab" data-view="analytics">Analytics</button>
         <button class="tab" data-view="algos">Algos</button>
         <button class="tab" data-view="holdings">Holdings</button>
         <button class="tab" data-view="baskets">Baskets</button>
@@ -82,6 +83,7 @@
           <select class="field" id="oc-strikes" style="width:auto">
             <option value="10">±10 strikes</option><option value="15">±15 strikes</option>
             <option value="20" selected>±20 strikes</option><option value="30">±30 strikes</option>
+            <option value="0">All strikes</option>
           </select>
           <label class="muted"><input type="checkbox" id="oc-greeks" checked> Greeks</label>
           <div class="spacer"></div>
@@ -107,6 +109,14 @@
                 <span class="muted" style="font-size:12px">Lot <b class="num" id="st-lot">-</b></span>
               </div>
               <div class="templates" id="st-templates"></div>
+              <div class="st-saved">
+                <select class="field" id="st-saved" style="width:auto" title="Load a saved strategy"></select>
+                <button class="btn small" id="st-save" title="Save the legs as a strategy">Save</button>
+                <button class="btn small" id="st-del" title="Delete the selected saved strategy">Delete</button>
+                <button class="btn small" id="st-compare" title="Payoffs and figures of saved strategies side by side">Compare</button>
+                <div class="spacer"></div>
+                <button class="btn small" id="st-positions" title="Load open F&amp;O positions as legs, at their average price">From positions</button>
+              </div>
             </div>
             <div class="section" style="padding:0">
               <table class="grid legs" id="st-legs"></table>
@@ -121,6 +131,7 @@
             <div class="section">
               <h3>Summary</h3>
               <div class="summary" id="st-summary"></div>
+              <div class="bk-margin" id="st-margin"></div>
             </div>
             <div class="section">
               <h3>Net Greeks (position)</h3>
@@ -144,6 +155,28 @@
             <div class="legend" id="st-legend"></div>
             <div class="payoff-wrap"><canvas id="payoff"></canvas><div class="tooltip hidden" id="payoff-tip"></div></div>
           </div>
+        </div>
+      </section>
+
+      <!-- analytics -->
+      <section class="view" id="view-analytics">
+        <div class="toolbar">
+          <div class="seg" id="an-mode"><button data-m="oi" class="on">OI</button><button data-m="vol">Volatility</button><button data-m="buildup">Futures buildup</button></div>
+          <span id="an-chain-ctl" style="display:flex; gap:8px">
+            <select class="field" id="an-underlying" style="width:auto"></select>
+            <select class="field" id="an-expiry" style="width:auto"></select>
+            <select class="field" id="an-strikes" style="width:auto" title="Strikes each side of ATM">
+              <option value="10">±10 strikes</option><option value="15" selected>±15 strikes</option>
+              <option value="20">±20 strikes</option><option value="30">±30 strikes</option>
+            </select>
+          </span>
+          <div class="spacer"></div>
+          <span class="muted" id="an-status" style="font-size:12px"></span>
+        </div>
+        <div class="an-body">
+          <div id="an-oi"></div>
+          <div id="an-vol" class="hidden"></div>
+          <div id="an-buildup" class="hidden"></div>
         </div>
       </section>
 

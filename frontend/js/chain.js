@@ -76,14 +76,23 @@ async function load(force) {
   } finally { if (seq === state.seq) state.busy = false; }
 }
 
-function stat(k, v, c = "") {
-  return el("div", { class: "stat" }, el("div", { class: "k" }, k), el("div", { class: `v num ${c}` }, v));
+// IV and Greeks are priced off this forward
+const FWD_SRC = {
+  synthetic: "Put-call parity at the strikes nearest the forward. IV and Greeks are priced off it.",
+  future: "This expiry's future. IV and Greeks are priced off it.",
+  spot: "Spot grown at the rate (no quotes for parity or a future). IV and Greeks are priced off it.",
+};
+
+function stat(k, v, c = "", title = "") {
+  return el("div", { class: "stat", title }, el("div", { class: "k" }, k), el("div", { class: `v num ${c}` }, v));
 }
 
 function render(d) {
   document.getElementById("oc-stats").replaceChildren(
     ...(d.underlying_is_future ? [stat("Underlying future", px(d.spot))] : [stat("Spot", px(d.spot)),
-      stat("Future", d.future && d.future.ltp ? px(d.future.ltp) : "-")]),
+      stat("Future", d.future && d.future.ltp ? px(d.future.ltp) : "-"),
+      stat("Forward", d.forward ? px(d.forward) : "-", "",
+        `${FWD_SRC[d.forward_source] || ""}\nRate ${(d.rate * 100).toFixed(2)}%: ${d.rate_source || ""}`)]),
     stat("ATM", d.atm),
     stat("ATM IV", d.atm_iv ? `${d.atm_iv.toFixed(2)}%` : "-"),
     stat("PCR (OI)", d.pcr ?? "-", d.pcr == null ? "" : d.pcr >= 1 ? "up" : "down"),
