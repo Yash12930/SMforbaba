@@ -37,6 +37,15 @@ export async function initAlgos() {
   const drawSound = () => { snd.textContent = soundOn() ? "🔔 Sound on" : "🔕 Sound off"; snd.classList.toggle("off", !soundOn()); };
   snd.addEventListener("click", () => { setSoundOn(!soundOn()); drawSound(); if (soundOn()) play("condition", true); });
   drawSound();
+  // the algo list: a column on the left (side) or a row of tabs above the editor (top); remembered
+  const layout = document.getElementById("al-layout");
+  const setLayout = (l) => {
+    localStorage.setItem("al-layout", l);
+    document.querySelector(".algo-split").classList.toggle("top", l === "top");
+    layout.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.l === l));
+  };
+  layout.addEventListener("click", (e) => { if (e.target.dataset.l) setLayout(e.target.dataset.l); });
+  setLayout(localStorage.getItem("al-layout") === "top" ? "top" : "side");
   try { A.list = await api("/api/algos"); } catch (e) { toast(`Algos: ${e.message}`, "err"); }
   renderList();
   if (A.list.length) select(A.list[0].id); else renderEmpty();

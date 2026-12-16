@@ -251,6 +251,13 @@ table.grid td.l, table.grid th.l { text-align: left; }
 .st.stopped { color: var(--down); border-color: #55262a; }
 .st.done { color: var(--muted); }
 .algo-detail { overflow-y: auto; min-width: 0; }
+/* list on top: one row of algo tabs above the editor */
+.algo-split.top { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+.algo-split.top > .splitter { display: none; }
+.algo-split.top .algo-list { display: flex; overflow-x: auto; overflow-y: hidden; border-bottom: 1px solid var(--border); scrollbar-width: thin; }
+.algo-split.top .algo-card { flex: 0 0 220px; border-bottom: 0; border-right: 1px solid var(--border); padding: 8px 12px; }
+.algo-split.top .algo-card.sel { box-shadow: inset 0 -2px 0 var(--accent); }
+.algo-split.top .algo-list > .empty { padding: 10px 14px; }
 .ad-head { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 3; flex-wrap: wrap; }
 .ad-head input.nm { font-size: 15px; font-weight: 600; background: transparent; border: 1px solid transparent; border-radius: 3px; padding: 3px 6px; min-width: 220px; outline: none; }
 .ad-head input.nm:hover, .ad-head input.nm:focus { border-color: var(--border); background: var(--panel-2); }
