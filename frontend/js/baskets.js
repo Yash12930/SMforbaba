@@ -38,7 +38,7 @@ function chooseBasket(title) {
     if (!B.loaded) await loadBaskets();
     const last = localStorage.getItem("bk-last");
     const list = [...B.list].sort((a, b) => (b.id === last) - (a.id === last));
-    const name = el("input", { class: "field", placeholder: "New basket name", value: B.list.length ? "" : "Basket 1" });
+    const name = el("input", { class: "field", placeholder: "New basket name", value: `Basket ${B.list.length + 1}` });
     const done = (v) => { bg.remove(); resolve(v); };
     const create = () => done({ name: name.value.trim() || `Basket ${B.list.length + 1}` });
     name.addEventListener("keydown", (e) => { if (e.key === "Enter") create(); });
@@ -46,12 +46,13 @@ function chooseBasket(title) {
       el("div", { class: "modal" },
         el("div", { class: "mh", style: "background:var(--panel-3)" }, el("span", { class: "sym" }, title)),
         el("div", { class: "mb" },
-          list.length ? el("div", { class: "bk-pick" }, ...list.map((b) => el("button", { class: `btn ${b.id === last ? "primary" : ""}`, onclick: () => done({ id: b.id }) },
-            el("span", {}, b.name), el("span", { class: "muted" }, `${b.items.length} order(s)`)))) : null,
-          el("div", { style: "display:flex; gap:8px" }, name, el("button", { class: "btn", onclick: create }, "New basket"))),
+          el("div", { style: "display:flex; gap:8px" }, name, el("button", { class: "btn primary", onclick: create }, "New basket")),
+          list.length ? el("div", { class: "muted", style: "font-size:11px" }, "or add to") : null,
+          list.length ? el("div", { class: "bk-pick" }, ...list.map((b) => el("button", { class: "btn", onclick: () => done({ id: b.id }) },
+            el("span", {}, b.name), el("span", { class: "muted" }, `${b.items.length} order(s)`)))) : null),
         el("div", { class: "mf" }, el("span", { class: "spacer" }), el("button", { class: "btn", onclick: () => done(null) }, "Cancel"))));
     document.body.append(bg);
-    if (!list.length) name.focus();
+    name.focus(); name.select();
   });
 }
 

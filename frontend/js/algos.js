@@ -372,7 +372,7 @@ function secLegs(f, a) {
     el("button", { class: "btn small", onclick: () => openPicker("positions") }, "+ From my positions"),
     el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument"),
     el("span", { class: "spacer" }),
-    f.mode === "enter" && f.legs.length ? el("button", { class: "btn small", title: "The legs' orders, as a basket", onclick: () => legsToBasket(f) }, "Save to basket") : null) : null;
+    f.legs.length ? el("button", { class: "btn small", title: "Every leg as written, as orders in a basket", onclick: () => legsToBasket(f) }, "Save to basket") : null) : null;
   const sec = el("div", { class: "ad-sec" },
     el("h3", {}, "Legs", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.legs.length ? `${f.legs.length} leg(s)` : "")),
     grouped && editable ? el("div", { class: "help" }, "Each added batch goes to the next group: A, then B.") : null,
@@ -386,16 +386,10 @@ function secLegs(f, a) {
 
 const basketName = (id) => getBaskets().find((b) => b.id === id)?.name || "?";
 
-// the orders this algo would send at entry, saved as a basket (unchanged held legs send nothing, so they're left out)
+// every leg as written (side, lots), held or not, as market orders in a basket
 async function legsToBasket(f) {
-  const items = [];
-  for (const l of f.legs) {
-    const q = l.held ? heldPlan(l)?.order ?? (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1) : (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1);
-    if (!q) continue;
-    items.push({ token: Number(l.token), side: q > 0 ? "BUY" : "SELL", qty: Math.abs(q), product: f.product, order_type: "MARKET" });
-  }
-  const skipped = f.legs.length - items.length;
-  if (await addToBasket(items, `${items.length} leg order(s)`) && skipped) toast(`${skipped} unchanged held leg(s) left out: they send no order`, "ok");
+  const items = f.legs.map((l) => ({ token: Number(l.token), side: l.side, qty: l.lots * (l.lot_size || 1), product: f.product, order_type: "MARKET" }));
+  await addToBasket(items, `${items.length} leg(s)`);
 }
 
 function openPicker(kind) {

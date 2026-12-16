@@ -126,6 +126,10 @@ function rowButtons(token, { product, algo } = {}) {
     el("button", { class: "act s", title: "Sell", onclick: withInst(token, (i) => openTicket(i, "SELL", opts)) }, "S"),
   ];
 }
+export const basketButton = (onclick) => el("button", { class: "act w", title: "Add to basket", onclick: (e) => { e.stopPropagation(); onclick(e); } }, "Basket");
+// one order for a basket: 1 lot (1 share) unless given; product by exchange
+export const basketItem = (i, side = "BUY", qty = 0, extra = {}) => ({ token: i.token, side, qty: qty || i.lot_size || 1,
+  product: ["NSE", "BSE"].includes(i.exchange) ? "CNC" : "NRML", order_type: "MARKET", ...extra });
 export const algoButton = (onclick) => el("button", { class: "act w", title: "Add to algo", onclick: (e) => { e.stopPropagation(); onclick(e); } }, "Algo");
 
 function sideRow(token, label, sub, a, b, actions) {
@@ -163,6 +167,8 @@ function paintOrders() {
       ...(tok ? rowButtons(tok, { product: o.product }) : []),
       open(o) ? el("button", { class: "act w", title: "Cancel order", onclick: (e) => { e.stopPropagation(); cancel(o.id); } }, "Cancel") : null,
       tok ? algoButton(withInst(tok, (i) => addToAlgo(i, { side: o.side, qty: o.qty }))) : null,
+      tok ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, o.side, o.qty, { product: o.product, order_type: o.order_type,
+        price: o.price || 0, trigger_price: o.trigger_price || 0 })], `${o.side} ${o.symbol}`))) : null,
     ]);
   }));
 }
@@ -195,6 +201,8 @@ function paintPositions() {
       ...(tok ? rowButtons(tok, { product: p.product }) : []),
       p.qty ? el("button", { class: "act w", title: "Exit at market", onclick: (e) => { e.stopPropagation(); exit(p); } }, "Exit") : null,
       tok && p.qty ? algoButton(withInst(tok, (i) => addToAlgo(i, { held: true, qty: p.qty, avg_price: p.avg_price }))) : null,
+      tok && p.qty ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, p.qty > 0 ? "BUY" : "SELL", Math.abs(p.qty), { product: p.product })],
+        `${p.qty > 0 ? "BUY" : "SELL"} ${int(Math.abs(p.qty))} ${p.symbol}`))) : null,
     ]);
   }));
   Feed.subscribe(toks);
