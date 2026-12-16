@@ -29,6 +29,9 @@ export async function initAlgos() {
     if (ev.type === "algos") { A.list = ev.algos; renderList(); patchLive(); }
     else if (ev.type === "algo_log") notify(ev);
   });
+  Feed.onTicks((batch) => {
+    if (A.form && batch.some((t) => A.form.legs.some((l) => Number(l.token) === t.token))) paintDraftLegs();
+  });
   const snd = document.getElementById("al-sound");
   const drawSound = () => { snd.textContent = soundOn() ? "🔔 Sound on" : "🔕 Sound off"; snd.classList.toggle("off", !soundOn()); };
   snd.addEventListener("click", () => { setSoundOn(!soundOn()); drawSound(); if (soundOn()) play("condition", true); });
@@ -95,7 +98,7 @@ function entryText(e) {
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
-    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, group: l.group || "A" })),
+    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, group: l.group || "A", multiplier: l.multiplier || 1 })),
     entry: { ...a.entry }, exits: JSON.parse(JSON.stringify(a.exits)),
   };
 }
@@ -210,6 +213,11 @@ function renderDetail() {
   parts.push(secExits(f));
   if (a) parts.push(el("div", { class: "ad-sec" }, el("h3", {}, "Activity"), el("div", { class: "alog", id: "al-log" })));
   box.replaceChildren(...parts);
+  if (f.legs.length) {
+    Feed.subscribe(f.legs.map((l) => Number(l.token)));
+    if (f.mode === "monitor") loadPositionAverages();
+  }
+  paintDraftLegs();
   patchLive();
 }
 
@@ -242,9 +250,9 @@ function secLegs(f, a) {
   const rows = f.legs.map((l, i) => {
     const lv = live.get(l.token) || {};
     const side = editable
-      ? el("select", { onchange: (e) => { l.side = e.target.value; touch(); } }, ...["BUY", "SELL"].map((s) => el("option", { selected: s === l.side }, s)))
+      ? el("select", { onchange: (e) => { l.side = e.target.value; touch(); paintDraftLegs(); } }, ...["BUY", "SELL"].map((s) => el("option", { selected: s === l.side }, s)))
       : el("span", { class: `side-${l.side}` }, l.side);
-    const lots = editable ? el("input", { type: "number", min: "1", value: l.lots, oninput: (e) => { l.lots = Math.max(1, Number(e.target.value) || 1); touch(); row.querySelector(".q").textContent = int(l.lots * (l.lot_size || 1)); } }) : String(l.lots);
+    const lots = editable ? el("input", { type: "number", min: "1", value: l.lots, oninput: (e) => { l.lots = Math.max(1, Number(e.target.value) || 1); touch(); row.querySelector(".q").textContent = int(l.lots * (l.lot_size || 1)); paintDraftLegs(); } }) : String(l.lots);
     const group = editable
       ? el("select", { class: `grp g${l.group || "A"}`, onchange: (e) => { l.group = e.target.value; e.target.className = `grp g${l.group}`; touch(); } },
         ...["A", "B"].map((g) => el("option", { selected: g === (l.group || "A") }, g)))
@@ -301,10 +309,11 @@ function positionsPicker(f) {
     const picked = [...list.querySelectorAll("input:checked")].map((c) => rows[Number(c.dataset.i)]);
     if (!picked.length) { toast("Tick the positions to add", "err"); return; }
     for (const p of picked) {
+      (A.posAvg ||= new Map()).set(Number(p.token), Number(p.avg_price));
       try {
         const inst = await api(`/api/instrument/${p.token}`);
         f.legs.push({ token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
-          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange, group: A.batchGroup || "A" });
+          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange, group: A.batchGroup || "A", multiplier: inst.multiplier || 1 });
       } catch (e) { toast(`${p.symbol}: ${e.message}`, "err"); }
     }
     A.picker = null; touch(); renderDetail();
@@ -333,7 +342,7 @@ function searchPicker(f) {
   q.addEventListener("input", run);
   if (q.value) run();
   function add(i, side) {
-    f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, group: A.batchGroup || "A" });
+    f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, group: A.batchGroup || "A", multiplier: i.multiplier || 1 });
     touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
   }
   setTimeout(() => q.focus(), 0);
@@ -509,7 +518,7 @@ function patchLive() {
   const legs = document.getElementById("al-legs");
   if (legs) for (const l of a.legs) {
     const tr = legs.querySelector(`tr[data-token="${l.token}"]`);
-    if (!tr) continue;
+    if (!tr || l.status === "pending") continue;  // not started: paintDraftLegs shows live prices
     tr.querySelector('[data-c="entry"]').textContent = l.entry_price != null ? px(l.entry_price) : "-";
     tr.querySelector('[data-c="ltp"]').textContent = px(l.status === "closed" ? l.exit_price : l.ltp);
     const p = tr.querySelector('[data-c="pnl"]');
@@ -522,6 +531,42 @@ function patchLive() {
   const log = document.getElementById("al-log");
   if (log) log.replaceChildren(...(a.log.length ? a.log.map((e) => el("div", { class: `e ${e.level}` }, el("span", { class: "muted" }, e.time), el("span", {}, e.msg)))
     : [el("div", { class: "muted" }, "Nothing yet")]));
+}
+
+// Legs that aren't running yet (just added, unsaved, or a saved draft) still show live numbers:
+// LTP from the browser's own price feed; for "Monitor positions" also the entry (your position's average
+// price) and P&L. Enter / watch-only legs get their entry price when they fill / when you press Start.
+async function loadPositionAverages() {
+  if (A.posAt && Date.now() - A.posAt < 15000) return;
+  A.posAt = Date.now();
+  try {
+    const pos = await api("/api/positions");
+    A.posAvg = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), Number(p.avg_price)]));
+  } catch { A.posAvg = A.posAvg || new Map(); }
+  paintDraftLegs();
+}
+
+function paintDraftLegs() {
+  const f = A.form, box = document.getElementById("al-legs");
+  if (!f || !box) return;
+  const a = current();
+  const server = new Map((a && A.form.id === a.id ? a.legs : []).map((l) => [l.token, l]));
+  for (const l of f.legs) {
+    const sv = server.get(l.token);
+    if (sv && sv.status !== "pending") continue;  // running: the server's numbers win (patchLive)
+    const tr = box.querySelector(`tr[data-token="${l.token}"]`);
+    if (!tr) continue;
+    const ltp = Feed.get(l.token)?.ltp;
+    const entry = f.mode === "monitor" && A.posAvg ? A.posAvg.get(Number(l.token)) : undefined;
+    const qty = (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1);
+    const pnl = entry != null && ltp != null ? (ltp - entry) * qty * (l.multiplier || 1) : null;
+    tr.querySelector('[data-c="entry"]').textContent = entry != null ? px(entry) : "-";
+    tr.querySelector('[data-c="entry"]').title = entry != null ? "Your position's average price" : f.mode === "monitor" ? "" : "Set when the algo enters (or, for watch-only, when you press Start)";
+    tr.querySelector('[data-c="ltp"]').textContent = ltp != null ? px(ltp) : "-";
+    const p = tr.querySelector('[data-c="pnl"]');
+    p.textContent = pnl != null ? signed(pnl, 0) : "-";
+    p.className = `num ${cls(pnl)}`;
+  }
 }
 
 function paintLive(box, a) {

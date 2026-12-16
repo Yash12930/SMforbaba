@@ -1,7 +1,7 @@
 // Holdings: delivery (demat) stocks with live value and P&L. Read-only in paper mode.
 import { api, Feed } from "./api.js";
 import { px, int, cls, signed, el, toast } from "./fmt.js";
-import { openTicket } from "./orders.js";
+import { tradeButtons } from "./orders.js";
 
 let rows = [];
 let cells = new Map();
@@ -51,7 +51,7 @@ export async function refreshHoldings() {
       el("td", { class: "num", title: h.t1_qty ? `${h.t1_qty} still in T1 settlement` : "" }, int(h.qty), h.t1_qty ? el("span", { class: "muted", style: "font-size:11px" }, ` (T1 ${int(h.t1_qty)})`) : null),
       el("td", { class: "num" }, px(h.avg_price)),
       c.ltp, el("td", { class: "num" }, px(h.invested)), c.current, c.pnl, c.pnl_pct, c.day_pct,
-      el("td", {}, res.can_sell && h.token ? el("button", { class: "btn small", onclick: () => sell(h) }, "Sell") : null));
+      el("td", { class: "row-acts" }, ...(h.token ? tradeButtons(h.token, { product: "CNC" }) : [])));
   }));
   Feed.subscribe([...cells.keys()]);
   paintSummary();
@@ -83,10 +83,6 @@ function paintSummary() {
     stat("Total P&L", signed(cur - inv), cls(cur - inv), pctText(inv ? ((cur - inv) / inv) * 100 : null)),
     stat("Day's P&L", signed(day), cls(day), pctText(prev ? (day / prev) * 100 : null)),
     stat("Stocks", String(rows.length)));
-}
-
-async function sell(h) {
-  try { openTicket(await api(`/api/instrument/${h.token}`), "SELL", { lots: h.qty }); } catch (e) { toast(e.message, "err"); }
 }
 
 export function initHoldings() {

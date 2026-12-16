@@ -32,7 +32,7 @@ export function openTicket(inst, side = "BUY", opts = {}) {
   const sideBtn = el("button", { class: "btn small", style: "background:rgba(0,0,0,.25);border-color:transparent;color:#fff" });
   const lots = el("input", { class: "field num", type: "number", min: "1", step: "1", value: opts.lots || 1 });
   const otype = el("select", { class: "field" }, ...["MARKET", "LIMIT", "SL", "SL-M"].map((o) => el("option", { value: o }, o)));
-  const product = el("select", { class: "field" }, ...(isFO ? ["NRML", "MIS"] : ["CNC", "MIS"]).map((o) => el("option", { value: o }, o)));
+  const product = el("select", { class: "field" }, ...(isFO ? ["NRML", "MIS"] : ["CNC", "MIS"]).map((o) => el("option", { value: o, selected: o === opts.product }, o)));
   const price = el("input", { class: "field num", type: "number", step: inst.tick_size, value: opts.price || "" });
   const trig = el("input", { class: "field num", type: "number", step: inst.tick_size });
   const quote = el("div", { class: "quote num" });
@@ -145,10 +145,22 @@ export async function refreshPositions() {
       el("td", { class: "l" }, p.symbol), el("td", { class: "l" }, p.product),
       el("td", { class: `num ${cls(p.qty)}` }, int(p.qty)), el("td", { class: "num" }, px(p.avg_price)),
       ltp, pnl,
-      el("td", {}, p.qty ? el("button", { class: "btn small", onclick: () => exit(p) }, "Exit") : null));
+      el("td", { class: "row-acts" }, ...(p.token ? tradeButtons(p.token, { product: p.product }) : []),
+        p.qty ? el("button", { class: "btn small", onclick: () => exit(p) }, "Exit") : null));
   }));
   Feed.subscribe(toks);
   paintTotal();
+}
+
+// B / S buttons that appear when the mouse is over a row (positions, holdings): open the order ticket
+// for that instrument, 1 lot (or 1 share) by default.
+export function tradeButtons(token, opts = {}) {
+  const open = async (side) => {
+    try { openTicket(await api(`/api/instrument/${token}`), side, opts); } catch (e) { toast(e.message, "err"); }
+  };
+  return [el("span", { class: "hover-acts" },
+    el("button", { class: "act b", title: "Buy", onclick: () => open("BUY") }, "B"),
+    el("button", { class: "act s", title: "Sell", onclick: () => open("SELL") }, "S"))];
 }
 
 function paintTotal() {
