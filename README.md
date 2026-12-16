@@ -95,7 +95,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
      The Status column shows the plan for each leg before you start, and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
    - **Watch only (no orders)**: add any instruments or groups with **+ Add instrument**, including ones you don't hold. P&L counts from the prices when you press Start. When a rule is met you get an alert (a message that stays on screen, a beep, and a desktop notification if the tab is in the background) and the legs are marked closed at their last price. Nothing is ever sent to the broker.
 
-   In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then the nearest expiry's options closest to the money. Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`), or type the trading symbol for another expiry (`NIFTY26D22`).
+   In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then options closest to the money for the expiry picked in the dropdown (nearest by default). Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`). An expiry can also be typed, here and in the sidebar search: `JAN`, `5 JAN`, `05JAN`.
 2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. A Qty that isn't a whole number of lots turns red.
 3. Tick the **exit rules** you want. When any ticked rule is met, every open leg is squared off at market. For **Enter new trades** they are optional: with none ticked, the algo stops once its orders fill and leaves all your positions alone (legs show *left open*).
 

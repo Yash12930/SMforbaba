@@ -176,9 +176,14 @@ def kite_callback(request: Request):
 
 # -- instruments & quotes -----------------------------------------------------
 @app.get("/api/search")
-def search(q: str, limit: int = 30, options: bool = False):
-    """options=true also lists options for a bare name (NIFTY), nearest expiry and closest to the money first."""
+def search(q: str, limit: int = 30, options: bool = False, expiry: Optional[str] = None):
+    """options=true also lists options for a bare name (NIFTY), nearest expiry and closest to the money first.
+    expiry=YYYY-MM-DD keeps only contracts expiring that day."""
     _require_ready()
+    try:
+        exp = date.fromisoformat(expiry) if expiry else None
+    except ValueError:
+        raise HTTPException(400, "expiry must be YYYY-MM-DD")
     store = data.instruments
 
     def ref(name: str) -> Optional[float]:
@@ -188,7 +193,7 @@ def search(q: str, limit: int = 30, options: bool = False):
         _ensure_quotes([und.token])  # a name nobody has looked at yet has no live price
         return hub.ltp(und.token)
 
-    return [i.to_dict() for i in store.search(q, min(limit, 100), options=options, ref=ref)]
+    return [i.to_dict() for i in store.search(q, min(limit, 100), options=options, ref=ref, expiry=exp)]
 
 
 @app.get("/api/instrument/{token}")

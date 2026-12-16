@@ -59,6 +59,30 @@ def canonical_index_name(raw: str) -> str:
     return INDEX_ALIASES.get(compact, compact)
 
 
+
+MONTHS = {m: n for n, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1)}
+
+
+def _expiry_terms(terms: list[str]) -> tuple[list[str], Optional[int], Optional[int]]:
+    """Pick a typed expiry out of the search terms: JAN, 5 JAN, JAN 5, 05JAN, JAN05. Returns the other terms,
+    the month and the day (None when not typed). A number is a day only next to a month name."""
+    used, month, day = set(), None, None
+    for i, t in enumerate(terms):
+        m = re.fullmatch(r"(\d{1,2})?([A-Z]{3})(\d{1,2})?", t)
+        if not m or m.group(2) not in MONTHS or (m.group(1) and m.group(3)) or month:
+            continue
+        month, used = MONTHS[m.group(2)], used | {i}
+        d = m.group(1) or m.group(3)
+        if not d:
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(terms) and j not in used and re.fullmatch(r"\d{1,2}", terms[j]):
+                    d = terms[j]
+                    used.add(j)
+                    break
+        if d and 1 <= int(d) <= 31:
+            day = int(d)
+    return [t for i, t in enumerate(terms) if i not in used], month, day
+
 class InstrumentStore:
     def __init__(self) -> None:
         self.clear()
@@ -212,20 +236,26 @@ class InstrumentStore:
         return None
 
     def search(self, q: str, limit: int = 30, options: bool = False,
-               ref: Optional[Callable[[str], Optional[float]]] = None) -> list[Instrument]:
-        """Instruments matching q ("NIFTY", "NIFTY 26000 CE", "RELIANCE FUT", "NIFTY26D16...").
+               ref: Optional[Callable[[str], Optional[float]]] = None, expiry: Optional[date] = None) -> list[Instrument]:
+        """Instruments matching q ("NIFTY", "NIFTY 26000 CE", "RELIANCE FUT", "NIFTY26D16...", "SENSEX 5 JAN").
 
-        Options normally show up only once a strike or CE/PE is typed. With options=True they also show for a
-        bare name, after everything else. ref(name) gives the underlying's price, so options closest to the money
-        come first; nearest expiry first either way.
+        Options normally show up only once a strike, CE/PE or an expiry is typed. With options=True they also show
+        for a bare name, after everything else. ref(name) gives the underlying's price, so options closest to the
+        money come first; nearest expiry first either way. An expiry (the argument, or typed: JAN, 5 JAN, 05JAN,
+        JAN5, 2026-01-05) keeps only contracts expiring then.
         """
         q = q.strip().upper()
         if not q:
             return []
         terms = q.split()
         head = terms[0]
-        nums = [float(t) for t in terms[1:] if re.fullmatch(r"\d+(\.\d+)?", t)]
-        kinds = {t for t in terms[1:] if t in ("CE", "PE", "FUT", "EQ", "IDX")}
+        rest, exp_m, exp_d = _expiry_terms(terms[1:])
+        nums = [float(t) for t in rest if re.fullmatch(r"\d+(\.\d+)?", t)]
+        kinds = {t for t in rest if t in ("CE", "PE", "FUT", "EQ", "IDX")}
+        for t in rest:
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", t):
+                expiry = date.fromisoformat(t)
+        dated = bool(expiry or exp_m)
         rank_kind = {"IDX": 0, "EQ": 1, "FUT": 2, "CE": 3, "PE": 3}
         rank_exch = {"INDEX": 0, "NSE": 0, "NFO": 0, "MCX": 0, "BSE": 1, "BFO": 1}
         refs: dict[str, Optional[float]] = {}
@@ -244,9 +274,12 @@ class InstrumentStore:
                 continue
             if nums and (inst.strike is None or inst.strike not in nums):
                 continue
+            if dated and (not inst.expiry or (expiry and inst.expiry != expiry) or (exp_m and inst.expiry.month != exp_m)
+                          or (exp_d and inst.expiry.day != exp_d)):
+                continue
             is_opt = inst.kind in ("CE", "PE")
-            # thousands of options per name: shown when asked for (strike, CE/PE, trading symbol, options=True)
-            implicit = is_opt and not (nums or kinds) and len(head) <= len(name)
+            # thousands of options per name: shown when asked for (strike, CE/PE, expiry, trading symbol, options=True)
+            implicit = is_opt and not (nums or kinds or dated) and len(head) <= len(name)
             if implicit and not options:
                 continue
             order = inst.strike or 0

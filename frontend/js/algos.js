@@ -1,6 +1,6 @@
 // Algos: build groups of legs with entry / exit rules; the server monitors and acts on them.
 import { api, Feed } from "./api.js";
-import { px, int, cls, signed, el, toast, instLabel } from "./fmt.js";
+import { px, int, cls, signed, el, toast, instLabel, expiryLabel } from "./fmt.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
 
@@ -381,7 +381,7 @@ function secLegs(f, a) {
 
 function openPicker(kind) {
   A.picker = A.picker === kind ? null : kind;
-  A.searchQ = "";
+  A.searchQ = ""; A.searchExp = "";
   // with the group rule on, the first batch of legs is group A and every later batch group B
   const f = A.form;
   A.batchGroup = f && (f.exits.compare.on || pnlEntryGroup(f)) && f.legs.some((l) => (l.group || "A") === "A") ? "B" : "A";
@@ -423,15 +423,31 @@ function positionsPicker(f) {
 
 function searchPicker(f) {
   const out = el("div", { class: "pl" });
-  const q = el("input", { type: "text", class: "in", placeholder: "NIFTY 26000 CE · NIFTY FUT · RELIANCE", style: "flex:1", value: A.searchQ || "" });
-  let t = null;
+  const q = el("input", { type: "text", class: "in", placeholder: "NIFTY 26000 CE · SENSEX 5 JAN · RELIANCE", style: "flex:1", value: A.searchQ || "" });
+  // the typed name's expiries; picking one lists that expiry's contracts (default: nearest first)
+  const exp = el("select", { class: "in", style: "width:auto", title: "Expiry", onchange: () => { A.searchExp = exp.value; run(); } },
+    el("option", { value: "" }, "Nearest expiry"));
+  let t = null, expFor = null;
+  const loadExpiries = async (name) => {
+    if (name === expFor) return;
+    expFor = name;
+    let list = [];
+    try { if (name) list = await api(`/api/expiries?underlying=${encodeURIComponent(name)}`); } catch { /* not an F&O name */ }
+    if (expFor !== name) return;
+    if (!list.includes(A.searchExp)) A.searchExp = "";
+    exp.replaceChildren(el("option", { value: "" }, list.length ? "Nearest expiry" : "No expiries"),
+      ...list.map((d) => el("option", { value: d, selected: d === A.searchExp }, expiryLabel(d))));
+    exp.disabled = !list.length;
+  };
   const run = () => {
     A.searchQ = q.value;
     clearTimeout(t);
     t = setTimeout(async () => {
-      if (!q.value.trim()) { out.replaceChildren(); return; }
+      if (!q.value.trim()) { out.replaceChildren(); loadExpiries(""); return; }
+      await loadExpiries(q.value.trim().split(/\s+/)[0].toUpperCase());
       try {
-        const res = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=60&options=true`)).filter((i) => f.mode === "watch" || i.tradable);
+        const e = A.searchExp ? `&expiry=${A.searchExp}` : "";
+        const res = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=60&options=true${e}`)).filter((i) => f.mode === "watch" || i.tradable);
         out.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "pr", style: "grid-template-columns:1fr auto auto" },
           el("span", {}, instLabel(i)),
           el("button", { class: "act b", title: "Add as BUY", onclick: () => add(i, "BUY") }, "B"),
@@ -446,8 +462,8 @@ function searchPicker(f) {
     touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
   }
   setTimeout(() => q.focus(), 0);
-  return el("div", { class: "picker" }, el("div", { class: "ph" }, q, el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")),
-    el("div", { class: "help", style: "margin:6px 10px 0" }, "Name: futures, then nearest-expiry options near the money. Add strike / CE / PE to narrow; trading symbol for other expiries."),
+  return el("div", { class: "picker" }, el("div", { class: "ph" }, q, exp, el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")),
+    el("div", { class: "help", style: "margin:6px 10px 0" }, "Name: futures, then options near the money for the chosen expiry. Add strike / CE / PE to narrow, or type the expiry (5 JAN)."),
     out);
 }
 
