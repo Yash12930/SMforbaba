@@ -28,12 +28,22 @@ ExprError = SheetError
 class Ctx:
     """What a function sees: data access plus a scratch dict tied to its call site."""
 
-    __slots__ = ("ev", "store", "state")
+    __slots__ = ("ev", "store", "state", "owner")
 
-    def __init__(self, ev: "Evaluator", state: dict) -> None:
+    def __init__(self, ev: "Evaluator", state: dict, owner: str = "") -> None:
         self.ev = ev
         self.store = ev.data.instruments
         self.state = state
+        self.owner = owner
+
+    def algo(self, key: str) -> float:
+        """A value of the algo whose rule this is (ALGOPNL / ALGOPEAK); the algo engine fills them in."""
+        v = self.ev.algo_vars.get(self.owner.split(":")[0])
+        if v is None:
+            raise SheetError("#N/A", "only in an algo's rules")
+        if v.get(key) is None:
+            raise SheetError(LOADING, "waiting for prices")
+        return float(v[key])
 
     def inst(self, v: Any) -> Instrument:
         return self.ev.resolve(v)
@@ -66,6 +76,7 @@ class Evaluator:
         self._last_rest = 0.0
         self._positions: list[dict] = []
         self._positions_at = 0.0
+        self.algo_vars: dict[str, dict] = {}  # algo id -> {"pnl", "peak"} for ALGOPNL() / ALGOPEAK()
 
     @property
     def data(self):
@@ -249,7 +260,7 @@ class Evaluator:
             vals = [self._eval(a, owner) for a in args]
             state = self.state.setdefault((owner, site), {})
             try:
-                return spec["f"](Ctx(self, state), vals)
+                return spec["f"](Ctx(self, state, owner), vals)
             except SheetError:
                 raise
             except (ValueError, TypeError, ZeroDivisionError, OverflowError) as e:

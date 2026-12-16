@@ -642,6 +642,7 @@ def paper_reset():
 # -- algos ------------------------------------------------------------------
 class ExprIn(BaseModel):
     expr: str
+    algo: Optional[str] = None  # the algo whose rule this is: ALGOPNL() / ALGOPEAK() then have a value
 
 
 def _algo_call(fn, *args):
@@ -699,7 +700,7 @@ def algos_panic(request: Request):
 @app.post("/api/expr/test")
 def expr_test(body: ExprIn, request: Request):
     _require_ready()
-    return _desk(request).evaluator.test(body.expr)
+    return _desk(request).algos.test(body.algo, body.expr)
 
 
 @app.get("/api/expr/functions")

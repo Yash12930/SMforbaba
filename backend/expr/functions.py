@@ -295,6 +295,17 @@ def _pnl(ctx, a):
     return float(sum(p.get("pnl") or 0 for p in ctx.positions()))
 
 
+@fn("ALGOPNL", "ALGOPNL()", "This algo's combined P&L: its legs, plus P&L booked by its orders. Only in an algo's rules",
+    "Algo", (0, 0))
+def _algopnl(ctx, a):
+    return ctx.algo("pnl")
+
+
+@fn("ALGOPEAK", "ALGOPEAK()", "Highest ALGOPNL() since the algo entered. Only in an algo's rules", "Algo", (0, 0))
+def _algopeak(ctx, a):
+    return ctx.algo("peak")
+
+
 # ---------------------------------------------------------------- time
 @fn("TIME", "TIME()", "Current IST time as \"HH:MM:SS\"; compare with text, e.g. TIME()>=\"09:20\"", "Time", (0, 0))
 def _time(ctx, a):
