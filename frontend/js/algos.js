@@ -120,6 +120,7 @@ function toForm(a) {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
     legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, group: l.group || "A", multiplier: l.multiplier || 1, held: !!l.held })),
     entry: { ...a.entry }, exits: JSON.parse(JSON.stringify(a.exits)),
+    rules: (a.rules || []).map((r) => ({ name: r.name, when: r.when, then: r.then, times: r.times, stop: r.stop, actions: r.actions.map((x) => ({ ...x })) })),
   };
 }
 
@@ -136,7 +137,7 @@ function newAlgo() {
   if (A.dirty && !confirm("Discard unsaved changes?")) return;
   A.sel = null; A.dirty = true; A.picker = null;
   A.form = { id: null, name: "New algo", mode: "monitor", product: "NRML", legs: [],
-    entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits: blankExits() };
+    entry: { type: "now", time: "09:20", symbol: "NIFTY", level: null, expr: "" }, exits: blankExits(), rules: [] };
   renderList();
   renderDetail();
 }
@@ -146,6 +147,9 @@ const touch = () => { A.dirty = true; const b = document.getElementById("al-save
 function payload() {
   const f = A.form;
   const body = { name: f.name, mode: f.mode, product: f.product, entry: f.entry, exits: f.exits };
+  if (!ACTIVE.includes(current()?.state))
+    body.rules = f.rules.map((r) => ({ name: r.name, when: r.when, then: f.mode === "watch" ? "exit" : r.then, times: Number(r.times) || 1, stop: !!r.stop,
+      actions: r.then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: Number(x.qty) || 0 })) : [] }));
   if (legsEditable(current())) body.legs = f.legs.map((l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, group: l.group || "A", held: !!l.held }));
   return body;
 }
@@ -177,7 +181,7 @@ async function action(kind) {
     if (f.mode === "watch") {
       if (!confirm(`Start watching "${f.name}"?\n\nIt tracks ${f.legs.length} leg(s) from their prices right now and alerts you when a rule is met. No orders are sent.`)) return;
     } else {
-      const what = f.mode === "monitor"
+      let what = f.mode === "monitor"
         ? `watch ${f.legs.length} position leg(s) and square them off when an exit rule is met`
         : (() => {
           // spell out every order it will send, so nothing comes as a surprise
@@ -195,6 +199,14 @@ async function action(kind) {
             (exits ? "Then it exits everything by the exit rules" : "Then it stops: no exit rules are ticked, so your positions are left alone");
         })();
       const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
+      const ruleLines = [];
+      for (const [n, r] of f.rules.entries()) {
+        if (r.then !== "orders") continue;
+        let now = "";
+        try { const t = await api("/api/expr/test", { method: "POST", body: { expr: r.when } }); now = t.ok && t.value === true ? "\n    ⚠ TRUE NOW: these orders go out as soon as it starts" : ""; } catch { /* the server checks it too */ }
+        ruleLines.push(`Custom rule ${n + 1}: when ${r.when} → ${r.actions.map(actionText).join(", ")}${r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
+      }
+      if (ruleLines.length) what += `\n\nOrders from custom rules:\n${ruleLines.join("\n")}`;
       if (!confirm(`Start "${f.name}"?\n\n${what}.\n\nUsing ${where}.`)) return;
     }
   }
@@ -542,6 +554,111 @@ function rule(f, key, title, body, onToggle = null) {
   return row;
 }
 
+// ---------------------------------------------------------------- custom rules: when <formula> is TRUE, then <what you choose>
+const actionText = (x) => (x.side === "CLOSE" ? `close ${x.symbol || "?"}` : `${x.side} ${int(x.qty || 0)} ${x.symbol || "?"}`);
+
+function secCustomRules(f) {
+  const a = current();
+  const editable = !ACTIVE.includes(a?.state);
+  const live = a && a.id === f.id ? a.rules || [] : [];
+  const legInsts = [...new Map(f.legs.map((l) => [Number(l.token), l])).values()];
+  const cards = f.rules.map((r, n) => {
+    const thenSel = el("select", { onchange: (e) => {
+      r.then = e.target.value;
+      if (r.then === "orders" && !r.actions.length && legInsts[0]) r.actions.push({ token: legInsts[0].token, symbol: legInsts[0].symbol, lot_size: legInsts[0].lot_size, side: "BUY", qty: legInsts[0].lot_size });
+      touch(); renderDetail();
+    } },
+      el("option", { value: "exit", selected: r.then !== "orders" }, f.mode === "watch" ? "alert, and close every leg" : "exit: square off every leg"),
+      f.mode === "watch" ? null : el("option", { value: "orders", selected: r.then === "orders" }, "send these orders"));
+    const body = [];
+    if (r.then === "orders" && f.mode !== "watch") {
+      body.push(...r.actions.map((x, k) => actionRow(r, x, k, legInsts)));
+      body.push(el("div", { class: "rc-opts" },
+        el("button", { class: "btn small", onclick: () => { const i = legInsts[0]; r.actions.push(i ? { token: i.token, symbol: i.symbol, lot_size: i.lot_size, side: "BUY", qty: i.lot_size } : { token: 0, side: "BUY", qty: 0 }); touch(); renderDetail(); } }, "+ Add order"),
+        el("span", { class: "spacer" }),
+        el("label", { title: "After firing, the rule waits for its condition to go FALSE before it can fire again" }, "fire up to ", numIn(r, "times", { min: "1", max: "100", step: "1", class: "w60" }), " time(s)"),
+        el("label", { title: "After this rule's orders are sent the algo stops; open legs are left as they are" },
+          el("input", { type: "checkbox", checked: !!r.stop, onchange: (e) => { r.stop = e.target.checked; touch(); } }), " then stop the algo")));
+    }
+    const lr = live[n];
+    return el("div", { class: "rule-card" },
+      el("div", { class: "rc-head" }, el("b", {}, `Custom rule ${n + 1}`),
+        textIn(r, "name", { placeholder: "name (optional)", class: "rc-name" }),
+        el("span", { class: "rstat", "data-rule": n }, lr ? ruleStateText(lr, a) : ""), el("span", { class: "spacer" }),
+        el("button", { class: "act", title: "Delete this rule", onclick: () => { f.rules.splice(n, 1); touch(); renderDetail(); } }, "×")),
+      el("div", { class: "rc-lbl" }, "When this is TRUE"),
+      exprBox(r, "when", f.legs),
+      el("div", { class: "rc-lbl" }, "Then"),
+      thenSel, ...body);
+  });
+  return el("div", { class: "rule-row custom-rules" },
+    el("span"),  // no on/off box: a custom rule is on while it exists
+    el("span", { class: "t" }, "Custom"),
+    el("div", { class: "body", style: "display:block" },
+      el("div", { class: "muted", style: "font-size:12px" }, f.mode === "watch"
+        ? "When the condition is TRUE you get an alert and the legs are marked closed."
+        : "When the condition is TRUE, do exactly what you pick: square everything off, or send the orders you list (any instrument, BUY / SELL a quantity, or close a position). Orders go to Kite as they are and Kite adds them to your positions: short 200 and SELL 40 makes it short 240."),
+      el("fieldset", { class: "plain", disabled: !editable }, ...cards,
+        el("button", { class: "btn small", style: "margin-top:8px", onclick: () => { f.rules.push({ name: "", when: "", then: "exit", times: 1, stop: false, actions: [] }); touch(); renderDetail(); } }, "+ Add custom rule"))));
+}
+
+// one order of a custom rule: instrument (a leg, or any other), BUY / SELL / close, quantity in units
+function actionRow(r, x, k, legInsts) {
+  const hint = el("span", { class: "muted", style: "font-size:11px" });
+  const qty = el("input", { type: "number", class: "qty-in", min: "1", value: x.qty || "", placeholder: "qty", oninput: (e) => { x.qty = Number(e.target.value) || 0; check(); touch(); } });
+  const check = () => {
+    const lot = x.lot_size || 1;
+    const ok = x.side === "CLOSE" || (x.qty > 0 && x.qty % lot === 0);
+    qty.hidden = x.side === "CLOSE";
+    qty.classList.toggle("bad", !ok && !!x.qty);
+    hint.textContent = x.side === "CLOSE" ? "all of it, whatever you hold at that moment" : !x.qty ? "" : ok ? (lot > 1 ? `= ${x.qty / lot} lot(s)` : "") : `must be lots of ${lot}`;
+  };
+  const others = x.token && !legInsts.some((l) => Number(l.token) === Number(x.token)) ? [x] : [];
+  const search = el("div", { class: "xp-search", hidden: true });
+  const inst = el("select", { onchange: (e) => {
+    if (e.target.value === "other") { search.hidden = false; search.querySelector("input").focus(); return; }
+    const i = [...legInsts, ...others].find((y) => String(y.token) === e.target.value);
+    Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: i.lot_size });
+    if (!x.qty || x.qty % (i.lot_size || 1)) { x.qty = i.lot_size; qty.value = x.qty; }  // keep it a whole number of lots
+    check(); touch();
+  } },
+    ...legInsts.map((l, n) => el("option", { value: l.token, selected: Number(l.token) === Number(x.token) }, `Leg ${n + 1} · ${l.symbol}`)),
+    ...others.map((o) => el("option", { value: o.token, selected: true }, o.symbol)),
+    el("option", { value: "other", selected: !x.token }, "other instrument…"));
+  // search any tradable instrument
+  const q = el("input", { type: "text", class: "in", placeholder: "Search: NIFTY 26000 CE, RELIANCE…", style: "width:260px" });
+  const res = el("div", { class: "xp-results hidden" });
+  let t = null;
+  q.addEventListener("input", () => {
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      if (!q.value.trim()) { res.classList.add("hidden"); return; }
+      const hits = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=30&options=true`)).filter((i) => i.tradable);
+      res.replaceChildren(...(hits.length ? hits.map((i) => el("div", { class: "xp-hit", onclick: () => {
+        Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: i.lot_size }); if (!x.qty || x.qty % (i.lot_size || 1)) x.qty = i.lot_size; touch(); renderDetail();
+      } }, el("span", {}, instLabel(i)), el("span", { class: "muted" }, `${i.exchange} · ${i.symbol}`))) : [el("div", { class: "muted", style: "padding:6px 10px" }, "No match")]));
+      res.classList.remove("hidden");
+    }, 150);
+  });
+  search.append(q, res);
+  if (!x.token) search.hidden = false;
+  const row = el("div", { class: "act-row" }, inst, search,
+    el("select", { onchange: (e) => { x.side = e.target.value; check(); touch(); } },
+      ...[["BUY", "BUY"], ["SELL", "SELL"], ["CLOSE", "close position"]].map(([v, l]) => el("option", { value: v, selected: x.side === v }, l))),
+    qty, hint,
+    el("button", { class: "act", title: "Remove this order", onclick: () => { r.actions.splice(k, 1); touch(); renderDetail(); } }, "×"));
+  check();
+  return row;
+}
+
+function ruleStateText(r, a) {
+  if (!ACTIVE.includes(a.state) && !r.fired) return "";
+  const now = r.error ? `⚠ ${r.error}` : r.now === true ? "TRUE now" : r.now === false ? "FALSE now" : "";
+  if (r.then !== "orders") return now;
+  const left = r.fired >= r.times ? "done" : ACTIVE.includes(a.state) ? (r.armed ? "armed" : "waits for FALSE to fire again") : "";
+  return [`fired ${r.fired}/${r.times}`, left, now].filter(Boolean).join(" · ");
+}
+
 function secExits(f) {
   const x = f.exits;
   return el("div", { class: "ad-sec" },
@@ -550,7 +667,7 @@ function secExits(f) {
       ? "When any ticked rule is met you get an alert and the legs are marked closed at their last price. No orders are sent."
       : "When any ticked rule is met, every open leg is squared off at market (shorts are bought back first)." +
         (f.mode === "enter" ? " Optional here: with none ticked, the algo stops once its orders fill and leaves all your positions alone." : "")),
-    rule(f, "expr", "Custom", [exprBox(x.expr, "expr", f.legs)]),
+    secCustomRules(f),
     rule(f, "target", "Target", ["combined profit reaches ₹", numIn(x.target, "value", { min: "0", step: "100" })]),
     rule(f, "stoploss", "Stop loss", ["combined loss reaches ₹", numIn(x.stoploss, "value", { min: "0", step: "100" })]),
     rule(f, "floor", "P&L floor", ["exit if the combined P&L falls below ₹", numIn(x.floor, "value", { step: "100" }),
@@ -579,6 +696,7 @@ function patchLive() {
   }
   const live = document.getElementById("al-live");
   if (live) paintLive(live, a);
+  (a.rules || []).forEach((r, n) => { const s = document.querySelector(`.rstat[data-rule="${n}"]`); if (s) s.textContent = ruleStateText(r, a); });
   const legs = document.getElementById("al-legs");
   if (legs) for (const l of a.legs) {
     const tr = legs.querySelector(`tr[data-key="${legKey(l)}"]`);

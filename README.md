@@ -111,7 +111,15 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 | Price level | a symbol (default NIFTY) goes above or below a level |
 | Per-leg stop | one leg loses X% of its entry premium. Only that leg is closed. |
 | Group A vs B | group A's combined premium (each leg's price × lots) goes above or below group B's, optionally by more than N points. Sells group A, group B or all legs. If one group is sold, the algo keeps running for the other. |
-| Custom | a condition you write is TRUE |
+| Custom | a condition you write is TRUE. You choose what happens; see below. |
+
+**Custom rules.** Under Exit rules, **+ Add custom rule** as many times as you like. Each rule is *when this is TRUE, then …*:
+- **exit: square off every leg**: the algo exits, like the other exit rules. Start refuses if it is already TRUE.
+- **send these orders**: the orders you list, at market, in that order. Each order is an instrument (one of the legs, or *other instrument…* to search any), BUY or SELL a quantity in units (a whole number of lots), or *close position* (whatever you hold of it at that moment). The orders go to Kite as they are and Kite adds them to your positions: short 200 and SELL 40 makes it short 240. An order on one of the algo's legs also updates that leg when it fills (its size and average price), so a later exit closes the right amount.
+
+A rule that sends orders fires once, or up to the number of times you set. After firing it waits for its condition to go FALSE before it can fire again, so it never repeats every second. A rule that is already TRUE when you press Start fires straight away; the Start confirmation warns you. Tick *then stop the algo* to stop everything once that rule's orders are sent. On a watch-only algo a custom rule can only alert.
+
+Example: you are short 200 of an option and want to sell 40 more when its profit reaches ₹2,500. Make a **Monitor** algo with that position, add a custom rule `PNL("NFO:<symbol>") >= 2500`, choose *send these orders*, and set SELL 40 of that leg.
 
 **Groups.** Each leg is in group A or B (the Group column). With the group rule on, each batch of legs you add goes into the next group. Pick 2 options and add them (group A), then pick 2 more and add them (group B).
 

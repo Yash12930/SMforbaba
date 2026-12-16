@@ -351,3 +351,19 @@ td.lst.up { color: var(--up); } td.lst.down { color: var(--down); } td.lst.warn 
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb { background: #2a2f38; border-radius: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* custom rules (inside Exit rules) */
+fieldset.plain { border: 0; padding: 0; margin: 0; min-width: 0; }
+.rule-card { border: 1px solid var(--border); border-radius: 4px; padding: 10px 12px; margin-top: 10px; display: grid; gap: 6px; background: var(--panel-2); }
+.rule-card .rc-head { display: flex; gap: 10px; align-items: center; }
+.rule-card .rc-name { width: 200px; }
+.rule-card .rc-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-top: 4px; }
+.rule-card .act-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.rule-card [hidden] { display: none !important; }
+.rule-card .act-row select { width: auto; max-width: 300px; }
+.rule-card .act-row input.qty-in { width: 80px; text-align: right; }
+.rule-card .rc-opts { display: flex; gap: 14px; align-items: center; font-size: 12px; margin-top: 4px; }
+.rule-card .spacer { flex: 1; }
+.rule-card .rstat { font-size: 11px; color: var(--muted); }
+.rule-card > select { justify-self: start; }
+.rule-card select, .rule-card input[type=text], .rule-card input[type=number] { background: var(--panel); border: 1px solid var(--border); border-radius: 3px; padding: 3px 6px; font-size: 12px; color: inherit; }

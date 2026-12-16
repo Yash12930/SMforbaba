@@ -9,7 +9,13 @@ An algo is either
            met you get an alert and the legs are marked closed at the last price.
 
 While running it tracks combined P&L and exits all open legs when an exit rule triggers:
-target, stop loss, trailing stop, time, underlying level, per-leg stop loss, or a custom condition.
+target, stop loss, trailing stop, time, underlying level, per-leg stop loss, or a custom rule.
+
+Custom rules are "when this formula is TRUE, then ...": either exit (square off every leg, the classic custom
+exit) or send the orders you list (BUY / SELL a quantity, or close a position, of any instrument). Orders go to
+the broker as they are, and the broker nets them into your positions (short 200, SELL 40 -> short 240). An
+order on one of the algo's legs also updates that leg once it fills, so later exits close the right amount.
+An order rule fires up to N times; after firing it waits for its condition to go FALSE before it can fire again.
 
 Safety
 - Orders go through the same path as manual orders (paper by default; live needs BROKER=kite and
@@ -43,6 +49,7 @@ ACTIVE = ("waiting", "entering", "running", "exiting")
 FILLED = ("COMPLETE",)
 FAILED = ("REJECTED", "CANCELLED")
 MAX_EXIT_RETRIES = 3
+MAX_RULE_TIMES = 100
 
 
 class AlgoError(Exception):
@@ -109,6 +116,7 @@ class AlgoEngine:
                 log.exception("could not read %s", self.state_file)
         for a in self.algos:
             a.setdefault("log", [])
+            self._migrate_custom(a)
             a["_prev"] = {}
             if a["state"] in ACTIVE:
                 self._log(a, "Server restarted; algo resumed", "warn", save=False)
@@ -162,6 +170,58 @@ class AlgoEngine:
                 leg["entry_price"] = float(l["entry_price"]) if l.get("entry_price") not in (None, "") else None
             out.append(leg)
         return out
+
+    def _clean_rules(self, rules: list[dict], mode: str) -> list[dict]:
+        store, out = self.data.instruments, []
+        for n, r in enumerate(rules or [], 1):
+            when = str(r.get("when") or "").strip()
+            if not when:
+                raise AlgoError(f"custom rule {n}: write its condition")
+            then = r.get("then") or "exit"
+            if then not in ("exit", "orders"):
+                raise AlgoError(f"custom rule {n}: then must be exit or orders")
+            if then == "orders" and mode == "watch":
+                raise AlgoError(f"custom rule {n}: a watch-only algo never sends orders; choose exit (alert)")
+            times = int(r.get("times") or 1)
+            if not 1 <= times <= MAX_RULE_TIMES:
+                raise AlgoError(f"custom rule {n}: it can fire 1 to {MAX_RULE_TIMES} times")
+            actions = []
+            for x in (r.get("actions") or []) if then == "orders" else []:
+                inst = store.get(int(x.get("token") or 0))
+                if not inst:
+                    raise AlgoError(f"custom rule {n}: pick the instrument for each order")
+                if inst.kind == "IDX":
+                    raise AlgoError(f"custom rule {n}: {inst.symbol} is an index and can't be traded")
+                side = str(x.get("side") or "").upper()
+                if side not in ("BUY", "SELL", "CLOSE"):
+                    raise AlgoError(f"custom rule {n}: an order must be BUY, SELL or CLOSE")
+                qty = 0
+                if side != "CLOSE":
+                    qty = int(x.get("qty") or 0)
+                    if qty <= 0:
+                        raise AlgoError(f"custom rule {n}: enter the quantity for {side} {inst.symbol}")
+                    if qty % inst.lot_size:
+                        raise AlgoError(f"custom rule {n}: {inst.symbol} trades in lots of {inst.lot_size}; "
+                                        f"{qty} isn't a whole number of lots")
+                actions.append({"token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange,
+                                "lot_size": inst.lot_size, "side": side, "qty": qty})
+            if then == "orders" and not actions:
+                raise AlgoError(f"custom rule {n}: add at least one order, or choose exit")
+            out.append({"name": str(r.get("name") or "")[:60], "when": when, "then": then, "times": times,
+                        "actions": actions, "stop": bool(r.get("stop")) and then == "orders",
+                        "fired": 0, "armed": True, "now": None, "error": None})
+        return out
+
+    @staticmethod
+    def _migrate_custom(a: dict) -> None:
+        """The old single custom exit condition becomes custom rule 1 (then: exit)."""
+        ex = (a.get("exits") or {}).get("expr") or {}
+        if ex.get("on") and str(ex.get("expr") or "").strip() and not a.get("rules"):
+            a["rules"] = [{"name": "", "when": ex["expr"].strip(), "then": "exit", "times": 1, "actions": [],
+                           "stop": False, "fired": 0, "armed": True, "now": None, "error": None}]
+            ex["on"] = False
+        a.setdefault("rules", [])
+        a.setdefault("orders", [])
 
     def _clean(self, body: dict, old: Optional[dict] = None) -> dict:
         a = dict(old) if old else {
@@ -217,6 +277,13 @@ class AlgoEngine:
             raise AlgoError("group rule: sell group A, group B or all legs")
         cmp["margin"] = abs(float(cmp.get("margin") or 0))
         a["exits"] = exits
+        if "rules" in body and body["rules"] is not None:
+            if a["state"] in ACTIVE:
+                raise AlgoError("stop the algo before changing its custom rules")
+            a["rules"] = self._clean_rules(body["rules"], mode)
+            for n in range(MAX_RULE_TIMES):
+                self.ev.reset(f"{a['id']}:rule{n}")
+        self._migrate_custom(a)
         if old:
             for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
                 self.ev.reset(owner)
@@ -277,8 +344,14 @@ class AlgoEngine:
             if not a["legs"]:
                 raise AlgoError("add at least one leg")
             ex = a["exits"]
-            if not any(ex[k]["on"] for k in ex) and a["mode"] != "enter":
+            if not any(ex[k]["on"] for k in ex) and not a.get("rules") and a["mode"] != "enter":
                 raise AlgoError("turn on at least one exit rule")
+            for n, r in enumerate(a.get("rules") or []):  # a mistake in a formula is refused now, not found later
+                try:
+                    self.ev.evaluate(r["when"], f"{a['id']}:check")
+                except ExprError as e:
+                    if e.code != LOADING:
+                        raise AlgoError(f"custom rule {n + 1}: {e.code} {e.message}")
             if ex["time"]["on"] and _hhmm_now() >= ex["time"]["at"]:
                 raise AlgoError(f"exit time {ex['time']['at']} has already passed today")
             if ex["compare"]["on"]:
@@ -290,6 +363,11 @@ class AlgoEngine:
             # adopted held positions) starts over and waits for its entry condition again
             entered = a["mode"] != "enter" or any(l.get("entry_order") or l.get("adjust_order") for l in a["legs"])
             resuming = a["state"] == "stopped" and open_legs and entered
+            if not resuming:  # a fresh run: every custom rule may fire again
+                for n, r in enumerate(a.get("rules") or []):
+                    r.update(fired=0, armed=True, now=None, error=None)
+                    self.ev.reset(f"{a['id']}:rule{n}")
+                a["orders"] = []
             if a["mode"] == "monitor" and not resuming:
                 self._adopt_positions(a)
             if a["mode"] == "watch" and not resuming:
@@ -537,7 +615,85 @@ class AlgoEngine:
             except ExprError as e:
                 a["_exit_value"] = None
                 a["_cond_error"] = f"exit condition: {e.code} {e.message}"
+        for n, r in enumerate(a.get("rules") or []):
+            if r.get("then") != "exit":
+                continue
+            v = self._rule_value(a, n, r)
+            if v:
+                return f"custom rule {n + 1}{' (' + r['name'] + ')' if r.get('name') else ''}{' is TRUE' if dry else ''}: {r['when']}"
         return None
+
+    def _rule_value(self, a: dict, n: int, r: dict) -> Optional[bool]:
+        """A custom rule's condition now: True / False, or None while it can't be worked out (reason in r['error'])."""
+        try:
+            v = to_bool(self.ev.evaluate(r["when"], f"{a['id']}:rule{n}"))
+            r.update(now=v, error=None)
+            return v
+        except ExprError as e:
+            err = "waiting for prices" if e.code == LOADING else f"{e.code} {e.message}"
+            if err != r.get("error") and e.code != LOADING:
+                self._log(a, f"Custom rule {n + 1}: {err}", "warn")
+            r.update(now=None, error=err)
+            return None
+
+    def _run_order_rules(self, a: dict) -> Optional[str]:
+        """Custom rules that send orders: fire the ones that are TRUE (and armed). Returns a reason to stop the algo."""
+        for n, r in enumerate(a.get("rules") or []):
+            if r.get("then") != "orders" or r["fired"] >= r["times"]:
+                continue
+            v = self._rule_value(a, n, r)
+            if v is None:
+                continue
+            if not v:
+                r["armed"] = True  # FALSE again: it may fire again, if it has times left
+                continue
+            if not r["armed"]:
+                continue
+            r["armed"] = False
+            r["fired"] += 1
+            label = f"Custom rule {n + 1}" + (f" ({r['name']})" if r.get("name") else "")
+            self._log(a, f"{label} is TRUE: {r['when']}" + (f" (time {r['fired']} of {r['times']})" if r["times"] > 1 else ""),
+                      "warn", notify="condition")
+            pos = None
+            for x in r["actions"]:
+                side, qty = x["side"], x["qty"]
+                if side == "CLOSE":
+                    if pos is None:
+                        pos = self.ev.positions(max_age=0)
+                    held = sum(int(p.get("qty") or 0) for p in pos if p.get("token") and int(p["token"]) == x["token"])
+                    if not held:
+                        self._log(a, f"{label}: no open position in {x['symbol']} to close; skipped", "warn")
+                        continue
+                    side, qty = ("SELL" if held > 0 else "BUY"), abs(held)
+                oid = self._send(a, x, side, qty, label)
+                if oid:
+                    # an order on one of the algo's open legs changes that leg when it fills
+                    leg = next((k for k, l in enumerate(a["legs"]) if l["token"] == x["token"] and l["status"] == "open"), None)
+                    a["orders"] = (a.get("orders") or [])[-199:] + [{"id": oid, "rule": n + 1, "side": side, "qty": qty,
+                                                                     "symbol": x["symbol"], "leg": leg, "status": "sent"}]
+            if r.get("stop"):
+                return f"{label} stops the algo"
+        return None
+
+    def _track_rule_orders(self, a: dict) -> None:
+        if not any(o["status"] == "sent" for o in a.get("orders") or []):
+            return
+        self._refresh_orders()
+        for o in a["orders"]:
+            if o["status"] != "sent":
+                continue
+            b = self._orders.get(str(o["id"]))
+            st = str(b.get("status", "")).upper() if b else ""
+            if st in FILLED:
+                o.update(status="filled", price=float(b.get("avg_price") or 0))
+                l = a["legs"][o["leg"]] if o.get("leg") is not None and o["leg"] < len(a["legs"]) else None
+                if l is not None and l["status"] == "open" and l["entry_price"] is not None:
+                    self._apply_delta(a, l, o["price"], o["qty"] if o["side"] == "BUY" else -o["qty"])
+                else:
+                    self._log(a, f"Filled: {o['side']} {o['qty']} {o['symbol']} @ {o['price']:.2f} (custom rule {o['rule']})", notify="fill")
+            elif st in FAILED:
+                o["status"] = st.lower()
+                self._log(a, f"Order {st} for {o['side']} {o['qty']} {o['symbol']} (custom rule {o['rule']}): {b.get('message', '')}", "error")
 
     def _entry_met(self, a: dict) -> bool:
         en, prev = a["entry"], a["_prev"]
@@ -619,8 +775,13 @@ class AlgoEngine:
                 l.update(status="error", note="entry order failed")
 
     def _apply_adjust(self, a: dict, l: dict, fill: float) -> None:
-        """A held position's order at entry filled: work out the new position, its price, and any P&L booked."""
-        q0, p0, d, m = l["qty"], l["entry_price"], l["adjust"], l.get("multiplier", 1)
+        """A held position's order at entry filled."""
+        l.update(adjusting=False, adjusted=True)
+        self._apply_delta(a, l, fill, l["adjust"])
+
+    def _apply_delta(self, a: dict, l: dict, fill: float, d: int) -> None:
+        """An order of d units (signed) filled on an open leg: work out the new position, its price, and any P&L booked."""
+        q0, p0, m = l["qty"], l["entry_price"], l.get("multiplier", 1)
         q1 = q0 + d
         if (d > 0) != (q0 > 0):  # reduces, closes or reverses the position: the closed part is booked
             closed = min(abs(d), abs(q0))
@@ -628,7 +789,6 @@ class AlgoEngine:
             p1 = p0 if q1 and (q1 > 0) == (q0 > 0) else fill
         else:  # adds to it: average price
             p1 = (p0 * abs(q0) + fill * abs(d)) / abs(q1)
-        l.update(adjusting=False, adjusted=True)
         if q1 == 0:
             l.update(status="closed", exit_price=fill, exit_qty=q0)
         else:
@@ -759,7 +919,7 @@ class AlgoEngine:
                 a["state"] = "stopped"
                 self._log(a, f"{len(bad)} leg(s) failed to enter. Algo stopped; filled legs are still open. "
                              "Exit them or restart the algo to monitor them.", "error")
-            elif not any(r["on"] for r in a["exits"].values()):
+            elif not any(r["on"] for r in a["exits"].values()) and not a.get("rules"):
                 a.update(state="done", ended=_now(), pnl=self._pnl(a), exit_reason="orders filled; no exit rules")
                 for l in legs:  # still your positions, just no longer managed (and the algo can be edited again)
                     if l["status"] == "open":
@@ -772,6 +932,12 @@ class AlgoEngine:
             return
 
         if st == "running":
+            self._track_rule_orders(a)
+            stop = self._run_order_rules(a)
+            if stop:
+                a["state"] = "stopped"
+                self._log(a, f"{stop}. Open legs are left as they are")
+                return
             ex = a["exits"]
             cond = None if a["mode"] == "watch" else "condition"  # watch mode notifies on its ALERT line instead
             if a["mode"] == "watch":  # a leg with no price at Start is priced from its first tick
