@@ -92,18 +92,22 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
    - **Watch only (no orders)**: add any instruments or groups with **+ Add instrument**, including ones you don't hold. P&L counts from the prices when you press Start. When a rule is met you get an alert (a message that stays on screen, a beep, and a desktop notification if the tab is in the background) and the legs are marked closed at their last price. Nothing is ever sent to the broker.
 
    In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then the nearest expiry's options closest to the money. Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`), or type the trading symbol for another expiry (`NIFTY26D22`).
-2. Tick the **exit rules** you want. When any ticked rule is met, every open leg is squared off at market.
+2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. A Qty that isn't a whole number of lots turns red.
+3. Tick the **exit rules** you want. When any ticked rule is met, every open leg is squared off at market, or reversed if its **On exit** column says so.
 
 | Rule | Exits when |
 |---|---|
 | Target | combined P&L of the legs ≥ ₹X |
 | Stop loss | combined P&L ≤ −₹X |
+| P&L floor | combined P&L falls below ₹X. Use it to protect a profit (1500); a negative number works as a loss limit (−500). |
 | Trailing stop | profit has reached ₹A, then falls ₹T from its peak |
 | Time | the clock reaches HH:MM IST |
 | Price level | a symbol (default NIFTY) goes above or below a level |
 | Per-leg stop | one leg loses X% of its entry premium. Only that leg is closed. |
 | Group A vs B | group A's combined premium (each leg's price × lots) goes above or below group B's, optionally by more than N points. Sells group A, group B or all legs. If one group is sold, the algo keeps running for the other. |
 | Custom | a condition you write is TRUE |
+
+**Reverse on exit.** Each leg's **On exit** is *square off* (the default) or *reverse*. With *reverse*, you type the total size of the exit order. It must be more than the leg and a whole number of lots. Example: you are short 200 of an option with ₹2,000 profit. You want to square off and go long 200 if the profit drops below ₹1,500. Make a **Monitor** algo with that position, set On exit to *reverse* with 400, and tick **P&L floor** at 1500. When the P&L drops below 1500, the algo sends one BUY 400. Kite nets it, so you are left long 200 and pay one brokerage. Exchange charges and STT are per quantity, so those are the same either way. The algo's job ends there. The new long 200 is yours and is not watched (start another Monitor algo for it if you want). Only exit rules reverse; **Exit now** and **Square off all algos** only ever square off. If Kite rejects the bigger order (for example, not enough funds for the extra 200), the retry is a plain square-off.
 
 **Groups.** Each leg is in group A or B (the Group column). With the group rule on, each batch of legs you add goes into the next group. Pick 2 options and add them (group A), then pick 2 more and add them (group B).
 
@@ -115,8 +119,8 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 
 **🔔 Sound on / 🔕 Sound off** in the Algos toolbar turns them off and on; turning them on plays a sample. Browsers only allow sound after you've clicked somewhere on the page once.
 
-3. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, or when a custom condition turns TRUE.
-4. **Start**. The panel shows live combined P&L, the peak, the trailing stop, a meter between stop loss and target, per-leg P&L, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
+4. For **Enter new trades**, choose the entry: immediately, at a time, when a symbol crosses above or below a level, or when a custom condition turns TRUE.
+5. **Start**. The panel shows live combined P&L, the peak, the trailing stop, a meter between stop loss and target, per-leg P&L, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
 
 **Custom conditions** use the function library. You don't have to type instrument names. Under the formula box:
 - **Insert [LTP ▾] of [search]** writes, for example, `LTP("BFO:SENSEX26D1885000CE")` at the cursor, the way clicking a cell works in Excel. Choose the function first: LTP, CHGPCT, HIGH, IV, DELTA, POS, PNL … or *name only*.

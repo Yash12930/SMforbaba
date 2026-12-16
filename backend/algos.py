@@ -61,6 +61,8 @@ def _default_exits() -> dict:
     return {
         "target": {"on": False, "value": 1000.0},
         "stoploss": {"on": False, "value": 1000.0},
+        # exit when the combined P&L falls below a level (a profit to protect, e.g. 1500, or a loss like -500)
+        "floor": {"on": False, "value": 1500.0},
         "trail": {"on": False, "activate": 1000.0, "trail": 300.0},
         "time": {"on": False, "at": "15:15"},
         "spot": {"on": False, "symbol": "NIFTY", "above": None, "below": None},
@@ -154,7 +156,15 @@ class AlgoEngine:
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
                 # an existing position (picked from your positions): never gets an entry order
                 "held": bool(l.get("held")),
+                # units bought/sold beyond the square-off when an exit rule fires: short 200 with reverse 200 exits
+                # with one BUY 400, leaving you long 200 (one order, one brokerage)
+                "reverse": 0,
             }
+            rev = abs(int(l.get("reverse") or 0))
+            if rev and mode != "watch":
+                if rev % inst.lot_size:
+                    raise AlgoError(f"{inst.symbol}: the exit order must be a multiple of the lot size ({inst.lot_size})")
+                leg["reverse"] = rev
             if mode in ("monitor", "watch"):
                 leg["entry_price"] = float(l["entry_price"]) if l.get("entry_price") not in (None, "") else None
             out.append(leg)
@@ -194,6 +204,7 @@ class AlgoEngine:
                 exits[k] = {**exits[k], **v}
         for k in ("target", "stoploss"):
             exits[k]["value"] = abs(float(exits[k]["value"] or 0))
+        exits["floor"]["value"] = float(exits["floor"]["value"] or 0)
         exits["trail"]["activate"] = float(exits["trail"]["activate"] or 0)
         exits["trail"]["trail"] = abs(float(exits["trail"]["trail"] or 0))
         exits["leg_sl"]["pct"] = abs(float(exits["leg_sl"]["pct"] or 0))
@@ -302,6 +313,11 @@ class AlgoEngine:
                 if held:
                     self._adopt_positions(a, held)  # open from now, at your average price; refuses if not held
             a["_prev"] = {}
+            a.pop("_flatten", None)
+            if not resuming:
+                for l in a["legs"]:
+                    l.pop("reverse_sent", None)
+                    l.pop("reverse_failed", None)
             a["started"], a["ended"] = _now(), None
             for owner in (f"{a['id']}:entry", f"{a['id']}:exit"):
                 self.ev.reset(owner)
@@ -334,6 +350,7 @@ class AlgoEngine:
             a["state"] = "exiting"
             a["exit_reason"] = "manual exit"
             a["_exit_pending"] = True
+            a["_flatten"] = True  # a manual exit only squares off; the legs' reverse is for exit rules
             self._log(a, "Manual exit requested", "warn")
             return self.view(a)
 
@@ -348,6 +365,7 @@ class AlgoEngine:
                     a["state"] = "exiting"
                     a["exit_reason"] = "square off all"
                     a["_exit_pending"] = True
+                    a["_flatten"] = True
                     self._log(a, "Square off all requested", "warn")
                     n += 1
         return n
@@ -395,6 +413,13 @@ class AlgoEngine:
                     total += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
         return round(total, 2)
 
+    def _pnl_complete(self, a: dict) -> Optional[float]:
+        """Combined P&L, or None while any open leg has no price yet (a partial sum could trip a rule)."""
+        for l in a["legs"]:
+            if l["status"] in ("open", "exiting") and l["entry_price"] is not None and self._ltp(l["token"]) is None:
+                return None
+        return self._pnl(a)
+
     def _leg_loss_pct(self, l: dict) -> Optional[float]:
         ltp = self._ltp(l["token"])
         if ltp is None or not l["entry_price"]:
@@ -430,13 +455,17 @@ class AlgoEngine:
 
     def _exit_reason(self, a: dict, dry: bool = False) -> Optional[str]:
         """The first exit rule that is met, as text; None if none. Per-leg SL is handled separately."""
-        ex, pnl = a["exits"], self._pnl(a)
-        a["pnl"] = pnl
-        if ex["target"]["on"] and pnl >= ex["target"]["value"]:
+        ex, full = a["exits"], self._pnl_complete(a)
+        pnl = a["pnl"] = self._pnl(a)
+        if full is None:  # a leg has no price yet: skip the P&L rules this second rather than act on a partial sum
+            pnl = None
+        if pnl is not None and ex["target"]["on"] and pnl >= ex["target"]["value"]:
             return f"target hit (P&L ₹{pnl:,.0f} ≥ ₹{ex['target']['value']:,.0f})"
-        if ex["stoploss"]["on"] and pnl <= -ex["stoploss"]["value"]:
+        if pnl is not None and ex["stoploss"]["on"] and pnl <= -ex["stoploss"]["value"]:
             return f"stop loss hit (P&L ₹{pnl:,.0f} ≤ -₹{ex['stoploss']['value']:,.0f})"
-        if ex["trail"]["on"] and a.get("peak") is not None and a["peak"] >= ex["trail"]["activate"]:
+        if pnl is not None and ex["floor"]["on"] and pnl < ex["floor"]["value"]:
+            return f"P&L fell below ₹{ex['floor']['value']:,.0f} (now ₹{pnl:,.0f})"
+        if pnl is not None and ex["trail"]["on"] and a.get("peak") is not None and a["peak"] >= ex["trail"]["activate"]:
             stop = a["peak"] - ex["trail"]["trail"]
             if pnl <= stop:
                 return f"trailing stop hit (P&L ₹{pnl:,.0f} fell to ₹{stop:,.0f}, peak ₹{a['peak']:,.0f})"
@@ -554,10 +583,12 @@ class AlgoEngine:
                 continue
             qty = min(abs(l["qty"]), abs(h))
             side = "SELL" if l["qty"] > 0 else "BUY"
-            oid = self._send(a, l, side, qty, "Exit")
+            # an exit rule can also reverse the leg in the same order (BUY 400 against -200 leaves +200)
+            rev = 0 if a.get("_flatten") or l.get("reverse_failed") else int(l.get("reverse") or 0)
+            oid = self._send(a, l, side, qty + rev, f"Exit + reverse {rev}" if rev else "Exit")
             l["exit_tries"] += 1
             if oid:
-                l.update(exit_order=oid, status="exiting", exit_qty=qty if l["qty"] > 0 else -qty)
+                l.update(exit_order=oid, status="exiting", exit_qty=qty if l["qty"] > 0 else -qty, reverse_sent=rev)
             else:
                 l["note"] = "exit order failed"
 
@@ -605,11 +636,17 @@ class AlgoEngine:
                     px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l.update(exit_price=px, status="closed")
                     a["realised"] += (px - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
-                    self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}", notify="fill")
+                    rev = int(l.get("reverse_sent") or 0)
+                    self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}" + (
+                        f". Also opened {'long' if l['qty'] < 0 else 'short'} {rev} @ {px:.2f} in the same order; "
+                        "that new position is yours, not watched by this algo" if rev else ""), notify="fill")
                 elif st in FAILED:
                     l["status"] = "open"
                     l["note"] = f"exit {st.lower()}: {o.get('message', '')}"
                     self._log(a, f"Exit {st} for {l['symbol']}: {o.get('message', '')}", "error")
+                    if l.get("reverse_sent"):  # e.g. no margin for the extra: get out first, plain square-off next try
+                        l["reverse_failed"] = True
+                        self._log(a, f"{l['symbol']}: retrying as a plain square-off, without the reverse", "warn")
 
     # ---------------------------------------------------------------- loop
     def step(self) -> None:
@@ -732,7 +769,7 @@ class AlgoEngine:
             legs.append({**l, "ltp": ltp, "pnl": round(pnl, 2) if pnl is not None else None,
                          "loss_pct": self._leg_loss_pct(l) if l["status"] == "open" else None})
         v["legs"] = legs
-        if a["state"] in ("running", "stopped", "exiting"):
+        if a["state"] in ("running", "stopped", "exiting") or (a["state"] == "waiting" and any(l["status"] == "open" for l in a["legs"])):
             v["pnl"] = self._pnl(a)
         tr = a["exits"]["trail"]
         v["trail_stop"] = (a["peak"] - tr["trail"]) if tr["on"] and a.get("peak") is not None and a["peak"] >= tr["activate"] else None

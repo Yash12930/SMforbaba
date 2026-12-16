@@ -12,6 +12,7 @@ const STATE_TEXT = { draft: "draft", waiting: "waiting", entering: "entering", r
 const blankExits = () => ({
   target: { on: false, value: 1000 },
   stoploss: { on: false, value: 1000 },
+  floor: { on: false, value: 1500 },
   trail: { on: false, activate: 1000, trail: 300 },
   time: { on: false, at: "15:15" },
   spot: { on: false, symbol: "NIFTY", above: null, below: null },
@@ -99,7 +100,7 @@ function entryText(e) {
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
-    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, group: l.group || "A", multiplier: l.multiplier || 1, held: !!l.held })),
+    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, group: l.group || "A", multiplier: l.multiplier || 1, held: !!l.held, reverse: l.reverse || 0 })),
     entry: { ...a.entry }, exits: JSON.parse(JSON.stringify(a.exits)),
   };
 }
@@ -127,7 +128,7 @@ const touch = () => { A.dirty = true; const b = document.getElementById("al-save
 function payload() {
   const f = A.form;
   const body = { name: f.name, mode: f.mode, product: f.product, entry: f.entry, exits: f.exits };
-  if (legsEditable(current())) body.legs = f.legs.map((l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, group: l.group || "A", held: !!l.held }));
+  if (legsEditable(current())) body.legs = f.legs.map((l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, group: l.group || "A", held: !!l.held, reverse: f.mode === "watch" ? 0 : (l.reverse || 0) }));
   return body;
 }
 
@@ -165,8 +166,13 @@ async function action(kind) {
           return `place ${nNew} entry order(s) (${entryText(f.entry).toLowerCase()})` +
             (nHeld ? `, adopt ${nHeld} held position(s) without ordering them,` : "") + " and exit by the rules";
         })();
+      const revs = f.legs.filter((l) => l.reverse).map((l) => {
+        const q = (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1);
+        return `${l.symbol}: ${q < 0 ? "BUY" : "SELL"} ${Math.abs(q) + l.reverse}, leaving you ${q < 0 ? "long" : "short"} ${l.reverse}`;
+      });
       const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
-      if (!confirm(`Start "${f.name}"?\n\nIt will ${what}, using ${where}.`)) return;
+      if (!confirm(`Start "${f.name}"?\n\nIt will ${what}, using ${where}.` +
+        (revs.length ? `\n\nWhen an exit rule fires it reverses in the same order:\n${revs.join("\n")}` : ""))) return;
     }
   }
   if (kind === "start" && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
@@ -240,7 +246,7 @@ function secMode(f, a) {
       el("label", { class: "muted", style: "font-size:12px" }, "Product ",
         el("select", { onchange: (e) => { f.product = e.target.value; touch(); } }, ...["NRML", "MIS", "CNC"].map((p) => el("option", { selected: p === f.product }, p))))),
     el("div", { class: "help", style: "margin:8px 0 0" }, f.mode === "monitor"
-      ? "Pick legs from your open positions. Entry prices come from your positions; the algo only exits."
+      ? "Pick legs from your open positions. Entry prices come from your positions; the algo only exits (or, with On exit set to reverse, exits and flips the position in one order)."
       : f.mode === "watch"
         ? "Track any instruments or groups without holding them. P&L counts from the prices when you press Start. When a rule is met you get an alert and the legs are marked closed. Nothing is ever sent to the broker."
         : "The algo places the entry orders itself when the entry condition is met, then exits by the rules. You can mix in positions you already hold (+ From my positions): they get no entry order, are adopted at your average price, and exit with the rest."));
@@ -250,29 +256,40 @@ function secLegs(f, a) {
   const editable = legsEditable(a);
   const live = new Map((a ? a.legs : []).map((l) => [legKey(l), l]));
   const grouped = f.exits.compare.on || f.legs.some((l) => l.group === "B");
-  const mixed = f.mode === "enter";
-  const cols = ["Instrument", ...(mixed ? ["Leg"] : []), "Side", ...(grouped ? ["Group"] : []), "Lots", "Qty", "Entry", "LTP", "P&L", "Status", ""];
-  const head = el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Leg", "Side", "Group", "Status"].includes(h) ? "l" : "",
-    title: h === "Leg" ? "Held position: one you already have; adopted at Start at your average price, no order sent.\nNew trade: the algo places this order when the entry condition is met." : "" }, h)));
+  // what an exit rule does to each leg: square off, or square off and reverse in the same order
+  const onExit = f.mode !== "watch";
+  const cols = ["Instrument", "Side", ...(grouped ? ["Group"] : []), "Lots", "Qty", ...(onExit ? ["On exit"] : []), "Entry", "LTP", "P&L", "Status", ""];
+  const head = el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Side", "Group", "Status", "On exit"].includes(h) ? "l" : "",
+    title: h === "On exit" ? "What the exit order does when an exit rule fires.\nSquare off: just closes the leg.\nReverse: one bigger order, e.g. short 200 → BUY 400 closes it and leaves you long 200 (one brokerage).\nExit now and Square off all only ever square off." : "" }, h)));
   const rows = f.legs.map((l, i) => {
-    const lv = live.get(legKey(l)) || {};
+    const lot = l.lot_size || 1;
     const side = editable
-      ? el("select", { onchange: (e) => { l.side = e.target.value; touch(); paintDraftLegs(); } }, ...["BUY", "SELL"].map((s) => el("option", { selected: s === l.side }, s)))
+      ? el("select", { onchange: (e) => { l.side = e.target.value; l._repaintRev?.(); touch(); paintDraftLegs(); } }, ...["BUY", "SELL"].map((s) => el("option", { selected: s === l.side }, s)))
       : el("span", { class: `side-${l.side}` }, l.side);
-    const lots = editable ? el("input", { type: "number", min: "1", value: l.lots, oninput: (e) => { l.lots = Math.max(1, Number(e.target.value) || 1); touch(); row.querySelector(".q").textContent = int(l.lots * (l.lot_size || 1)); paintDraftLegs(); } }) : String(l.lots);
+    // lots and total quantity are both editable and kept in step: type 100 with a lot of 20 and lots becomes 5
+    let lotsIn = null, qtyIn = null;
+    if (editable) {
+      lotsIn = el("input", { type: "number", min: "1", value: l.lots, oninput: (e) => {
+        l.lots = Math.max(1, Math.round(Number(e.target.value) || 1)); qtyIn.value = l.lots * lot; qtyIn.classList.remove("bad"); l._repaintRev?.(); touch(); paintDraftLegs(); } });
+      qtyIn = el("input", { type: "number", class: "qty-in", min: String(lot), step: String(lot), value: l.lots * lot,
+        title: lot > 1 ? `Total quantity; must be a multiple of the lot size (${lot})` : "Total quantity", oninput: (e) => {
+          const q = Number(e.target.value) || 0;
+          const ok = q >= lot && q % lot === 0;
+          qtyIn.classList.toggle("bad", !ok);
+          qtyIn.title = ok ? `${q / lot} lot(s)` : `Must be a multiple of the lot size (${lot})`;
+          if (ok) { l.lots = q / lot; lotsIn.value = l.lots; l._repaintRev?.(); touch(); paintDraftLegs(); }
+        } });
+    }
     const group = editable
       ? el("select", { class: `grp g${l.group || "A"}`, onchange: (e) => { l.group = e.target.value; e.target.className = `grp g${l.group}`; touch(); } },
         ...["A", "B"].map((g) => el("option", { selected: g === (l.group || "A") }, g)))
       : el("span", { class: `grp g${l.group || "A"}` }, l.group || "A");
-    // which button added it decides: "+ From my positions" = held position, "+ Add instrument" = new trade
-    const legKind = el("span", { class: `lk ${l.held ? "held" : "new"}`,
-      title: l.held ? "From your positions: no order is sent for it; adopted at Start at your average price"
-        : "New trade: the algo places this order when the entry condition is met, even if you already hold some" },
-      l.held ? "held position" : "new trade");
     const row = el("tr", { dataset: { token: l.token, key: legKey(l) } },
-      el("td", { class: "l" }, l.symbol), mixed ? el("td", { class: "l" }, legKind) : null, el("td", { class: "l" }, side), grouped ? el("td", { class: "l" }, group) : null, el("td", {}, lots),
-      el("td", { class: "num q" }, int(l.lots * (l.lot_size || 1))),
-      el("td", { class: "num", "data-c": "entry" }, lv.entry_price != null ? px(lv.entry_price) : "-"),
+      el("td", { class: "l" }, l.symbol), el("td", { class: "l" }, side), grouped ? el("td", { class: "l" }, group) : null,
+      el("td", {}, editable ? lotsIn : String(l.lots)),
+      el("td", { class: "num q" }, editable ? qtyIn : int(l.lots * lot)),
+      onExit ? el("td", { class: "l" }, reverseCell(l, editable)) : null,
+      el("td", { class: "num", "data-c": "entry" }, "-"),
       el("td", { class: "num", "data-c": "ltp" }, "-"),
       el("td", { class: "num", "data-c": "pnl" }, "-"),
       el("td", { class: "l lst", "data-c": "status" }, "-"),
@@ -290,6 +307,39 @@ function secLegs(f, a) {
     tools);
   if (A.picker && editable) sec.append(A.picker === "positions" ? positionsPicker(f) : searchPicker(f));
   return sec;
+}
+
+function reverseCell(l, editable) {
+  const lot = l.lot_size || 1;
+  const pos = () => (l.side === "SELL" ? -1 : 1) * l.lots * lot;  // the leg's signed quantity
+  const act = () => (pos() < 0 ? "BUY" : "SELL");
+  const after = () => l.reverse ? `${act()} ${int(Math.abs(pos()) + l.reverse)} → ${pos() < 0 ? "+" : "-"}${int(l.reverse)}` : "";
+  if (!editable) return el("span", { class: l.reverse ? "" : "muted" }, l.reverse ? after() : "square off");
+  const note = el("span", { class: "muted adj-net" });
+  const how = el("select", { onchange: () => { qty.value = Math.abs(pos()) * 2; upd(); } },
+    el("option", { value: "", selected: !l.reverse }, "square off"),
+    el("option", { value: "rev", selected: !!l.reverse }, "reverse"));
+  // the total exit order, e.g. 400 for a -200 leg (square off 200 + 200 the other way)
+  const qty = el("input", { type: "number", class: "qty-in", min: String(Math.abs(pos()) + lot), step: String(lot),
+    value: l.reverse ? Math.abs(pos()) + l.reverse : Math.abs(pos()) * 2, oninput: () => upd() });
+  const upd = () => {
+    const extra = (Number(qty.value) || 0) - Math.abs(pos());
+    const ok = extra >= lot && extra % lot === 0;
+    qty.hidden = !how.value;
+    qty.classList.toggle("bad", !!how.value && !ok);
+    qty.title = ok ? `Total exit order. Squares off ${int(Math.abs(pos()))}, then ${int(extra)} more` : `More than ${int(Math.abs(pos()))}, in steps of the lot size (${lot})`;
+    l.reverse = how.value && ok ? extra : 0;
+    note.textContent = l.reverse ? `→ ${pos() < 0 ? "+" : "-"}${int(l.reverse)}` : "";
+    touch();
+  };
+  qty.hidden = !l.reverse;
+  note.textContent = l.reverse ? `→ ${pos() < 0 ? "+" : "-"}${int(l.reverse)}` : "";
+  l._repaintRev = () => {  // lots / side changed: keep the extra, show the new total and direction
+    qty.min = String(Math.abs(pos()) + lot);
+    if (l.reverse) qty.value = Math.abs(pos()) + l.reverse;
+    note.textContent = l.reverse ? `→ ${pos() < 0 ? "+" : "-"}${int(l.reverse)}` : "";
+  };
+  return el("span", { class: "adj" }, how, qty, note);
 }
 
 function openPicker(kind) {
@@ -500,10 +550,12 @@ function secExits(f) {
     el("h3", {}, "Exit rules"),
     el("div", { class: "help" }, f.mode === "watch"
       ? "When any ticked rule is met you get an alert and the legs are marked closed at their last price. No orders are sent."
-      : "When any ticked rule is met, every open leg is squared off at market (shorts are bought back first)."),
+      : "When any ticked rule is met, every open leg is squared off at market (shorts are bought back first), or reversed if its On exit says so."),
     rule(f, "expr", "Custom", [exprBox(x.expr, "expr", f.legs)]),
     rule(f, "target", "Target", ["combined profit reaches ₹", numIn(x.target, "value", { min: "0", step: "100" })]),
     rule(f, "stoploss", "Stop loss", ["combined loss reaches ₹", numIn(x.stoploss, "value", { min: "0", step: "100" })]),
+    rule(f, "floor", "P&L floor", ["exit if the combined P&L falls below ₹", numIn(x.floor, "value", { step: "100" }),
+      el("span", { class: "muted", style: "font-size:11px" }, "(protects a profit, e.g. 1500; a loss works too, e.g. -500)")]),
     rule(f, "trail", "Trailing stop", ["once profit reaches ₹", numIn(x.trail, "activate", { step: "100" }), "exit if it falls ₹", numIn(x.trail, "trail", { min: "0", step: "50" }), "from its peak"]),
     rule(f, "time", "Time", ["exit at", timeIn(x.time, "at"), "IST"]),
     rule(f, "spot", "Price level", ["exit if", textIn(x.spot, "symbol", { style: "width:130px", placeholder: "NIFTY" }), "goes above", numIn(x.spot, "above", { step: "0.05" }), "or below", numIn(x.spot, "below", { step: "0.05" })]),
@@ -538,7 +590,11 @@ function patchLive() {
     p.textContent = l.pnl != null ? signed(l.pnl, 0) : "-";
     p.className = `num ${cls(l.pnl)}`;
     const s = tr.querySelector('[data-c="status"]');
-    const [label, why, tone] = legStatus(l.status, a.mode);
+    let [label, why, tone] = legStatus(l.status, a.mode);
+    const rev = l.reverse_sent, dir = l.qty < 0 ? "long" : "short";
+    if (rev && l.status === "exiting") { label = "exiting + reverse"; why = `Exit order sent for ${int(Math.abs(l.qty) + rev)}: squares off ${int(Math.abs(l.qty))} and opens ${dir} ${int(rev)}`; }
+    if (rev && l.status === "closed") { label = `closed · now ${dir} ${int(rev)}`; why = `Squared off, and the same order left you ${dir} ${int(rev)}. That new position is yours; this algo does not watch it`; }
+    if (l.held && a.mode === "enter" && a.state === "waiting" && l.status === "open") { label = "held · waiting"; why = "Held position, adopted at your average price. Exit rules start once the entry condition is met"; }
     s.textContent = label + (l.loss_pct != null && A.form.exits.leg_sl.on ? ` (${l.loss_pct >= 0 ? "-" : "+"}${Math.abs(l.loss_pct).toFixed(0)}%)` : "");
     s.title = why + (l.note ? `\n${l.note}` : "");
     s.className = `l lst ${tone}`;
@@ -606,27 +662,28 @@ function legStatus(status, mode) {
 
 // Before the algo starts: what will happen to this leg when you press Start.
 function draftStatus(mode, l, qty) {
-  if (mode === "enter" && !l.held) return ["not entered", "The algo places this order when its entry condition is met after Start", "muted"];
+  if (mode === "enter" && !l.held) return ["new · not entered", "A new trade: the algo places this order when its entry condition is met after Start", "muted"];
   if (mode === "watch") return ["not started", "Starts being tracked, from its price at that moment, when you press Start", "muted"];
   if (!A.posQty) return ["checking…", "Looking up your positions", "muted"];
   const held = A.posQty.get(Number(l.token)) || 0;
   if (!held) return ["not held", "You have no open position in this. Start will refuse until you do", "down"];
   if ((held > 0) !== (qty > 0)) return ["wrong side", `You are ${held > 0 ? "long" : "short"} ${Math.abs(held)}, but this leg says ${l.side}. Start will refuse`, "down"];
   if (Math.abs(qty) > Math.abs(held)) return ["too many", `This leg is ${Math.abs(qty)} but you hold ${Math.abs(held)}. Start will refuse`, "down"];
-  return ["held ✓", `You hold ${Math.abs(held)}${Math.abs(qty) < Math.abs(held) ? `; this algo watches ${Math.abs(qty)} of it` : ""}. Ready to monitor`, "up"];
+  return ["held ✓", `You hold ${Math.abs(held)}${Math.abs(qty) < Math.abs(held) ? `; this algo covers ${Math.abs(qty)} of it` : ""}. Ready to monitor`, "up"];
 }
 
 function paintLive(box, a) {
   const x = a.exits;
   const stat = (k, v, c = "", big = false) => el("div", {}, el("div", { class: "k" }, k), el("div", { class: `v ${big ? "big" : ""} ${c}` }, v));
   const kids = [
-    a.state === "waiting" ? stat("Combined P&L", "not entered", "muted", true)
+    a.state === "waiting" && !a.legs.some((l) => l.status === "open") ? stat("Combined P&L", "not entered", "muted", true)
+      : a.state === "waiting" ? stat("Held P&L (waiting)", signed(a.pnl, 0), cls(a.pnl), true)
       : stat(a.state === "done" ? "Realised P&L" : "Combined P&L", signed(a.pnl, 0), cls(a.pnl), true),
     stat("Peak", a.peak != null ? signed(a.peak, 0) : "-"),
     stat("Target", x.target.on ? `₹${int(x.target.value)}` : "off", x.target.on ? "up" : "muted"),
     stat("Stop loss", x.stoploss.on ? `-₹${int(x.stoploss.value)}` : "off", x.stoploss.on ? "down" : "muted"),
     stat("Trailing stop", a.trail_stop != null ? signed(a.trail_stop, 0) : x.trail.on ? `starts at ₹${int(x.trail.activate)}` : "off", a.trail_stop != null ? "" : "muted"),
-    el("div"),
+    x.floor?.on ? stat("P&L floor", `below ${signed(x.floor.value, 0)}`, "down") : el("div"),
   ];
   // meter from -SL to +target (or a symmetric range around the P&L when those are off)
   const span = Math.max(Math.abs(a.pnl || 0) * 1.4, Math.abs(a.peak || 0) * 1.2, 1000);

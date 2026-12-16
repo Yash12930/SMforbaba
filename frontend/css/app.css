@@ -341,8 +341,10 @@ select.grp { border: 1px solid var(--border); }
 .toast.ok { border-left-color: var(--up); }
 #al-sound.off { color: var(--faint); }
 td.lst { cursor: help; white-space: nowrap; }
-select.lk, span.lk { font-size: 11px; }
-.lk.held { color: var(--accent); } .lk.new { color: var(--warn); }
+input.qty-in { width: 78px; }
+input.qty-in.bad { border-color: var(--down); color: var(--down); }
+.adj { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+.adj-net { font-size: 11px; }
 td.lst.up { color: var(--up); } td.lst.down { color: var(--down); } td.lst.warn { color: var(--warn); } td.lst.muted { color: var(--muted); }
 .toast.alert { border-left-color: var(--warn); border-color: var(--warn); cursor: pointer; }
 .toast.alert b { color: var(--warn); display: block; margin-bottom: 3px; }
