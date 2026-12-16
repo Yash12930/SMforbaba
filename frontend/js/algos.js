@@ -225,6 +225,7 @@ async function action(kind) {
       if (!confirm(`Start watching "${f.name}"?\n\nIt tracks ${f.legs.length} leg(s) from their prices right now and alerts you when a rule is met. No orders are sent.`)) return;
     } else {
       let what = (() => {
+          if (!f.legs.length) return "No legs: it only runs the rules below";
           // spell out every order it will send, so nothing comes as a surprise
           const orders = [];
           for (const l of f.legs) {
@@ -377,7 +378,7 @@ function secLegs(f, a) {
     el("h3", {}, "Legs", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.legs.length ? `${f.legs.length} leg(s)` : "")),
     grouped && editable ? el("div", { class: "help" }, "Each added batch goes to the next group: A, then B.") : null,
     f.legs.length ? el("table", { class: "grid legs2", id: "al-legs" }, el("thead", {}, head), el("tbody", {}, ...rows))
-      : el("div", { class: "help" }, "No legs yet."),
+      : el("div", { class: "help" }, f.mode === "enter" ? "No legs. Optional when a rule sends orders or executes a basket." : "No legs yet."),
     el("div", { class: "block-warn", id: "al-block", hidden: true }),  // why Start would be refused (paintDraftLegs)
     tools);
   if (A.picker && editable) sec.append(A.picker === "positions" ? positionsPicker(f) : searchPicker(f));

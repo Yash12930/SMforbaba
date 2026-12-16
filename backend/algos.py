@@ -370,8 +370,10 @@ class AlgoEngine:
                 raise AlgoError("already running")
             if not self.data.ready:
                 raise AlgoError("data feed is not ready")
-            if not a["legs"]:
-                raise AlgoError("add at least one leg")
+            sends = lambda rs: any(r["then"] in ("orders", "basket") for r in rs or [])
+            # no legs is fine when a rule sends orders / executes a basket: the algo is just "when X, do Y"
+            if not a["legs"] and (a["mode"] == "watch" or not (sends(a.get("entry_rules")) or sends(a.get("rules")))):
+                raise AlgoError("add at least one leg, or a rule that sends orders or executes a basket")
             ex = a["exits"]
             if not any(ex[k]["on"] for k in ex) and not a.get("rules") and a["mode"] != "enter":
                 raise AlgoError("turn on at least one exit rule")
@@ -428,8 +430,8 @@ class AlgoEngine:
                     # adopted at your average price; a leg bigger than (or opposite to) what you hold gets the
                     # difference ordered at entry, a leg you don't hold at all is ordered like a new trade
                     self._adopt_positions(a, held)
-                if a["entry"]["type"] == "custom" and not any(r["then"] == "enter" for r in a.get("entry_rules") or []):
-                    raise AlgoError("entry is by custom rule: add an entry rule that enters")
+                if a["entry"]["type"] == "custom" and not (a.get("entry_rules") or []):
+                    raise AlgoError("entry is by custom rule: add an entry rule")
                 no_orders = not any(l["status"] == "pending" or l.get("adjust") for l in a["legs"]) and not any(
                     r["then"] in ("orders", "basket") for r in (a.get("entry_rules") or []) + (a.get("rules") or []))
                 if no_orders and not any(ex[k]["on"] for k in ex) and not a.get("rules"):
@@ -968,6 +970,14 @@ class AlgoEngine:
                 self._log(a, f"{res[6:]}. Open legs are left as they are")
                 return
             entered_by = res[7:] if res and res.startswith("enter: ") else None
+            ers = a.get("entry_rules") or []
+            if not entered_by and ers and all(r["then"] != "enter" and r["fired"] >= r["times"] for r in ers) \
+                    and (a["entry"]["type"] == "custom" or not a["legs"]) \
+                    and not any(o["status"] == "sent" for o in a.get("orders") or []):  # its orders' fills are logged first
+                # nothing left that can enter or fire: done, rather than waiting forever
+                a.update(state="done", ended=_now())
+                self._log(a, "Every entry rule has fired; nothing left to do")
+                return
             if entered_by or self._entry_met(a):
                 self._log(a, f"{entered_by or 'Entry condition met'}; placing entry orders", notify="condition")
                 a["state"] = "entering"
