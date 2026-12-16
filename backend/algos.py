@@ -38,6 +38,8 @@ import uuid
 from datetime import datetime
 from typing import Any, Callable, Optional
 
+from . import baskets
+
 from .config import DATA_DIR
 from .expr.evaluator import Evaluator, ExprError, LOADING
 from .expr.formula import to_bool
@@ -93,7 +95,7 @@ class AlgoEngine:
                  interval: float = 1.0, state_file=STATE_FILE, desk: str = "main") -> None:
         self._get_data = get_data
         self._get_broker = get_broker
-        self._place = place   # (token, side, qty, order_type, price, product) -> order id; raises on rejection
+        self._place = place   # (token, side, qty, order_type, price, product, trigger_price=0) -> order id; raises on rejection
         self.hub = hub
         self.ev = evaluator
         self.interval = max(0.5, interval)
@@ -188,9 +190,12 @@ class AlgoEngine:
             if not when:
                 raise AlgoError(f"{label.lower()} {n}: write its condition")
             then = r.get("then") or act
-            if then not in (act, "orders"):
-                raise AlgoError(f"{label.lower()} {n}: then must be {act} or orders")
-            if then == "orders" and mode == "watch":
+            if then not in (act, "orders", "basket"):
+                raise AlgoError(f"{label.lower()} {n}: then must be {act}, orders or basket")
+            basket = str(r.get("basket") or "") if then == "basket" else ""
+            if then == "basket" and not baskets.get(basket):
+                raise AlgoError(f"{label.lower()} {n}: pick the basket to execute")
+            if then in ("orders", "basket") and mode == "watch":
                 raise AlgoError(f"{label.lower()} {n}: a watch-only algo never sends orders; choose exit (alert)")
             times = int(r.get("times") or 1)
             if not 1 <= times <= MAX_RULE_TIMES:
@@ -218,7 +223,7 @@ class AlgoEngine:
             if then == "orders" and not actions:
                 raise AlgoError(f"{label.lower()} {n}: add at least one order, or choose exit")
             out.append({"name": str(r.get("name") or "")[:60], "when": when, "then": then, "times": times,
-                        "actions": actions, "stop": bool(r.get("stop")) and then == "orders",
+                        "actions": actions, "basket": basket, "stop": bool(r.get("stop")) and then in ("orders", "basket"),
                         "fired": 0, "armed": True, "now": None, "error": None})
         return out
 
@@ -374,6 +379,8 @@ class AlgoEngine:
                 if key == "entry_rules" and a["mode"] != "enter":
                     continue
                 for n, r in enumerate(a.get(key) or []):
+                    if r.get("then") == "basket" and not baskets.get(r.get("basket") or ""):
+                        raise AlgoError(f"{label.lower()} {n + 1}: its basket was deleted; pick another")
                     try:
                         self.ev.evaluate(r["when"], f"{a['id']}:check")
                     except ExprError as e:
@@ -424,7 +431,7 @@ class AlgoEngine:
                 if a["entry"]["type"] == "custom" and not any(r["then"] == "enter" for r in a.get("entry_rules") or []):
                     raise AlgoError("entry is by custom rule: add an entry rule that enters")
                 no_orders = not any(l["status"] == "pending" or l.get("adjust") for l in a["legs"]) and not any(
-                    r["then"] == "orders" for r in (a.get("entry_rules") or []) + (a.get("rules") or []))
+                    r["then"] in ("orders", "basket") for r in (a.get("entry_rules") or []) + (a.get("rules") or []))
                 if no_orders and not any(ex[k]["on"] for k in ex) and not a.get("rules"):
                     raise AlgoError("nothing to do: no orders to send and no exit rules")
                 en = a["entry"]
@@ -668,7 +675,7 @@ class AlgoEngine:
                 if self._rule_value(a, key, n, r):
                     return f"enter: {rule_label} {n + 1}{' (' + r['name'] + ')' if r.get('name') else ''} is TRUE: {r['when']}"
                 continue
-            if r.get("then") != "orders" or r["fired"] >= r["times"]:
+            if r.get("then") not in ("orders", "basket") or r["fired"] >= r["times"]:
                 continue
             v = self._rule_value(a, key, n, r)
             if v is None:
@@ -684,7 +691,8 @@ class AlgoEngine:
             self._log(a, f"{label} is TRUE: {r['when']}" + (f" (time {r['fired']} of {r['times']})" if r["times"] > 1 else ""),
                       "warn", notify="condition")
             pos = None
-            for x in r["actions"]:
+            actions = r["actions"] if r["then"] == "orders" else self._basket_actions(a, r, label)
+            for x in actions:
                 side, qty = x["side"], x["qty"]
                 if side == "CLOSE":
                     if pos is None:
@@ -703,6 +711,24 @@ class AlgoEngine:
             if r.get("stop"):
                 return f"stop: {label} stops the algo"
         return None
+
+    def _basket_actions(self, a: dict, r: dict, label: str) -> list[dict]:
+        """The orders of a rule's basket as it is now (buys first), as rule actions with their own order details."""
+        b = baskets.get(r.get("basket") or "")
+        if not b:
+            self._log(a, f"{label}: its basket was deleted; nothing sent", "error")
+            return []
+        self._log(a, f"{label}: executing basket {b['name']} ({len(b['items'])} order(s))")
+        out = []
+        for it in sorted(b["items"], key=lambda x: x["side"] != "BUY"):
+            inst = self.data.instruments.by_key.get(it["key"])
+            if not inst:
+                self._log(a, f"{label}: {it['key']} is not listed any more; skipped", "error")
+                continue
+            out.append({"token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange, "lot_size": inst.lot_size,
+                        "side": it["side"], "qty": it["qty"], "order_type": it["order_type"], "price": it["price"],
+                        "trigger_price": it["trigger_price"], "product": it["product"]})
+        return out
 
     def _track_rule_orders(self, a: dict) -> None:
         if not any(o["status"] == "sent" for o in a.get("orders") or []):
@@ -775,7 +801,9 @@ class AlgoEngine:
         msg = ""
         self.lock.release()  # don't block the API while the broker call is in flight
         try:
-            oid = str(self._place(l["token"], side, qty, "MARKET", 0.0, a["product"]))
+            # a basket's order keeps its own type, price and product; everything else is a market order
+            oid = str(self._place(l["token"], side, qty, l.get("order_type") or "MARKET", float(l.get("price") or 0),
+                                  l.get("product") or a["product"], float(l.get("trigger_price") or 0)))
         except Exception as e:
             msg = getattr(e, "detail", None) or str(e)
             oid = None

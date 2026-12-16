@@ -1,0 +1,244 @@
+// Baskets: named lists of orders placed together. Filled from the order ticket, the Strategy Builder and Algos;
+// edited and executed in the Baskets tab; an algo rule can execute one.
+import { api, Feed } from "./api.js";
+import { px, int, el, toast, instLabel } from "./fmt.js";
+import { getOrderMode } from "./orders.js";
+
+const B = { list: [], sel: null, form: null, dirty: false, loaded: false, searchQ: "" };
+const TYPES = ["MARKET", "LIMIT", "SL", "SL-M"];
+
+export async function loadBaskets() {
+  try { B.list = await api("/api/baskets"); B.loaded = true; } catch (e) { toast(`Baskets: ${e.message}`, "err"); }
+  return B.list;
+}
+export const getBaskets = () => B.list;
+
+// ---------------------------------------------------------------- adding from elsewhere
+// Ask which basket (or a new one), then add the orders: [{token, side, qty, product, order_type, price, trigger_price}].
+export async function addToBasket(items, what = "") {
+  if (!items.length) { toast("Nothing to add", "err"); return false; }
+  const pick = await chooseBasket(`Add ${what || `${items.length} order(s)`} to basket`);
+  if (!pick) return false;
+  try {
+    const b = pick.id
+      ? await api(`/api/baskets/${pick.id}/items`, { method: "POST", body: { items } })
+      : await api("/api/baskets", { method: "POST", body: { name: pick.name, items } });
+    localStorage.setItem("bk-last", b.id);
+    upsert(b);
+    if (B.sel === b.id && !B.dirty) { B.form = toForm(b); renderDetail(); }
+    renderList();
+    toast(`Added to basket "${b.name}" (${b.items.length} order(s))`, "ok");
+    return true;
+  } catch (e) { toast(e.message, "err"); return false; }
+}
+
+// a small dialog: existing baskets (last used first), or a new one by name. Resolves {id} / {name} / null.
+function chooseBasket(title) {
+  return new Promise(async (resolve) => {
+    if (!B.loaded) await loadBaskets();
+    const last = localStorage.getItem("bk-last");
+    const list = [...B.list].sort((a, b) => (b.id === last) - (a.id === last));
+    const name = el("input", { class: "field", placeholder: "New basket name", value: B.list.length ? "" : "Basket 1" });
+    const done = (v) => { bg.remove(); resolve(v); };
+    const create = () => done({ name: name.value.trim() || `Basket ${B.list.length + 1}` });
+    name.addEventListener("keydown", (e) => { if (e.key === "Enter") create(); });
+    const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) done(null); } },
+      el("div", { class: "modal" },
+        el("div", { class: "mh", style: "background:var(--panel-3)" }, el("span", { class: "sym" }, title)),
+        el("div", { class: "mb" },
+          list.length ? el("div", { class: "bk-pick" }, ...list.map((b) => el("button", { class: `btn ${b.id === last ? "primary" : ""}`, onclick: () => done({ id: b.id }) },
+            el("span", {}, b.name), el("span", { class: "muted" }, `${b.items.length} order(s)`)))) : null,
+          el("div", { style: "display:flex; gap:8px" }, name, el("button", { class: "btn", onclick: create }, "New basket"))),
+        el("div", { class: "mf" }, el("span", { class: "spacer" }), el("button", { class: "btn", onclick: () => done(null) }, "Cancel"))));
+    document.body.append(bg);
+    if (!list.length) name.focus();
+  });
+}
+
+// ---------------------------------------------------------------- the Baskets tab
+export async function initBaskets() {
+  document.getElementById("bk-new").addEventListener("click", newBasket);
+  Feed.onTicks((batch) => { if (B.form && batch.some((t) => B.form.items.some((i) => i.token === t.token))) paintLtp(); });
+  await loadBaskets();
+  renderList();
+  if (B.list.length) select(B.list[0].id); else renderEmpty();
+}
+
+export async function refreshBaskets() {
+  if (B.dirty) return;
+  await loadBaskets();
+  if (B.sel && !B.list.some((b) => b.id === B.sel)) B.sel = null;
+  renderList();
+  if (B.sel) select(B.sel); else if (B.list.length) select(B.list[0].id); else renderEmpty();
+}
+
+const current = () => B.list.find((b) => b.id === B.sel);
+function upsert(b) { const i = B.list.findIndex((x) => x.id === b.id); if (i >= 0) B.list[i] = b; else B.list.push(b); }
+const toForm = (b) => ({
+  id: b.id, name: b.name,
+  items: b.items.filter((it) => it.instrument).map((it) => ({ ...it, token: it.instrument.token, inst: it.instrument })),
+  missing: b.items.filter((it) => !it.instrument).map((it) => it.key),
+});
+
+function renderEmpty() {
+  document.getElementById("bk-detail").replaceChildren(el("div", { class: "empty", style: "padding:60px" },
+    "No baskets. Add orders from the order ticket (Add to basket), the Strategy Builder or Algos, or click “+ New basket”."));
+}
+
+function renderList() {
+  const box = document.getElementById("bk-list");
+  if (!box) return;
+  document.getElementById("bk-summary").textContent = B.list.length ? `${B.list.length} basket(s) · orders: ${getOrderMode().toUpperCase()}` : "";
+  if (!B.list.length) { box.replaceChildren(el("div", { class: "empty" }, "No baskets")); return; }
+  box.replaceChildren(...B.list.map((b) => el("div", { class: `algo-card ${b.id === B.sel ? "sel" : ""}`, onclick: () => select(b.id) },
+    el("div", { class: "row" }, el("span", { class: "nm" }, b.name)),
+    el("div", { class: "row" }, el("span", { class: "sub" }, `${b.items.length} order(s)` +
+      (b.items.length ? ` · ${b.items.filter((i) => i.side === "BUY").length} buy, ${b.items.filter((i) => i.side === "SELL").length} sell` : ""))))));
+}
+
+function select(id) {
+  if (B.dirty && id !== B.sel && !confirm("Discard unsaved changes?")) return;
+  B.sel = id; B.dirty = false;
+  const b = current();
+  B.form = b ? toForm(b) : null;
+  renderList();
+  if (B.form) renderDetail(); else renderEmpty();
+}
+
+async function newBasket() {
+  if (B.dirty && !confirm("Discard unsaved changes?")) return;
+  try {
+    const b = await api("/api/baskets", { method: "POST", body: { name: `Basket ${B.list.length + 1}`, items: [] } });
+    upsert(b); B.dirty = false; select(b.id);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+const touch = () => { B.dirty = true; const s = document.getElementById("bk-save"); if (s) s.disabled = false; };
+const itemBody = (it) => ({ token: it.token, side: it.side, qty: Number(it.qty) || 0, product: it.product, order_type: it.order_type,
+  price: Number(it.price) || 0, trigger_price: Number(it.trigger_price) || 0 });
+
+async function save(quiet = false) {
+  const f = B.form;
+  try {
+    const b = await api(`/api/baskets/${f.id}`, { method: "PUT", body: { name: f.name, items: f.items.map(itemBody) } });
+    upsert(b); B.dirty = false; B.form = toForm(b);
+    renderList(); renderDetail();
+    if (!quiet) toast("Saved", "ok");
+    return true;
+  } catch (e) { toast(e.message, "err"); return false; }
+}
+
+async function execute() {
+  if (B.dirty && !(await save(true))) return;
+  const f = B.form;
+  if (!f.items.length) { toast("The basket is empty", "err"); return; }
+  const mode = getOrderMode();
+  const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
+  const lines = [...f.items].sort((a, b) => (a.side !== "BUY") - (b.side !== "BUY")).map((it) => `  ${it.side} ${int(it.qty)} ${it.inst.symbol} · ${priceText(it)} · ${it.product}`);
+  if (!confirm(`Execute basket "${f.name}"?\n\n${lines.join("\n")}\n\nBuys first. Using ${where}.`)) return;
+  try {
+    const res = await api(`/api/baskets/${f.id}/execute`, { method: "POST" });
+    const bad = res.results.filter((r) => !r.ok);
+    const sym = (tok) => f.items.find((i) => i.token === tok)?.inst.symbol || tok;
+    if (bad.length) toast(`${res.results.length - bad.length} placed, ${bad.length} failed: ${bad.map((b) => `${sym(b.token)}: ${b.error}`).join("; ")}`, "err");
+    else toast(`Basket "${f.name}" executed: ${res.results.length} order(s)`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+const priceText = (it) => it.order_type === "MARKET" ? "MKT" : it.order_type === "LIMIT" ? `LMT ${px(it.price)}`
+  : it.order_type === "SL" ? `SL ${px(it.price)} trg ${px(it.trigger_price)}` : `SL-M trg ${px(it.trigger_price)}`;
+
+function renderDetail() {
+  const f = B.form, box = document.getElementById("bk-detail");
+  const name = el("input", { class: "nm", value: f.name, oninput: (e) => { f.name = e.target.value; touch(); } });
+  const head = el("div", { class: "ad-head" }, name, el("span", { class: "spacer" }),
+    el("button", { class: "btn small", id: "bk-save", disabled: !B.dirty, onclick: () => save() }, "Save"),
+    el("button", { class: "btn small primary", onclick: execute }, "Execute"),
+    el("button", { class: "btn small", onclick: remove }, "Delete"));
+  const cols = ["Instrument", "Side", "Lots", "Qty", "Product", "Type", "Price", "Trigger", "LTP", ""];
+  const rows = f.items.map((it, i) => itemRow(f, it, i));
+  const sec = el("div", { class: "ad-sec" },
+    el("h3", {}, "Orders", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.items.length ? `${f.items.length} order(s)` : "")),
+    f.missing.length ? el("div", { class: "block-warn" }, `Not listed any more (removed on Save): ${f.missing.join(", ")}`) : null,
+    f.items.length ? el("table", { class: "grid legs2", id: "bk-items" },
+      el("thead", {}, el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Side", "Product", "Type"].includes(h) ? "l" : "" }, h)))),
+      el("tbody", {}, ...rows)) : el("div", { class: "help" }, "No orders yet."),
+    el("div", { class: "help", style: "margin-top:8px" }, "Execute places every order on this desk, buys first."),
+    searchBox(f));
+  box.replaceChildren(head, sec);
+  Feed.subscribe(f.items.map((i) => i.token));
+  paintLtp();
+}
+
+function itemRow(f, it, i) {
+  const lot = it.inst.lot_size || 1;
+  const sel = (key, opts, after) => el("select", { onchange: (e) => { it[key] = e.target.value; touch(); if (after) after(); } },
+    ...opts.map((o) => el("option", { selected: o === it[key] }, o)));
+  const num = (key, attrs = {}) => el("input", { type: "number", value: it[key] || "", ...attrs, oninput: (e) => { it[key] = e.target.value; touch(); } });
+  const lotsIn = el("input", { type: "number", min: "1", value: it.qty / lot, oninput: (e) => {
+    const n = Math.max(1, Math.round(Number(e.target.value) || 1)); it.qty = n * lot; qtyIn.value = it.qty; touch(); } });
+  const qtyIn = el("input", { type: "number", class: "qty-in", min: String(lot), step: String(lot), value: it.qty, oninput: (e) => {
+    const q = Number(e.target.value) || 0, ok = q >= lot && q % lot === 0;
+    qtyIn.classList.toggle("bad", !ok);
+    if (ok) { it.qty = q; lotsIn.value = q / lot; touch(); } } });
+  const needPrice = ["LIMIT", "SL"].includes(it.order_type), needTrig = ["SL", "SL-M"].includes(it.order_type);
+  const products = ["NSE", "BSE"].includes(it.inst.exchange) ? ["CNC", "MIS"] : ["NRML", "MIS"];
+  if (!products.includes(it.product)) it.product = products[0];
+  return el("tr", { dataset: { token: it.token } },
+    el("td", { class: "l" }, instLabel(it.inst)),
+    el("td", { class: "l" }, sel("side", ["BUY", "SELL"])),
+    el("td", {}, lotsIn), el("td", { class: "num q" }, qtyIn),
+    el("td", { class: "l" }, sel("product", products)),
+    el("td", { class: "l" }, sel("order_type", TYPES, renderDetail)),
+    el("td", {}, needPrice ? num("price", { step: it.inst.tick_size || 0.05, class: "w80" }) : el("span", { class: "muted" }, "-")),
+    el("td", {}, needTrig ? num("trigger_price", { step: it.inst.tick_size || 0.05, class: "w80" }) : el("span", { class: "muted" }, "-")),
+    el("td", { class: "num", "data-c": "ltp" }, "-"),
+    el("td", {}, el("button", { class: "act", title: "Remove", onclick: () => { f.items.splice(i, 1); touch(); renderDetail(); } }, "×")));
+}
+
+function paintLtp() {
+  for (const tr of document.querySelectorAll("#bk-items tbody tr")) {
+    const t = Feed.get(Number(tr.dataset.token));
+    tr.querySelector('[data-c="ltp"]').textContent = t ? px(t.ltp) : "-";
+  }
+}
+
+// add instruments right here: search (strike / CE / PE / expiry like 5 JAN), then B or S
+function searchBox(f) {
+  const out = el("div", { class: "pl" });
+  const q = el("input", { type: "text", class: "in", placeholder: "Add: NIFTY 26000 CE · SENSEX 5 JAN · RELIANCE", style: "flex:1", value: B.searchQ || "" });
+  let t = null;
+  const run = () => {
+    B.searchQ = q.value;
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      if (!q.value.trim()) { out.replaceChildren(); return; }
+      try {
+        const res = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=40&options=true`)).filter((i) => i.tradable);
+        out.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "pr", style: "grid-template-columns:1fr auto auto" },
+          el("span", {}, instLabel(i)),
+          el("button", { class: "act b", title: "Add as BUY", onclick: () => add(i, "BUY") }, "B"),
+          el("button", { class: "act s", title: "Add as SELL", onclick: () => add(i, "SELL") }, "S"))) : [el("div", { class: "empty" }, "No match")]));
+      } catch (e) { out.replaceChildren(el("div", { class: "empty" }, e.message)); }
+    }, 150);
+  };
+  q.addEventListener("input", run);
+  if (q.value) run();
+  function add(i, side) {
+    f.items.push({ token: i.token, inst: i, side, qty: i.lot_size || 1, product: ["NSE", "BSE"].includes(i.exchange) ? "CNC" : "NRML",
+      order_type: "MARKET", price: 0, trigger_price: 0 });
+    touch(); renderDetail();
+  }
+  return el("div", { class: "picker", style: "margin-top:12px" }, el("div", { class: "ph" }, q), out);
+}
+
+async function remove() {
+  const f = B.form;
+  if (!confirm(`Delete basket "${f.name}"?`)) return;
+  try {
+    await api(`/api/baskets/${f.id}`, { method: "DELETE" });
+    B.list = B.list.filter((b) => b.id !== f.id); B.dirty = false; B.sel = null; B.form = null;
+    renderList();
+    if (B.list.length) select(B.list[0].id); else renderEmpty();
+  } catch (e) { toast(e.message, "err"); }
+}

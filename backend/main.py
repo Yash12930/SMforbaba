@@ -16,7 +16,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, watchlists
+from . import baskets, config, watchlists
 from .greeks import expiry_close, greeks, implied_vol, years_to_expiry
 from .hub import Client, TickHub
 from .paper import PaperBroker
@@ -60,8 +60,10 @@ class Desk:
     def paper(self) -> bool:
         return self.broker is paper
 
-    def _algo_place(self, token: int, side: str, qty: int, order_type: str, price: float, product: str) -> str:
-        return _place(OrderIn(token=token, side=side, qty=qty, order_type=order_type, price=price, product=product), self)
+    def _algo_place(self, token: int, side: str, qty: int, order_type: str, price: float, product: str,
+                    trigger_price: float = 0) -> str:
+        return _place(OrderIn(token=token, side=side, qty=qty, order_type=order_type, price=price,
+                              trigger_price=trigger_price, product=product), self)
 
 
 desks = {"main": Desk("main", broker, config.DATA_DIR / "algos.json")}
@@ -478,6 +480,97 @@ def place_basket(b: BasketIn, request: Request):
         except HTTPException as e:
             results.append({"token": o.token, "ok": False, "error": e.detail})
     return {"results": results}
+
+
+# -- baskets ------------------------------------------------------------------
+class BasketItemIn(BaseModel):
+    token: int
+    side: str = "BUY"
+    qty: int
+    product: str = "NRML"
+    order_type: str = "MARKET"
+    price: float = 0
+    trigger_price: float = 0
+
+
+class BasketSaveIn(BaseModel):
+    name: Optional[str] = None
+    items: Optional[list[BasketItemIn]] = None
+
+
+def _basket_items(items: list[BasketItemIn]) -> list[dict]:
+    try:
+        return [baskets.clean_item(it.model_dump(), _inst(it.token)) for it in items]
+    except baskets.BasketError as e:
+        raise HTTPException(400, str(e))
+
+
+def _basket_out(b: dict) -> dict:
+    items = []
+    for it in b["items"]:
+        inst = data.instruments.by_key.get(it["key"]) if data.ready else None
+        items.append({**it, "instrument": inst.to_dict() if inst else None})
+    return {"id": b["id"], "name": b["name"], "items": items}
+
+
+@app.get("/api/baskets")
+def get_baskets():
+    return [_basket_out(b) for b in baskets.all_baskets()]
+
+
+@app.post("/api/baskets")
+def create_basket(body: BasketSaveIn):
+    _require_ready()
+    return _basket_out(baskets.create(body.name or "Basket", _basket_items(body.items or [])))
+
+
+@app.put("/api/baskets/{basket_id}")
+def save_basket(basket_id: str, body: BasketSaveIn):
+    _require_ready()
+    items = _basket_items(body.items) if body.items is not None else None
+    try:
+        return _basket_out(baskets.update(basket_id, body.name, items))
+    except KeyError:
+        raise HTTPException(404, "basket not found")
+
+
+@app.post("/api/baskets/{basket_id}/items")
+def add_basket_items(basket_id: str, body: BasketSaveIn):
+    _require_ready()
+    try:
+        return _basket_out(baskets.add_items(basket_id, _basket_items(body.items or [])))
+    except KeyError:
+        raise HTTPException(404, "basket not found")
+    except baskets.BasketError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/baskets/{basket_id}")
+def delete_basket(basket_id: str):
+    try:
+        baskets.delete(basket_id)
+    except KeyError:
+        raise HTTPException(404, "basket not found")
+    return {"ok": True}
+
+
+@app.post("/api/baskets/{basket_id}/execute")
+def execute_basket(basket_id: str, request: Request):
+    """Place every order of the basket on this desk, buys first."""
+    _require_ready()
+    b = baskets.get(basket_id)
+    if not b:
+        raise HTTPException(404, "basket not found")
+    if not b["items"]:
+        raise HTTPException(400, "the basket is empty")
+    orders = []
+    for it in b["items"]:
+        inst = data.instruments.by_key.get(it["key"])
+        if not inst:
+            raise HTTPException(400, f"{it['key']} is not listed any more; remove it from the basket")
+        orders.append(OrderIn(token=inst.token, side=it["side"], qty=it["qty"], order_type=it["order_type"],
+                              price=it["price"], trigger_price=it["trigger_price"], product=it["product"]))
+    return place_basket(BasketIn(orders=orders), request)
 
 
 @app.get("/api/orders")

@@ -3,6 +3,7 @@ import { api, Feed, on } from "./api.js";
 import { px, money, signed, el, expiryLabel, toast, fixed } from "./fmt.js";
 import * as BS from "./bs.js";
 import { fetchChain, getChain } from "./chain.js";
+import { addToBasket } from "./baskets.js";
 
 const COL_EXPIRY = "#338ced", COL_TARGET = "#e76624", COL_PROFIT = "rgba(31,185,74,.14)", COL_LOSS = "rgba(235,98,99,.14)";
 
@@ -207,6 +208,7 @@ export async function initStrategy() {
   document.getElementById("st-add-fut").addEventListener("click", () => addAtm("FUT"));
   document.getElementById("st-clear").addEventListener("click", () => { st.legs = []; renderAll(); });
   document.getElementById("st-place").addEventListener("click", placeBasket);
+  document.getElementById("st-save-basket").addEventListener("click", saveToBasket);
 
   const bind = (id, key, fmt) => {
     const n = document.getElementById(id), v = document.getElementById(`${id}-v`);
@@ -511,17 +513,29 @@ function compactMoney(v) {
 }
 
 // ---------- orders ----------
-async function placeBasket() {
-  const legs = st.legs.filter((l) => l.on);
-  if (!legs.length) { toast("No legs to place", "err"); return; }
+function basketOrders(legs) {
   const product = document.getElementById("st-product").value;
   const otype = document.getElementById("st-otype").value;
-  const lines = legs.map((l) => `${l.side} ${l.lots} x ${l.symbol}${otype === "LIMIT" ? ` @ ${fixed(l.entry)}` : " @ MKT"}`).join("\n");
-  if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}`)) return;
-  const orders = legs.map((l) => ({
+  return legs.map((l) => ({
     token: l.token, side: l.side, qty: l.lots * lotSize(), order_type: otype,
     price: otype === "LIMIT" ? Number(l.entry) : 0, product,
   }));
+}
+
+// the ticked legs as orders in a saved basket (Baskets tab), not placed now
+async function saveToBasket() {
+  const legs = st.legs.filter((l) => l.on);
+  if (!legs.length) { toast("No legs to save", "err"); return; }
+  await addToBasket(basketOrders(legs), `${legs.length} leg(s)`);
+}
+
+async function placeBasket() {
+  const legs = st.legs.filter((l) => l.on);
+  if (!legs.length) { toast("No legs to place", "err"); return; }
+  const otype = document.getElementById("st-otype").value;
+  const lines = legs.map((l) => `${l.side} ${l.lots} x ${l.symbol}${otype === "LIMIT" ? ` @ ${fixed(l.entry)}` : " @ MKT"}`).join("\n");
+  if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}`)) return;
+  const orders = basketOrders(legs);
   try {
     const res = await api("/api/orders/basket", { method: "POST", body: { orders } });
     const bad = res.results.filter((r) => !r.ok);

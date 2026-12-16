@@ -2,6 +2,7 @@
 import { api, Feed, emit } from "./api.js";
 import { px, int, cls, signed, el, instLabel, toast, flash } from "./fmt.js";
 import { addToAlgo } from "./algos.js";
+import { addToBasket } from "./baskets.js";
 
 let mode = { order_mode: "paper", broker: "paper" };
 let posCells = new Map();
@@ -69,14 +70,18 @@ export function openTicket(inst, side = "BUY", opts = {}) {
   const off = Feed.onTicks((b) => { if (b.some((t) => t.token === inst.token)) paintQuote(); });
 
   const close = () => { off(); bg.remove(); };
+  const orderBody = () => ({
+    token: inst.token, side: s, qty: (Number(lots.value) || 0) * (isFO ? inst.lot_size : 1),
+    order_type: otype.value, price: Number(price.value) || 0, trigger_price: Number(trig.value) || 0, product: product.value,
+  });
+  // the same order, kept in a basket instead of sent now
+  const toBasket = el("button", { class: "btn", title: "Add this order to a basket instead of placing it",
+    onclick: async () => { err.textContent = ""; if (await addToBasket([orderBody()], `${s} ${instLabel(inst)}`)) close(); } }, "Add to basket");
   submit.addEventListener("click", async () => {
     err.textContent = "";
     submit.disabled = true;
     try {
-      const body = {
-        token: inst.token, side: s, qty: (Number(lots.value) || 0) * (isFO ? inst.lot_size : 1),
-        order_type: otype.value, price: Number(price.value) || 0, trigger_price: Number(trig.value) || 0, product: product.value,
-      };
+      const body = orderBody();
       const r = await api("/api/orders", { method: "POST", body });
       toast(`${s} ${instLabel(inst)} placed · #${r.order_id}`, "ok");
       close();
@@ -98,7 +103,7 @@ export function openTicket(inst, side = "BUY", opts = {}) {
           el("label", {}, "Price", price)),
         el("div", { class: "row2" }, el("label", {}, "Trigger price", trig), el("span")),
         modeNote(), err),
-      el("div", { class: "mf" }, el("button", { class: "btn", onclick: close }, "Cancel"), submit)));
+      el("div", { class: "mf" }, el("button", { class: "btn", onclick: close }, "Cancel"), toBasket, submit)));
   document.body.append(bg);
   document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
   sync();

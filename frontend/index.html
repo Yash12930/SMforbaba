@@ -54,6 +54,7 @@
         <button class="tab" data-view="strategy">Strategy Builder</button>
         <button class="tab" data-view="algos">Algos</button>
         <button class="tab" data-view="holdings">Holdings</button>
+        <button class="tab" data-view="baskets">Baskets</button>
       </nav>
 
       <!-- chart -->
@@ -129,6 +130,7 @@
               <select class="field" id="st-product" style="width:auto"><option>NRML</option><option>MIS</option></select>
               <select class="field" id="st-otype" style="width:auto"><option value="MARKET">Market</option><option value="LIMIT">Limit @ entry price</option></select>
               <div class="spacer"></div>
+              <button class="btn" id="st-save-basket">Save to basket</button>
               <button class="btn primary" id="st-place">Place basket</button>
             </div>
           </div>
@@ -192,6 +194,18 @@
             <button class="btn small" id="hold-refresh">Refresh</button>
           </div>
           <div class="scroll"><table class="grid" id="hold-table"></table></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-baskets">
+        <div class="toolbar">
+          <button class="btn primary small" id="bk-new">+ New basket</button>
+          <span class="muted" id="bk-summary" style="font-size:12px"></span>
+        </div>
+        <div class="algo-split bk-split">
+          <div class="algo-list" id="bk-list"></div>
+          <div class="splitter" data-split="baskets" data-var="--bk-list-w" data-min="180" data-min-after="420"></div>
+          <div class="algo-detail" id="bk-detail"></div>
         </div>
       </section>
     </main>

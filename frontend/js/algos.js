@@ -1,6 +1,7 @@
 // Algos: build groups of legs with entry / exit rules; the server monitors and acts on them.
 import { api, Feed } from "./api.js";
 import { px, int, cls, signed, el, toast, instLabel, expiryLabel } from "./fmt.js";
+import { addToBasket, getBaskets, loadBaskets } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
 
@@ -46,6 +47,7 @@ export async function initAlgos() {
   };
   layout.addEventListener("click", (e) => { if (e.target.dataset.l) setLayout(e.target.dataset.l); });
   setLayout(localStorage.getItem("al-layout") === "top" ? "top" : "side");
+  await loadBaskets();  // for rules that execute a basket
   try { A.list = await api("/api/algos"); } catch (e) { toast(`Algos: ${e.message}`, "err"); }
   renderList();
   if (A.list.length) select(A.list[0].id); else renderEmpty();
@@ -126,7 +128,7 @@ const sideQty = (q) => `${q > 0 ? "BUY" : "SELL"} ${int(Math.abs(q))}`;
 const signedQty = (q) => `${q > 0 ? "+" : ""}${int(q)}`;
 
 // ---------------------------------------------------------------- selection / form
-const ruleForm = (r) => ({ name: r.name, when: r.when, then: r.then, times: r.times, stop: r.stop, actions: r.actions.map((x) => ({ ...x })) });
+const ruleForm = (r) => ({ name: r.name, when: r.when, then: r.then, times: r.times, stop: r.stop, basket: r.basket || "", actions: r.actions.map((x) => ({ ...x })) });
 
 function toForm(a) {
   return {
@@ -186,7 +188,7 @@ function payload() {
   const f = A.form;
   const body = { name: f.name, mode: f.mode, product: f.product, entry: f.entry, exits: f.exits };
   if (!ACTIVE.includes(current()?.state)) {
-    const out = (r, then) => ({ name: r.name, when: r.when, then, times: Number(r.times) || 1, stop: !!r.stop,
+    const out = (r, then) => ({ name: r.name, when: r.when, then, times: Number(r.times) || 1, stop: !!r.stop, basket: then === "basket" ? r.basket : "",
       actions: then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: Number(x.qty) || 0 })) : [] });
     body.rules = f.rules.map((r) => out(r, f.mode === "watch" ? "exit" : r.then));
     body.entry_rules = f.mode === "enter" ? f.entry_rules.map((r) => out(r, r.then)) : [];
@@ -241,10 +243,11 @@ async function action(kind) {
       const ruleLines = [];
       const sets = [["Entry rule", f.mode === "enter" ? f.entry_rules : []], ["Custom rule", f.rules]];
       for (const [label, rules] of sets) for (const [n, r] of rules.entries()) {
-        if (r.then !== "orders" && r.then !== "enter") continue;
+        if (!["orders", "basket", "enter"].includes(r.then)) continue;
         let now = "";
         try { const t = await api("/api/expr/test", { method: "POST", body: { expr: r.when } }); now = t.ok && t.value === true ? "\n    ⚠ TRUE NOW: fires as soon as it starts" : ""; } catch { /* the server checks it too */ }
-        ruleLines.push(`${label} ${n + 1}: when ${r.when} → ${r.then === "enter" ? "enter" : r.actions.map(actionText).join(", ")}${r.then === "orders" && r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
+        const does = r.then === "enter" ? "enter" : r.then === "basket" ? `execute basket "${basketName(r.basket)}"` : r.actions.map(actionText).join(", ");
+        ruleLines.push(`${label} ${n + 1}: when ${r.when} → ${does}${r.then !== "enter" && r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
       }
       if (ruleLines.length) what += `\n\nCustom rules:\n${ruleLines.join("\n")}`;
       if (!confirm(`Start "${f.name}"?\n\n${what}.\n\nUsing ${where}.`)) return;
@@ -367,7 +370,9 @@ function secLegs(f, a) {
   });
   const tools = editable ? el("div", { style: "display:flex; gap:8px; margin-top:10px" },
     el("button", { class: "btn small", onclick: () => openPicker("positions") }, "+ From my positions"),
-    el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument")) : null;
+    el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument"),
+    el("span", { class: "spacer" }),
+    f.mode === "enter" && f.legs.length ? el("button", { class: "btn small", title: "The legs' orders, as a basket", onclick: () => legsToBasket(f) }, "Save to basket") : null) : null;
   const sec = el("div", { class: "ad-sec" },
     el("h3", {}, "Legs", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.legs.length ? `${f.legs.length} leg(s)` : "")),
     grouped && editable ? el("div", { class: "help" }, "Each added batch goes to the next group: A, then B.") : null,
@@ -377,6 +382,20 @@ function secLegs(f, a) {
     tools);
   if (A.picker && editable) sec.append(A.picker === "positions" ? positionsPicker(f) : searchPicker(f));
   return sec;
+}
+
+const basketName = (id) => getBaskets().find((b) => b.id === id)?.name || "?";
+
+// the orders this algo would send at entry, saved as a basket (unchanged held legs send nothing, so they're left out)
+async function legsToBasket(f) {
+  const items = [];
+  for (const l of f.legs) {
+    const q = l.held ? heldPlan(l)?.order ?? (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1) : (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1);
+    if (!q) continue;
+    items.push({ token: Number(l.token), side: q > 0 ? "BUY" : "SELL", qty: Math.abs(q), product: f.product, order_type: "MARKET" });
+  }
+  const skipped = f.legs.length - items.length;
+  if (await addToBasket(items, `${items.length} leg order(s)`) && skipped) toast(`${skipped} unchanged held leg(s) left out: they send no order`, "ok");
 }
 
 function openPicker(kind) {
@@ -622,16 +641,27 @@ function secCustomRules(f, key = "rules") {
   const cards = rules.map((r, n) => {
     const thenSel = el("select", { onchange: (e) => {
       r.then = e.target.value;
+      if (r.then === "basket" && !r.basket) r.basket = getBaskets()[0]?.id || "";
       if (r.then === "orders" && !r.actions.length && legInsts[0]) r.actions.push({ token: legInsts[0].token, symbol: legInsts[0].symbol, lot_size: legInsts[0].lot_size, side: "BUY", qty: legInsts[0].lot_size });
       touch(); renderDetail();
     } },
       el("option", { value: act, selected: r.then !== "orders" }, entry ? "enter: place the legs' orders" : f.mode === "watch" ? "alert, and close every leg" : "exit: square off every leg"),
-      f.mode === "watch" ? null : el("option", { value: "orders", selected: r.then === "orders" }, "send these orders"));
+      f.mode === "watch" ? null : el("option", { value: "orders", selected: r.then === "orders" }, "send these orders"),
+      f.mode === "watch" ? null : el("option", { value: "basket", selected: r.then === "basket" }, "execute a basket"));
     const body = [];
-    if (r.then === "orders" && f.mode !== "watch") {
-      body.push(...r.actions.map((x, k) => actionRow(r, x, k, legInsts)));
+    if (r.then === "basket" && f.mode !== "watch") {
+      const bks = getBaskets();
+      const gone = !bks.some((b) => b.id === r.basket);  // deleted since: never switch to another one silently
+      body.push(bks.length
+        ? el("select", { class: "bk-sel", onchange: (e) => { r.basket = e.target.value; touch(); renderDetail(); } },
+          gone ? el("option", { value: "", selected: true }, r.basket ? "its basket was deleted: pick one" : "pick a basket") : null,
+          ...bks.map((b) => el("option", { value: b.id, selected: b.id === r.basket }, `${b.name} (${b.items.length} order(s))`)))
+        : el("div", { class: "help" }, "No baskets yet: make one in the Baskets tab."));
+    }
+    if ((r.then === "orders" || r.then === "basket") && f.mode !== "watch") {
+      if (r.then === "orders") body.push(...r.actions.map((x, k) => actionRow(r, x, k, legInsts)));
       body.push(el("div", { class: "rc-opts" },
-        el("button", { class: "btn small", onclick: () => { const i = legInsts[0]; r.actions.push(i ? { token: i.token, symbol: i.symbol, lot_size: i.lot_size, side: "BUY", qty: i.lot_size } : { token: 0, side: "BUY", qty: 0 }); touch(); renderDetail(); } }, "+ Add order"),
+        r.then === "orders" ? el("button", { class: "btn small", onclick: () => { const i = legInsts[0]; r.actions.push(i ? { token: i.token, symbol: i.symbol, lot_size: i.lot_size, side: "BUY", qty: i.lot_size } : { token: 0, side: "BUY", qty: 0 }); touch(); renderDetail(); } }, "+ Add order") : null,
         el("span", { class: "spacer" }),
         el("label", { title: "Re-arms after the condition goes FALSE" }, "fire up to ", numIn(r, "times", { min: "1", max: "100", step: "1", class: "w60" }), " time(s)"),
         el("label", { title: "Stops the algo after its orders are sent" },
@@ -653,10 +683,10 @@ function secCustomRules(f, key = "rules") {
     el("span", { class: "t" }, "Custom"),
     el("div", { class: "body", style: "display:block" },
       el("div", { class: "muted", style: "font-size:12px" }, entry
-        ? "Checked while waiting for entry. TRUE: enter, or send the listed orders to Kite as they are."
+        ? "Checked while waiting for entry. TRUE: enter, send the listed orders, or execute a basket. Each rule acts on its own (OR); combine conditions with AND() in one rule."
         : f.mode === "watch"
           ? "TRUE: alert and mark the legs closed."
-          : "TRUE: square off every leg, or send the listed orders to Kite as they are."),
+          : "TRUE: square off every leg, send the listed orders, or execute a basket. Each rule acts on its own (OR); combine conditions with AND() in one rule."),
       el("fieldset", { class: "plain", disabled: !editable }, ...cards,
         el("button", { class: "btn small", style: "margin-top:8px", onclick: () => { rules.push({ name: "", when: "", then: act, times: 1, stop: false, actions: [] }); touch(); renderDetail(); } }, `+ Add ${label.toLowerCase()}`))));
 }
@@ -713,7 +743,7 @@ function actionRow(r, x, k, legInsts) {
 function ruleStateText(r, a) {
   if (!ACTIVE.includes(a.state) && !r.fired) return "";
   const now = r.error ? `⚠ ${r.error}` : r.now === true ? "TRUE now" : r.now === false ? "FALSE now" : "";
-  if (r.then !== "orders") return ACTIVE.includes(a.state) ? now : "";
+  if (r.then !== "orders" && r.then !== "basket") return ACTIVE.includes(a.state) ? now : "";
   const left = r.fired >= r.times ? "done" : ACTIVE.includes(a.state) ? (r.armed ? "armed" : "waits for FALSE to fire again") : "";
   return [`fired ${r.fired}/${r.times}`, left, now].filter(Boolean).join(" · ");
 }
@@ -829,7 +859,7 @@ function paintDraftLegs() {
   }
   if (f.mode === "enter" && f.legs.length && !ACTIVE.includes(a?.state) && A.posQty) {
     const sends = f.legs.some((l) => !l.held || heldPlan(l).order) ||
-      [...(f.entry_rules || []), ...(f.rules || [])].some((r) => r.then === "orders");
+      [...(f.entry_rules || []), ...(f.rules || [])].some((r) => r.then === "orders" || r.then === "basket");
     const exits = Object.values(f.exits).some((r) => r.on) || (f.rules || []).length;
     if (!sends && !exits) blocked.push("Nothing to do: no orders to send and no exit rules");
   }

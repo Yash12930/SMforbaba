@@ -9,6 +9,7 @@ import { initOrders, setOrderMode } from "./orders.js";
 import { initAlgos } from "./algos.js";
 import { initHoldings, refreshHoldings } from "./holdings.js";
 import { initMovers, setMoversActive } from "./movers.js";
+import { initBaskets, refreshBaskets } from "./baskets.js";
 import { initSplitters } from "./split.js";
 
 let started = false;
@@ -96,6 +97,7 @@ async function start(s) {
   await initAlgos();
   initHoldings();
   await initMovers();
+  await initBaskets();
 }
 
 function initTabs() {
@@ -105,6 +107,7 @@ function initTabs() {
     setChainActive(t.dataset.view === "chain");
     if (started) setMoversActive(t.dataset.view === "movers");
     if (t.dataset.view === "holdings" && started) refreshHoldings();
+    if (t.dataset.view === "baskets" && started) refreshBaskets();
     if (t.dataset.view === "strategy") window.dispatchEvent(new Event("resize"));
   }));
 }

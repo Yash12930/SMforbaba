@@ -9,6 +9,7 @@ A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, st
 - **Positions and Orders** (sidebar tabs): live P&L, B / S, cancel, one-click exit
 - **Algo** on hover (watchlists, F&O, search, positions, orders): adds the instrument as a leg of the algo being edited, or of a new algo. A position is added as a held leg; an order as a new leg with its side and quantity
 - **Movers**: stocks (or commodities, or your watchlists) that moved X% or more in the last N minutes. You set X, N and the direction
+- **Baskets**: named lists of orders, executed together (buys first). Filled from the order ticket (**Add to basket**), the Strategy Builder (**Save to basket**) and Algos (**Save to basket**: the legs' entry orders); edited and executed in the Baskets tab; an algo rule can execute one
 - **Holdings**: your demat stocks with invested value, current value, total and day's P&L, updated live. While paper trading, it reads your real Kite holdings read-only and offers no Sell button
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, and one-click basket orders
 - **Algos**: group a few legs (positions you already hold, or new trades) and give them rules, such as "square everything off when the combined profit reaches ₹1,000". The server watches them and places the orders itself. Rules can be target, stop loss, trailing stop, time, price level, per-leg stop, or a custom condition written with a function library (`RSI("NIFTY","5m") > 70`, `CROSSUP(EMA("NIFTY","5m",9), EMA("NIFTY","5m",21))` …)
@@ -114,10 +115,13 @@ The **Algos** tab is where you automate entries and exits. An algo is a group of
 **Custom rules.** Under Exit rules, **+ Add custom rule** as many times as you like. Each rule is *when this is TRUE, then …*:
 - **exit: square off every leg**: the algo exits, like the other exit rules. Start refuses if it is already TRUE.
 - **send these orders**: the orders you list, at market, in that order. Each order is an instrument (one of the legs, or *other instrument…* to search any), BUY or SELL a quantity in units (a whole number of lots), or *close position* (whatever you hold of it at that moment). The orders go to Kite as they are and Kite nets them into your positions. An order on one of the algo's legs also updates that leg when it fills (its size and average price), so a later exit closes the right amount.
+- **execute a basket**: places the basket's orders as they are in the Baskets tab at that moment (each with its own type, price and product), buys first.
 
-A rule that sends orders fires once, or up to the number of times you set. After firing it waits for its condition to go FALSE before it can fire again, so it never repeats every second. A rule that is already TRUE when you press Start fires straight away; the Start confirmation warns you. Tick *then stop the algo* to stop everything once that rule's orders are sent. On a watch-only algo a custom rule can only alert.
+Rules are independent: each one acts when its own condition is TRUE (OR). For AND, put the conditions in one rule: `AND(cond1, cond2)`.
 
-**Entry rules** (Enter algos) work the same way while the algo waits for entry. *Then* is **enter** (place the legs' orders) or **send these orders**. With the entry set to *Only by an entry rule*, only a rule that enters starts the trade.
+A rule that sends orders fires once, or up to the number of times you set. After firing it waits for its condition to go FALSE before it can fire again, so it never repeats every second. A rule that is already TRUE when you press Start fires straight away; the Start confirmation warns you. Tick *then stop the algo* to stop everything once that rule's orders are sent. Start refuses a rule whose basket was deleted. On a watch-only algo a custom rule can only alert.
+
+**Entry rules** (Enter algos) work the same way while the algo waits for entry. *Then* is **enter** (place the legs' orders), **send these orders** or **execute a basket**. With the entry set to *Only by an entry rule*, only a rule that enters starts the trade.
 
 
 **Groups.** Each leg is in group A or B (the Group column). With the group rule on, each batch of legs you add goes into the next group. Pick 2 options and add them (group A), then pick 2 more and add them (group B).
@@ -185,6 +189,7 @@ backend/
   greeks.py        Black-Scholes price, Greeks, implied volatility
   paper.py         paper broker (market / limit / SL / SL-M, positions, P&L)
   watchlists.py    watchlists in data/watchlists.json
+  baskets.py       baskets in data/baskets.json (shared by the live and paper desks)
   algos.py         algo engine: legs, entry/exit rules, order tracking, data/algos.json
   scanner.py       movers scanner: price samples in ring buffers, X% in N minutes
   expr/            custom conditions: formula.py (parser), functions.py (library), evaluator.py
@@ -194,6 +199,7 @@ frontend/          plain HTML/CSS/ES modules, no build step
   js/strategy.js   strategy builder and payoff chart
   js/orders.js     order ticket; Positions and Orders sidebar tabs
   js/holdings.js   holdings tab
+  js/baskets.js    baskets tab, Add to basket
   js/movers.js     movers tab
   js/watchlist.js  watchlists, F&O list, sidebar tabs, search
   js/algos.js      algos tab: legs, rules, live P&L, activity log

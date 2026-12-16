@@ -251,6 +251,11 @@ table.grid td.l, table.grid th.l { text-align: left; }
 .st.stopped { color: var(--down); border-color: #55262a; }
 .st.done { color: var(--muted); }
 .algo-detail { overflow-y: auto; min-width: 0; }
+.algo-split.bk-split { grid-template-columns: var(--bk-list-w, 260px) 5px 1fr; }
+#bk-items input.w80 { width: 90px; }
+#bk-items select { width: auto; }
+.bk-pick { display: grid; gap: 6px; max-height: 260px; overflow-y: auto; }
+.bk-pick .btn { display: flex; justify-content: space-between; gap: 10px; text-align: left; }
 /* list on top: one row of algo tabs above the editor */
 .algo-split.top { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
 .algo-split.top > .splitter { display: none; }
