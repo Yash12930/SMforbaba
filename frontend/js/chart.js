@@ -61,6 +61,8 @@ export function initChart(niftyInst, sensexInst = null) {
   chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
   applyTheme();
   onTheme(applyTheme);
+  // drawn while its tab was hidden (zero width): set the starting view once it is on screen
+  new ResizeObserver(() => { if (box.clientWidth && pendingView) { pendingView = false; startView(); } }).observe(box);
 
   chart.subscribeCrosshairMove((p) => {
     const bar = p && p.seriesData ? p.seriesData.get(candleSeries) : null;
@@ -154,6 +156,14 @@ function load() {
 }
 
 let shown = 0;  // bars drawn
+let pendingView = false;
+
+// the latest 150 bars (all of them if fewer)
+function startView() {
+  const ts = chart.timeScale();
+  ts.fitContent();
+  if (shown > 150) ts.setVisibleLogicalRange({ from: shown - 150, to: shown + 5 });
+}
 function draw(rows, resetView) {
   const ts = chart.timeScale();
   // a quiet refresh keeps the view: still following the latest candle if it was, else the same stretch of time
@@ -169,10 +179,8 @@ function draw(rows, resetView) {
   shown = rows.length;
   if (atEnd) ts.setVisibleLogicalRange({ from: lr.from + grew, to: lr.to + grew });
   else if (keep) ts.setVisibleRange(keep);
-  else {
-    ts.fitContent();
-    if (rows.length > 150) ts.setVisibleLogicalRange({ from: rows.length - 150, to: rows.length + 5 });
-  }
+  else if (document.getElementById("chart").clientWidth) startView();
+  else pendingView = true;
   renderLegend(lastBar);
   const t = Feed.get(current.token);
   if (t) onTicks([t]);

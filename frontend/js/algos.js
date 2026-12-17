@@ -4,6 +4,7 @@ import { px, int, cls, signed, el, toast, instLabel, expiryLabel, pick } from ".
 import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort, basketDirty, saveBasketEdits } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
+import { showPanel } from "./layout.js";
 
 const A = { list: [], sel: null, form: null, dirty: false, picker: null, functions: null, desk: null };
 
@@ -158,7 +159,7 @@ function newAlgo() {
 // From the sidebar (watchlist, positions, orders): add an instrument as a leg of the algo being edited, or of a
 // new one if the selected algo can't take legs now. leg: { side, qty (units; signed for a held position), held, avg_price }
 export function addToAlgo(inst, leg = {}) {
-  document.querySelector('#main-tabs [data-view="algos"]')?.click();
+  showPanel("algos");
   if (!A.form || !legsEditable(current())) {
     newAlgo();
     if (!A.form || A.form.id) return;  // kept the unsaved changes instead

@@ -36,32 +36,41 @@
   </header>
 
   <div class="layout">
-    <aside>
-      <div class="wl-search">
-        <input id="search" placeholder="Search: RELIANCE · SENSEX · NIFTY FUT · NIFTY 26000 CE" autocomplete="off">
-        <div class="search-results hidden" id="search-results"></div>
+    <!-- two tab panes; layout.js puts each view on its side and remembers the order -->
+    <aside class="pane">
+      <nav class="tabs pane-tabs" data-pane="left"></nav>
+      <div class="pane-views" data-pane="left">
+        <!-- watchlists -->
+        <section class="view" id="view-watchlist">
+          <div class="wl-search">
+            <input id="search" placeholder="Search: RELIANCE · SENSEX · NIFTY FUT · NIFTY 26000 CE" autocomplete="off">
+            <div class="search-results hidden" id="search-results"></div>
+          </div>
+          <div class="wl-tabs" id="wl-tabs"></div>
+          <div class="wl-tools" id="wl-tools"></div>
+          <div class="wl-body" id="wl-body"></div>
+        </section>
+
+        <section class="view" id="view-positions">
+          <div class="wl-tools" id="pos-tools"></div>
+          <div class="wl-body" id="pos-body"></div>
+        </section>
+
+        <section class="view" id="view-orders">
+          <div class="wl-tools" id="ord-tools"></div>
+          <div class="wl-body" id="ord-body"></div>
+        </section>
       </div>
-      <div class="wl-tabs" id="wl-tabs"></div>
-      <div class="wl-tools" id="wl-tools"></div>
-      <div class="wl-body" id="wl-body"></div>
     </aside>
     <div class="splitter" data-split="sidebar" data-var="--side-w" data-min="220" data-min-after="480"></div>
 
-    <main>
+    <main class="pane">
       <div class="banner hidden" id="banner"></div>
-      <nav class="tabs" id="main-tabs">
-        <button class="tab active" data-view="chart">Chart</button>
-        <button class="tab" data-view="chain">Option Chain</button>
-        <button class="tab" data-view="movers">Movers</button>
-        <button class="tab" data-view="strategy">Strategy Builder</button>
-        <button class="tab" data-view="analytics">Analytics</button>
-        <button class="tab" data-view="algos">Algos</button>
-        <button class="tab" data-view="holdings">Holdings</button>
-        <button class="tab" data-view="baskets">Baskets</button>
-      </nav>
+      <nav class="tabs pane-tabs" data-pane="right"></nav>
+      <div class="pane-views" data-pane="right">
 
       <!-- chart -->
-      <section class="view active" id="view-chart">
+      <section class="view" id="view-chart">
         <div class="toolbar">
           <span class="title" id="chart-title">NIFTY 50</span>
           <span class="num" id="chart-ltp"></span>
@@ -244,6 +253,7 @@
           <div class="algo-detail" id="bk-detail"></div>
         </div>
       </section>
+      </div>
     </main>
   </div>
 

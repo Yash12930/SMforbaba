@@ -1,4 +1,4 @@
-// Order ticket, and the Positions / Orders tabs of the sidebar.
+// Order ticket, and the Positions / Orders tabs.
 import { api, Feed, emit, showChart } from "./api.js";
 import { px, int, cls, signed, el, instLabel, toast, flash, icon } from "./fmt.js";
 import { addToAlgo } from "./algos.js";
@@ -8,14 +8,13 @@ let mode = { order_mode: "paper", broker: "paper" };
 let posCells = new Map();
 let positions = [];
 let orders = [];
-let shown = null;  // "positions" | "orders" while that sidebar tab is open
 
 export const getOrderMode = () => mode.order_mode;
 
 export function setOrderMode(status) {
   const was = mode.order_mode;
   mode = { order_mode: status.order_mode, broker: status.broker.name };
-  if (was !== mode.order_mode && shown === "positions") paintPositions();  // the paper reset button
+  if (was !== mode.order_mode) paintPositions();  // the paper reset button
 }
 
 function modeNote() {
@@ -140,20 +139,13 @@ function sideRow(token, label, sub, a, b, actions) {
     a, b, el("div", { class: "actions" }, ...actions));
 }
 
-// open in the sidebar (kind), or closed (null)
-export function showBook(kind) {
-  shown = kind;
-  if (kind === "positions") { paintPositions(); refreshPositions(); }
-  else if (kind === "orders") { paintOrders(); refreshOrders(); }
-}
-
 export async function refreshOrders() {
-  try { orders = await api("/api/orders"); } catch (e) { if (shown === "orders") document.getElementById("wl-body").replaceChildren(el("div", { class: "empty" }, e.message)); return; }
-  if (shown === "orders") paintOrders();
+  try { orders = await api("/api/orders"); } catch (e) { document.getElementById("ord-body").replaceChildren(el("div", { class: "empty" }, e.message)); return; }
+  paintOrders();
 }
 
 function paintOrders() {
-  const tools = document.getElementById("wl-tools"), body = document.getElementById("wl-body");
+  const tools = document.getElementById("ord-tools"), body = document.getElementById("ord-body");
   const open = (o) => ["OPEN", "TRIGGER PENDING", "PENDING"].includes(String(o.status).toUpperCase());
   const nOpen = orders.filter(open).length;
   tools.replaceChildren(el("span", {}, `${orders.length} orders${nOpen ? ` · ${nOpen} open` : ""}`), el("span", { class: "spacer" }),
@@ -180,12 +172,12 @@ async function cancel(id) {
 }
 
 export async function refreshPositions() {
-  try { positions = await api("/api/positions"); } catch (e) { if (shown === "positions") document.getElementById("wl-body").replaceChildren(el("div", { class: "empty" }, e.message)); return; }
-  if (shown === "positions") paintPositions();
+  try { positions = await api("/api/positions"); } catch (e) { document.getElementById("pos-body").replaceChildren(el("div", { class: "empty" }, e.message)); return; }
+  paintPositions();
 }
 
 function paintPositions() {
-  const tools = document.getElementById("wl-tools"), body = document.getElementById("wl-body");
+  const tools = document.getElementById("pos-tools"), body = document.getElementById("pos-body");
   const total = el("span", { class: "num", id: "pos-pnl" });
   tools.replaceChildren(el("span", {}, `${positions.filter((p) => p.qty).length} open`), total, el("span", { class: "spacer" }),
     mode.order_mode === "paper" ? el("button", { class: "btn small", onclick: resetPaper }, "Reset paper") : null,
@@ -250,7 +242,6 @@ export function refreshAll() { refreshOrders(); refreshPositions(); }
 export function initOrders() {
   Feed.onEvent((ev) => { if (ev.type === "orders") refreshAll(); });
   Feed.onTicks((batch) => {
-    if (shown !== "positions") return;
     let touched = false;
     for (const t of batch) {
       const c = posCells.get(t.token);

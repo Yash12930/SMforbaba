@@ -1,5 +1,5 @@
 // Movers: instruments that moved X% or more within the last N minutes, or since the close N sessions ago.
-import { api, Feed, emit } from "./api.js";
+import { api, Feed, showChart } from "./api.js";
 import { px, el, toast, instLabel, cls } from "./fmt.js";
 import { openTicket } from "./orders.js";
 import { addToActive } from "./watchlist.js";
@@ -137,7 +137,7 @@ function render(d) {
     const pctCell = el("td", { class: `num ${cls(r.change_pct)}` }, pctText(r.change_pct));
     cells.set(i.token, { ltp, pct: pctCell, ref: r.ref_price });
     tokens.push(i.token);
-    return el("tr", { class: "click", title: "Open chart", onclick: () => { emit("chart", i); document.querySelector('[data-view="chart"]').click(); } },
+    return el("tr", { class: "click", title: "Open chart", onclick: () => showChart(i) },
       el("td", { class: "l" }, instLabel(i), i.exchange !== "NSE" ? el("span", { class: "muted", style: "margin-left:6px;font-size:11px" }, i.exchange) : null),
       ltp,
       el("td", { class: "num", title: r.ref_date ? `Close on ${r.ref_date}` : "" }, px(r.ref_price)),

@@ -137,8 +137,34 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 }
 .tab:hover { color: var(--text); }
 .tab.active { color: var(--text); border-bottom-color: var(--accent); }
-.view { flex: 1; min-height: 0; display: none; flex-direction: column; }
+.view { flex: 1; min-height: 0; min-width: 0; display: none; flex-direction: column; }
 .view.active { display: flex; }
+
+/* ---------- the two tab panes (left sidebar, right main); tabs drag between them ---------- */
+.pane-views { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; position: relative; container-type: inline-size; }
+/* a narrow pane (Algos or Baskets moved to the sidebar): the list sits above the detail */
+@container (max-width: 720px) {
+  .pane-views .algo-split:not(.top) { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(110px, 35%) 1fr; }
+  .pane-views .algo-split:not(.top) > .splitter { display: none; }
+  .pane-views .algo-split:not(.top) .algo-list { border-bottom: 1px solid var(--border); }
+}
+.pane-tabs { min-height: 39px; }
+aside .pane-tabs { padding: 0 4px; }
+aside .pane-tabs .tab { padding: 10px 9px 9px; }
+.pane-tabs .tab { position: relative; }
+.pane-tabs .tab.drop-before::before, .pane-tabs.drop-end::after {
+  content: ""; width: 2px; background: var(--accent); align-self: stretch; margin: 6px 0;
+}
+.pane-tabs .tab.drop-before::before { position: absolute; left: -2px; top: 0; bottom: 0; margin: 6px 0; }
+.pane-views.drop-into { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.pane-empty { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; }
+body.tab-dragging .pane-views.drop-into::after { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--accent) 6%, transparent); pointer-events: none; }
+.tab-menu {
+  position: fixed; z-index: 200; display: flex; flex-direction: column; min-width: 170px; padding: 4px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 8px 24px var(--shadow);
+}
+.tab-menu button { text-align: left; padding: 6px 10px; border: 0; border-radius: 4px; background: none; cursor: pointer; font-size: 12px; }
+.tab-menu button:hover { background: var(--hover); }
 
 .banner { padding: 10px 14px; background: var(--warn-bg); border-bottom: 1px solid var(--warn-line); color: var(--warn-ink); display: flex; gap: 12px; align-items: center; }
 .banner.hidden { display: none; }
@@ -276,7 +302,7 @@ table.grid tr:hover td { background: var(--row-hover); }
 .holdings .panel-head { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--panel); }
 .holdings .panel-head h3 { margin: 0; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .holdings .scroll { overflow: auto; min-height: 0; }
-.hold-sum { display: flex; gap: 40px; padding: 14px 18px; border-bottom: 1px solid var(--border); background: var(--panel); }
+.hold-sum { display: flex; flex-wrap: wrap; gap: 12px 40px; padding: 14px 18px; border-bottom: 1px solid var(--border); background: var(--panel); }
 .hold-sum .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
 .hold-sum .v { font-family: var(--mono); font-size: 18px; margin-top: 3px; }
 .hold-sum .v small { font-size: 12px; margin-left: 6px; }

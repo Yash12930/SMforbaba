@@ -7,12 +7,13 @@ import { initWatchlists } from "./watchlist.js";
 import { initChain, setChainActive } from "./chain.js";
 import { initStrategy } from "./strategy.js";
 import { initAnalytics, setAnalyticsActive } from "./analytics.js";
-import { initOrders, setOrderMode } from "./orders.js";
+import { initOrders, setOrderMode, refreshOrders, refreshPositions } from "./orders.js";
 import { initAlgos } from "./algos.js";
 import { initHoldings, refreshHoldings } from "./holdings.js";
 import { initMovers, setMoversActive } from "./movers.js";
 import { initBaskets, refreshBaskets } from "./baskets.js";
 import { initSplitters } from "./split.js";
+import { initLayout, visiblePanels } from "./layout.js";
 
 // the Dark / Light picker in the header
 {
@@ -113,19 +114,31 @@ async function start(s) {
   initHoldings();
   await initMovers();
   await initBaskets();
+  ready = true;
+  panelsShown(visiblePanels());
 }
 
-function initTabs() {
-  document.querySelectorAll("#main-tabs .tab").forEach((t) => t.addEventListener("click", () => {
-    document.querySelectorAll("#main-tabs .tab").forEach((x) => x.classList.toggle("active", x === t));
-    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${t.dataset.view}`));
-    setChainActive(t.dataset.view === "chain");
-    if (started) setMoversActive(t.dataset.view === "movers");
-    if (started) setAnalyticsActive(t.dataset.view === "analytics");
-    if (t.dataset.view === "holdings" && started) refreshHoldings();
-    if (t.dataset.view === "baskets" && started) refreshBaskets();
-    if (t.dataset.view === "strategy") window.dispatchEvent(new Event("resize"));
-  }));
+// Tabs that poll or load while on screen are told when they come into view or leave it. Both sides show a tab
+// at once, so more than one can be live.
+const ON_SHOW = {
+  chain: (on) => setChainActive(on),
+  movers: (on) => setMoversActive(on),
+  analytics: (on) => setAnalyticsActive(on),
+  holdings: (on) => on && refreshHoldings(),
+  baskets: (on) => on && refreshBaskets(),
+  positions: (on) => on && refreshPositions(),
+  orders: (on) => on && refreshOrders(),
+};
+let ready = false;        // every module initialised
+let live = new Set();     // tabs last told they are on screen
+
+function panelsShown(now) {
+  if (!ready) return;
+  for (const id of new Set([...live, ...now])) {
+    if (live.has(id) !== now.has(id)) ON_SHOW[id]?.(now.has(id));
+  }
+  live = new Set(now);
+  window.dispatchEvent(new Event("resize"));  // canvases size themselves when they come into view
 }
 
 function clock() {
@@ -133,7 +146,7 @@ function clock() {
   document.getElementById("hdr-clock").textContent = now.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false }) + " IST";
 }
 
-initTabs();
+initLayout(panelsShown);
 initSplitters();
 clock();
 setInterval(clock, 1000);

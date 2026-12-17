@@ -1,7 +1,7 @@
-// Watchlists (user lists + the F&O universe), your positions and orders, and instrument search.
+// Watchlists (user lists + the F&O universe) and instrument search.
 import { api, Feed, emit, showChart } from "./api.js";
 import { px, pct, cls, el, instLabel, toast, flash, expiryLabel, icon } from "./fmt.js";
-import { openTicket, showBook, algoButton, basketButton, basketItem, chartButton } from "./orders.js";
+import { openTicket, algoButton, basketButton, basketItem, chartButton } from "./orders.js";
 import { addToBasket } from "./baskets.js";
 import { addToAlgo } from "./algos.js";
 
@@ -10,7 +10,7 @@ let active = localStorage.getItem("wl-active") || "indices";
 let fnoRows = null;
 let fnoFilter = "";
 let cells = new Map(); // token -> [{ltp, chg, row, last}]
-const BUILTIN = ["fno", "positions", "orders"];
+const BUILTIN = ["fno"];
 
 export async function initWatchlists() {
   Feed.onTicks(onTicks);
@@ -39,14 +39,9 @@ function render() {
   tabs.replaceChildren(
     ...lists.map((l) => el("button", { class: `tab ${l.id === active ? "active" : ""}`, onclick: () => setActive(l.id) }, l.name)),
     el("button", { class: `tab ${active === "fno" ? "active" : ""}`, onclick: () => setActive("fno"), title: "All F&O underlyings" }, "F&O"),
-    el("button", { class: `tab ${active === "positions" ? "active" : ""}`, onclick: () => setActive("positions") }, "Positions"),
-    el("button", { class: `tab ${active === "orders" ? "active" : ""}`, onclick: () => setActive("orders") }, "Orders"),
     el("button", { class: "tab add", title: "New watchlist", onclick: createList }, "+"),
   );
-  const book = active === "positions" || active === "orders";
-  showBook(book ? active : null);
-  if (book) cells = new Map();
-  else if (active === "fno") renderFno();
+  if (active === "fno") renderFno();
   else renderList(lists.find((l) => l.id === active));
 }
 
