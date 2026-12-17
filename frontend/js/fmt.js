@@ -61,6 +61,30 @@ export function flash(node, dir) {
   node.classList.add(dir > 0 ? "flash-up" : "flash-down");
 }
 
+// Typed order boxes, checked as the server checks them. What was typed is never rounded: a bad box blocks the order.
+// lots: a whole number, 1 or more (1.9 is refused, not cut to 1)
+export const isWhole = (v) => String(v ?? "").trim() !== "" && Number.isInteger(Number(v)) && Number(v) >= 1;
+// quantity: a positive multiple of the lot size
+export const isLotQty = (v, lot = 1) => isWhole(v) && Number(v) % (lot || 1) === 0;
+const offTick = (v, tick) => Math.abs(v - Math.round(v / tick) * tick) > 1e-6;
+// why one price box can't go out as typed ("" if it can): required, > 0, on the instrument's tick
+export function pxProblem(v, tick, what = "price") {
+  const n = Number(v);
+  if (String(v ?? "").trim() === "" || !Number.isFinite(n) || n <= 0) return `${what} required`;
+  return offTick(n, tick || 0.05) ? `${what} must be a multiple of ${tick || 0.05}` : "";
+}
+// an order's price / trigger, by its type: {order_type, price, trigger_price}
+export function orderPxProblem(x, tick) {
+  const t = x.order_type || "MARKET";
+  return (t === "LIMIT" || t === "SL" ? pxProblem(x.price, tick, "price") : "")
+    || (t === "SL" || t === "SL-M" ? pxProblem(x.trigger_price, tick, "trigger") : "");
+}
+// a computed price (not typed) onto the tick, on the side that never pays more: BUY down, SELL up
+export const toTick = (v, tick, side) => {
+  const t = tick || 0.05, n = (side === "SELL" ? Math.ceil : Math.floor)(v / t - 1e-9 * (side === "SELL" ? 1 : -1));
+  return Number((n * t).toFixed(4));
+};
+
 // a small dialog listing choices; resolves the value picked or null
 export function pick(title, items) {
   return new Promise((resolve) => {

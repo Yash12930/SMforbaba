@@ -400,7 +400,8 @@ class AlgoEngine:
                                         f"{qty} isn't a whole number of lots")
                 otype, price, trig = _order_type(x, f"{what}: {inst.symbol}", getattr(inst, "tick_size", 0) or 0.05)
                 actions.append({"token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange,
-                                "lot_size": inst.lot_size, "side": side, "qty": qty,
+                                "lot_size": inst.lot_size, "tick_size": getattr(inst, "tick_size", 0) or 0.05,
+                                "side": side, "qty": qty,
                                 "order_type": otype, "price": price, "trigger_price": trig})
             if then == "orders" and not actions:
                 raise AlgoError(f"{what}: add at least one order")
@@ -1593,7 +1594,8 @@ class AlgoEngine:
                     pnl += l.get("booked", 0.0)  # booked earlier, when an order cut this leg's size
             inst = self.data.instruments.get(l["token"])
             legs.append({**l, "ltp": ltp, "pnl": round(pnl, 2) if pnl is not None else None,
-                         "max_qty": max_order_qty(inst) if inst else None})  # above it: sent in slices
+                         "max_qty": max_order_qty(inst) if inst else None,  # above it: sent in slices
+                         "tick_size": (getattr(inst, "tick_size", 0) or 0.05) if inst else None})  # the page checks prices by it
         v["legs"] = legs
         if a["state"] in ("running", "stopped", "exiting") or (a["state"] == "waiting" and any(l["status"] == "open" for l in a["legs"])):
             v["pnl"] = self._pnl(a)

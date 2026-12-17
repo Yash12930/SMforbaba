@@ -176,7 +176,7 @@ function act(side, kind, strike) {
   const row = d.rows.find((r) => r.strike === strike);
   const leg = row && row[kind.toLowerCase()];
   if (!leg) return;
-  const inst = { token: leg.token, symbol: leg.symbol, exchange: d.exchange || "NFO", name: d.underlying, kind, strike, expiry: d.expiry, lot_size: d.lot_size, multiplier: d.multiplier || 1, tick_size: 0.05, tradable: true };
+  const inst = { token: leg.token, symbol: leg.symbol, exchange: d.exchange || "NFO", name: d.underlying, kind, strike, expiry: d.expiry, lot_size: d.lot_size, multiplier: d.multiplier || 1, tick_size: d.tick_size || 0.05, tradable: true };
   if (state.clickMode === "strategy") {
     emit("strategy:add", { side, kind, strike, expiry: d.expiry, chain: d });
     toast(`${side} ${strike} ${kind} added to strategy`, "ok");

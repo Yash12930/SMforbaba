@@ -1,6 +1,6 @@
 // Option strategy builder: legs, templates, payoff (expiry + target date), net Greeks, POP, basket orders.
 import { api, Feed, on } from "./api.js";
-import { px, money, signed, el, expiryLabel, toast, fixed, pick } from "./fmt.js";
+import { px, money, signed, el, expiryLabel, toast, fixed, pick, isWhole, toTick } from "./fmt.js";
 import * as BS from "./bs.js";
 import { fetchChain, getChain } from "./chain.js";
 import { addToBasket, marginFor, paintMargin, showBasketError, showBasketResult } from "./baskets.js";
@@ -82,13 +82,14 @@ function makeLeg(chain, side, kind, strike, lots = 1) {
     const f = chain.future;
     if (!f) return null;
     const t = Feed.get(f.token);
-    return { id: nextId++, on: true, side, kind, expiry: f.expiry || chain.expiry, strike: null, lots, entry: t ? t.ltp : f.ltp, token: f.token, symbol: f.symbol, iv: null };
+    return { id: nextId++, on: true, side, kind, expiry: f.expiry || chain.expiry, strike: null, lots, entry: t ? t.ltp : f.ltp, token: f.token, symbol: f.symbol, iv: null,
+      tick: f.tick_size || 0.05 };
   }
   const q = legFromChain(chain, kind, strike);
   if (!q) return null;
   return {
     id: nextId++, on: true, side, kind, expiry: chain.expiry, strike, lots,
-    entry: q.ltp ?? 0, token: q.token, symbol: q.symbol, iv: q.iv ? q.iv / 100 : (chain.atm_iv || 15) / 100,
+    entry: q.ltp ?? 0, token: q.token, symbol: q.symbol, iv: q.iv ? q.iv / 100 : (chain.atm_iv || 15) / 100, tick: chain.tick_size || 0.05,
   };
 }
 
@@ -361,7 +362,13 @@ function renderLegs() {
       el("select", { onchange: (e) => changeExpiry(l, e.target.value) },
         ...(exps.includes(l.expiry) ? exps : [l.expiry, ...exps]).map((e) => el("option", { value: e, selected: e === l.expiry }, expiryLabel(e))));
     const kindSel = el("select", { onchange: (e) => changeKind(l, e.target.value) }, ...["CE", "PE", "FUT"].map((k) => el("option", { value: k, selected: k === l.kind }, k)));
-    const lots = el("input", { class: "lots num", type: "number", min: "1", value: l.lots, oninput: (e) => { l.lots = Math.max(1, Number(e.target.value) || 1); draw(); } });
+    // lots as typed: not a whole number -> red, and orders are refused (the payoff keeps the last good value)
+    const lots = el("input", { class: `lots num ${l.lotsBad != null ? "bad" : ""}`, type: "number", min: "1", step: "1", value: l.lotsBad ?? l.lots, oninput: (e) => {
+      const ok = isWhole(e.target.value);
+      e.target.classList.toggle("bad", !ok);
+      l.lotsBad = ok ? null : e.target.value;
+      if (ok) l.lots = Number(e.target.value);
+      draw(); } });
     const entry = el("input", { class: "n num", type: "number", step: "0.05", value: fixed(l.entry, 2), oninput: (e) => { l.entry = Number(e.target.value) || 0; draw(); } });
     return el("tr", { class: l.on ? "" : "off", dataset: { id: l.id } },
       el("td", { class: "l" }, el("input", { type: "checkbox", checked: l.on, onchange: (e) => { l.on = e.target.checked; renderAll(); } })),
@@ -557,32 +564,58 @@ function compactMoney(v) {
 }
 
 // ---------- orders ----------
+// a LIMIT leg's price: its Entry box (a computed or average price), put on the tick on the side that never pays
+// more (BUY down, SELL up); 0 when there is none
+const limitOf = (l) => (Number(l.entry) > 0 ? toTick(Number(l.entry), l.tick || 0.05, l.side) : 0);
+const ltpOf = (l) => (l.kind === "FUT" ? Feed.get(l.token)?.ltp : l.ltp);
+
 function basketOrders(legs) {
   const product = document.getElementById("st-product").value;
   const otype = document.getElementById("st-otype").value;
   return legs.map((l) => ({
     token: l.token, side: l.side, qty: l.lots * lotSize(), order_type: otype,
-    price: otype === "LIMIT" ? Number(l.entry) : 0, product,
+    price: otype === "LIMIT" ? limitOf(l) : 0, product,
   }));
 }
 
+// what stops the ticked legs going out as orders: lots not a whole number, a LIMIT with no price
+function orderProblems(legs) {
+  const limit = document.getElementById("st-otype").value === "LIMIT";
+  return legs.flatMap((l) => l.lotsBad != null ? [`${l.symbol}: lots must be a whole number, 1 or more`]
+    : limit && !limitOf(l) ? [`${l.symbol}: no price for LIMIT (Entry is empty or 0)`] : []);
+}
+
 // the ticked legs as orders in a saved basket (Baskets tab), not placed now
+let busy = false;
 async function saveToBasket() {
   const legs = st.legs.filter((l) => l.on);
   if (!legs.length) { toast("No legs to save", "err"); return; }
-  await addToBasket(basketOrders(legs), `${legs.length} leg(s)`);
+  const bad = orderProblems(legs);
+  if (bad.length) { toast(`Not added: ${bad.join("; ")}`, "err"); return; }
+  if (busy) return;
+  busy = true;
+  try { await addToBasket(basketOrders(legs), `${legs.length} leg(s)`); } finally { busy = false; }
 }
 
 async function placeBasket() {
   const legs = st.legs.filter((l) => l.on);
   if (!legs.length) { toast("No legs to place", "err"); return; }
-  const otype = document.getElementById("st-otype").value;
-  const lines = legs.map((l) => `${l.side} ${l.lots} x ${l.symbol}${otype === "LIMIT" ? ` @ ${fixed(l.entry)}` : " @ MKT"}`).join("\n");
-  if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}`)) return;
-  const orders = basketOrders(legs);
+  const bad = orderProblems(legs);
+  if (bad.length) { toast(`Not placed: ${bad.join("; ")}`, "err"); return; }
+  if (busy) return;  // a second click while the first is still going
+  busy = true;
+  const btn = document.getElementById("st-place");
+  btn.disabled = true;
   try {
+    const orders = basketOrders(legs);  // what is confirmed is what is sent
+    const lines = legs.map((l, i) => {
+      if (orders[i].order_type !== "LIMIT") return `${l.side} ${l.lots} x ${l.symbol} @ MKT`;
+      const ltp = ltpOf(l), p = orders[i].price;
+      return `${l.side} ${l.lots} x ${l.symbol} LMT ${px(p)} (LTP ${ltp != null ? px(ltp) : "-"}${Math.abs(p - Number(l.entry)) > 1e-9 ? `; Entry ${fixed(l.entry)} put on the tick` : ""})`;
+    }).join("\n");
+    if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}`)) return;
     showBasketResult(await api("/api/orders/basket", { method: "POST", body: { orders } }), "Strategy");
-  } catch (e) { showBasketError(e); }
+  } catch (e) { showBasketError(e); } finally { busy = false; btn.disabled = false; }
 }
 
 // ---------- margin (Kite, for the ticked legs as orders) ----------
@@ -653,10 +686,12 @@ async function deleteStrategy() {
 async function legFromSpec(x) {
   if (!x.token) return null;
   const leg = { id: nextId++, on: x.on !== false, side: x.side, kind: x.kind, expiry: x.expiry, strike: x.kind === "FUT" ? null : x.strike,
-    lots: x.lots, entry: x.entry, token: x.token, symbol: x.symbol, iv: null };
+    lots: x.lots, entry: x.entry, token: x.token, symbol: x.symbol, iv: null, tick: 0.05 };
+  if (x.kind === "FUT") { try { leg.tick = (await api(`/api/instrument/${x.token}`)).tick_size || 0.05; } catch { /* 0.05 */ } }
   if (x.kind !== "FUT") {
     try {
       const c = await chainFor(x.expiry);
+      leg.tick = c.tick_size || 0.05;
       const q = legFromChain(c, x.kind, x.strike);
       leg.iv = q && q.iv ? q.iv / 100 : (c.atm_iv || 15) / 100;
       if (q) leg.ltp = q.ltp;

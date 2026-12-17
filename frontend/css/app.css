@@ -426,7 +426,9 @@ table.grid td.l, table.grid th.l { text-align: left; }
 #al-sound.off { color: var(--faint); }
 td.lst { cursor: help; white-space: nowrap; }
 input.qty-in { width: 78px; }
-input.qty-in.bad { border-color: var(--down); color: var(--down); }
+input.qty-in.bad, input.bad { border-color: var(--down); color: var(--down); }
+/* an action in flight (Save, Start, Execute...): nothing to click or edit until it is done */
+#al-detail[inert], #al-list[inert], #bk-detail[inert] { opacity: .6; }
 .block-warn { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--down); border-radius: 4px; color: var(--down); font-size: 12px; line-height: 1.6; }
 td.lst.up { color: var(--up); } td.lst.down { color: var(--down); } td.lst.warn { color: var(--warn); } td.lst.muted { color: var(--muted); }
 .toast.alert { border-left-color: var(--warn); border-color: var(--warn); cursor: pointer; }

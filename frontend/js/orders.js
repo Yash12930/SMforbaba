@@ -1,6 +1,6 @@
 // Order ticket, and the Positions / Orders tabs.
 import { api, Feed, emit, showChart } from "./api.js";
-import { px, int, cls, signed, el, instLabel, toast, flash, icon } from "./fmt.js";
+import { px, int, cls, signed, el, instLabel, toast, flash, icon, isWhole } from "./fmt.js";
 import { addToAlgo } from "./algos.js";
 import { addToBasket } from "./baskets.js";
 import { getShown, showButton, signedPx } from "./show.js";
@@ -43,6 +43,7 @@ export function openTicket(inst, side = "BUY", opts = {}) {
   const trig = el("input", { class: "field num", type: "number", step: inst.tick_size });
   const quote = el("div", { class: "quote num" });
   const qtyNote = el("span", { class: "muted", style: "font-size:11px" });
+  const pxNote = el("span", { class: "muted", style: "font-size:11px" });  // a LIMIT / SL price beside the last price
   const err = el("div", { class: "err" });
   const submit = el("button", { class: `btn ${s === "BUY" ? "buy" : "sell"}`, style: "flex:1" });
   if (opts.price) otype.value = "LIMIT";
@@ -59,8 +60,18 @@ export function openTicket(inst, side = "BUY", opts = {}) {
     price.disabled = !(t === "LIMIT" || t === "SL");
     trig.disabled = !(t === "SL" || t === "SL-M");
     const q = (Number(lots.value) || 0) * (isFO ? inst.lot_size : 1);
-    qtyNote.textContent = !isFO ? "" : mult > 1 ? `= ${int(q)} qty · ₹${int(mult)} per point per lot` : `= ${int(q)} qty (lot ${inst.lot_size})`;
+    lots.classList.toggle("bad", !isWhole(lots.value));
+    qtyNote.textContent = !isWhole(lots.value) ? `${isFO ? "lots" : "quantity"}: a whole number, 1 or more`
+      : !isFO ? "" : mult > 1 ? `= ${int(q)} qty · ₹${int(mult)} per point per lot` : `= ${int(q)} qty (lot ${inst.lot_size})`;
     paintHead();
+    paintPxNote();
+  };
+  const paintPxNote = () => {
+    const ltp = Feed.get(inst.token)?.ltp, p = Number(price.value);
+    if (!["LIMIT", "SL"].includes(otype.value) || !p) { pxNote.textContent = ""; return; }
+    const through = otype.value === "LIMIT" && ltp && (s === "BUY" ? p > ltp * 1.1 : p < ltp * 0.9);
+    pxNote.textContent = ltp ? `LTP ${px(ltp)}${through ? " ⚠ limit is through the market: fills at about the LTP" : ""}` : "no LTP yet";
+    pxNote.className = through ? "down" : "muted";
   };
   const paintQuote = () => {
     const t = Feed.get(inst.token);
@@ -68,7 +79,8 @@ export function openTicket(inst, side = "BUY", opts = {}) {
   };
   sideBtn.addEventListener("click", () => { s = s === "BUY" ? "SELL" : "BUY"; sync(); });
   [lots, otype].forEach((n) => n.addEventListener("input", sync));
-  const off = Feed.onTicks((b) => { if (b.some((t) => t.token === inst.token)) paintQuote(); });
+  price.addEventListener("input", paintPxNote);
+  const off = Feed.onTicks((b) => { if (b.some((t) => t.token === inst.token)) { paintQuote(); paintPxNote(); } });
 
   const close = () => { off(); bg.remove(); };
   const orderBody = () => ({
@@ -76,10 +88,13 @@ export function openTicket(inst, side = "BUY", opts = {}) {
     order_type: otype.value, price: Number(price.value) || 0, trigger_price: Number(trig.value) || 0, product: product.value,
   });
   // the same order, kept in a basket instead of sent now
+  // lots as typed: 2.5 is refused, never rounded
+  const lotsOk = () => { if (isWhole(lots.value)) return true; err.textContent = `${isFO ? "Lots" : "Quantity"} must be a whole number, 1 or more`; return false; };
   const toBasket = el("button", { class: "btn", title: "Add this order to a basket instead of placing it",
-    onclick: async () => { err.textContent = ""; if (await addToBasket([orderBody()], `${s} ${instLabel(inst)}`)) close(); } }, "Add to basket");
+    onclick: async () => { err.textContent = ""; if (lotsOk() && await addToBasket([orderBody()], `${s} ${instLabel(inst)}`)) close(); } }, "Add to basket");
   submit.addEventListener("click", async () => {
     err.textContent = "";
+    if (submit.disabled || !lotsOk()) return;
     submit.disabled = true;
     try {
       const body = orderBody();
@@ -101,7 +116,7 @@ export function openTicket(inst, side = "BUY", opts = {}) {
           el("label", {}, "Product", product)),
         el("div", { class: "row2" },
           el("label", {}, "Order type", otype),
-          el("label", {}, "Price", price)),
+          el("label", {}, "Price", price, pxNote)),
         el("div", { class: "row2" }, el("label", {}, "Trigger price", trig), el("span")),
         modeNote(), err),
       el("div", { class: "mf" }, el("button", { class: "btn", onclick: close }, "Cancel"), toBasket, submit)));
@@ -252,10 +267,15 @@ export async function refreshPositions() {
   paintPositions();
 }
 
+// positions with an exit in flight, or sent and not yet refreshed: their Exit button stays off
+const exiting = new Set();
+const posKey = (p) => `${p.token}:${String(p.product || "").toUpperCase()}`;
+
 function positionActions(p, tok) {
   return [
     ...(tok ? rowButtons(tok, { product: p.product }) : []),
-    p.qty ? el("button", { class: "act w", title: "Exit at market", onclick: (e) => { e.stopPropagation(); exit(p); } }, "Exit") : null,
+    p.qty ? el("button", { class: "act w", title: "Exit at market: the open quantity as the broker has it now", disabled: exiting.has(posKey(p)),
+      onclick: (e) => { e.stopPropagation(); exit(p); } }, exiting.has(posKey(p)) ? "Exiting…" : "Exit") : null,
     tok && p.qty ? algoButton(withInst(tok, (i) => addToAlgo(i, { held: true, qty: p.qty, avg_price: p.avg_price }))) : null,
     tok && p.qty ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, p.qty > 0 ? "BUY" : "SELL", Math.abs(p.qty), { product: p.product })],
       `${p.qty > 0 ? "BUY" : "SELL"} ${int(Math.abs(p.qty))} ${p.symbol}`))) : null,
@@ -384,13 +404,20 @@ function paintTotal() {
     stat("Closed", String(positions.length - open)));
 }
 
+// The server reads the position fresh and closes exactly what is open now (not the quantity last painted here)
 async function exit(p) {
-  if (!confirm(`Exit ${p.symbol} (${p.qty}) at market?`)) return;
+  const key = posKey(p);
+  if (exiting.has(key)) return;
+  if (!confirm(`Exit ${p.symbol} ${p.product} at market?\n\nCloses the whole open quantity as the broker has it now (last shown ${p.qty > 0 ? "+" : ""}${int(p.qty)}).`)) return;
+  if (exiting.has(key)) return;
+  exiting.add(key); paintPositions();
   try {
-    await api("/api/orders", { method: "POST", body: { token: Number(p.token), side: p.qty > 0 ? "SELL" : "BUY", qty: Math.abs(p.qty), order_type: "MARKET", product: p.product } });
-    toast(`Exit order sent for ${p.symbol}`, "ok");
-    refreshAll();
+    const r = await api("/api/positions/exit", { method: "POST", body: { token: Number(p.token), product: p.product } });
+    toast(`Exit: ${r.side} ${int(r.qty)} ${p.symbol} ${r.product} · #${(r.order_ids || [r.order_id]).join(", #")}`, "ok");
+    if (r.open_orders?.length) toast(`${p.symbol}: ${r.open_orders.length} other open order(s) on it are left as they are`, "err");
   } catch (e) { toast(e.message, "err"); }
+  await Promise.all([refreshOrders(), refreshPositions()]);  // the button comes back once the positions are fresh
+  exiting.delete(key); paintPositions();
 }
 
 export function refreshAll() { refreshOrders(); refreshPositions(); }

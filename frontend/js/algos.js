@@ -1,12 +1,12 @@
 // Algos: legs plus entry / exit rules (custom formulas, joined by AND or OR); the server monitors and acts on them.
 import { api, Feed } from "./api.js";
-import { px, int, cls, signed, el, toast, instLabel, expiryLabel, pick } from "./fmt.js";
+import { px, int, cls, signed, el, toast, instLabel, expiryLabel, pick, isWhole, isLotQty, pxProblem, orderPxProblem } from "./fmt.js";
 import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort, basketDirty, saveBasketEdits } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
 import { showPanel } from "./layout.js";
 
-const A = { list: [], sel: null, form: null, dirty: false, picker: null, functions: null, desk: null };
+const A = { list: [], sel: null, form: null, dirty: false, picker: null, functions: null, desk: null, busy: false };
 
 const ACTIVE = ["waiting", "entering", "running", "exiting"];
 const ORDER_TYPES = ["MARKET", "LIMIT", "SL", "SL-M"];
@@ -14,8 +14,8 @@ const needPrice = (t) => t === "LIMIT" || t === "SL", needTrig = (t) => t === "S
 // a leg's entry order type as short text: MKT, LMT 120.50, SL 120.50 trg 118, SL-M trg 118
 const typeText = (l) => !l.order_type || l.order_type === "MARKET" ? "MKT" : l.order_type === "LIMIT" ? `LMT ${px(l.price)}`
   : l.order_type === "SL" ? `SL ${px(l.price)} trg ${px(l.trigger_price)}` : `SL-M trg ${px(l.trigger_price)}`;
-// a leg as the server wants it
-const legBody = (l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, held: !!l.held, order_type: l.order_type || "MARKET",
+// a leg as the server wants it: as typed (checkForm refuses a bad box first; nothing is rounded)
+const legBody = (l) => ({ token: l.token, side: l.side, lots: Number(l.lots), held: !!l.held, order_type: l.order_type || "MARKET",
   price: Number(l.price) || 0, trigger_price: Number(l.trigger_price) || 0 });
 // Square off sets the entry / exit rules TRUE while an Enter algo checks them (as the server's force_options)
 const forceOptions = (a) => {
@@ -25,6 +25,10 @@ const forceOptions = (a) => {
 // ... otherwise it exits at market: entering, or holding open legs (or left some open when it finished)
 const canSquare = (a) => a && a.mode === "enter" && a.state !== "exiting" && (forceOptions(a).length > 0
   || a.state === "entering" || a.legs.some((l) => l.status === "open" || l.status === "left"));
+// Start on a stopped algo with open legs that had entered resumes it (as the server's start): no entry orders
+const sentAny = (ref) => (Array.isArray(ref) ? ref.length > 0 : !!ref);
+const resumable = (a) => !!a && a.state === "stopped" && a.legs.some((l) => l.status === "open")
+  && (a.mode !== "enter" || a.legs.some((l) => sentAny(l.entry_order) || sentAny(l.adjust_order)));
 const STATE_TEXT = { draft: "draft", waiting: "waiting", entering: "entering", running: "running", exiting: "exiting", stopped: "stopped", done: "done" };
 
 export async function initAlgos() {
@@ -99,7 +103,7 @@ function renderList() {
       `${a.mode === "watch" ? "Watching" : "Trading"} ${a.legs.length} leg(s)${open && open !== a.legs.length ? ` · ${open} open` : ""}`;
     const showPnl = !["draft", "waiting"].includes(a.state);
     const sq = canSquare(a) ? el("button", { class: "btn small sell sq", title: forceOptions(a).length ? "Set its entry or exit rules TRUE" : "Exit its open legs at market",
-      onclick: (e) => { e.stopPropagation(); squareOff(a); } }, "Square off") : null;
+      onclick: (e) => { e.stopPropagation(); guarded(() => squareOff(a)); } }, "Square off") : null;
     return el("div", { class: `algo-card ${a.id === A.sel ? "sel" : ""}`, onclick: () => select(a.id) },
       el("div", { class: "row" }, el("span", { class: "nm" }, a.name), el("span", { class: `st ${a.state}` }, STATE_TEXT[a.state] || a.state)),
       el("div", { class: "row" }, el("span", { class: "sub", style: "flex:1" }, sub),
@@ -130,8 +134,9 @@ function heldPlan(l) {
 const sideQty = (q) => `${q > 0 ? "BUY" : "SELL"} ${int(Math.abs(q))}`;
 // a LIMIT / SL leg's price beside the last price, flagged when it is through the market (fills at market now)
 const vsLtp = (l, side) => {
-  const ltp = Feed.get(l.token)?.ltp;
-  if (!needPrice(l.order_type) || !ltp) return "";
+  const ltp = Feed.get(Number(l.token))?.ltp;
+  if (!needPrice(l.order_type)) return "";
+  if (!ltp) return " (no LTP yet)";
   const through = l.order_type === "LIMIT" && (side === "BUY" ? l.price > ltp * 1.1 : l.price < ltp * 0.9);
   return ` (LTP ${px(ltp)}${through ? ` ⚠ limit is through the market: fills at about ${px(ltp)}` : ""})`;
 };
@@ -143,7 +148,7 @@ const ruleForm = (r) => ({ name: r.name, when: r.when, then: r.then, times: r.ti
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
-    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held, max_qty: l.max_qty || null,
+    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held, max_qty: l.max_qty || null, tick_size: l.tick_size || null,
       order_type: l.order_type || "MARKET", price: l.price || 0, trigger_price: l.trigger_price || 0 })),
     rules: (a.rules || []).map(ruleForm), entry_rules: (a.entry_rules || []).map(ruleForm),
     entry_join: a.entry_join || "or", exit_join: a.exit_join || "or",
@@ -171,6 +176,7 @@ function newAlgo() {
 // new one if the selected algo can't take legs now. leg: { side, qty (units; signed for a held position), held, avg_price }
 export function addToAlgo(inst, leg = {}) {
   showPanel("algos");
+  if (A.busy) { toast("Algos: wait for the current action to finish", "err"); return; }
   if (!A.form || !legsEditable(current())) {
     newAlgo();
     if (!A.form || A.form.id) return;  // kept the unsaved changes instead
@@ -187,19 +193,67 @@ export function addToAlgo(inst, leg = {}) {
   const side = held ? (leg.qty > 0 ? "BUY" : "SELL") : leg.side || "BUY";
   const lots = Math.max(1, Math.round(Math.abs(Number(leg.qty) || lot) / lot));
   f.legs.push({ token: inst.token, symbol: inst.symbol, side, lots, lot_size: lot, kind: inst.kind, exchange: inst.exchange,
-    multiplier: inst.multiplier || 1, ...(held ? { held: true } : {}) });
+    multiplier: inst.multiplier || 1, tick_size: inst.tick_size || null, ...(held ? { held: true } : {}) });
   touch(); renderDetail();
   toast(`Added ${held ? "held " : ""}${side} ${int(lots * lot)} ${instLabel(inst)} to "${f.name}"`, "ok");
 }
 
 const touch = () => { A.dirty = true; const b = document.getElementById("al-save"); if (b) b.disabled = false; paintDraftLegs(); };
 
+// ---------------------------------------------------------------- typed boxes, checked before Save / Start
+// a leg's boxes: lots a whole number, qty a lot multiple, the entry order's price / trigger on the tick (enter only)
+function legProblem(l, mode) {
+  if (l.qtyBad != null) return `qty must be a positive multiple of the lot size (${l.lot_size || 1})`;
+  if (!isWhole(l.lots)) return "lots must be a whole number, 1 or more";
+  return mode === "enter" ? orderPxProblem(l, l.tick_size) : "";
+}
+// a rule order's boxes
+function actionProblem(x) {
+  if (!x.token) return "pick the instrument";
+  if (x.side !== "CLOSE" && !isLotQty(x.qty, x.lot_size)) return `qty must be a positive multiple of the lot size (${x.lot_size || 1})`;
+  return orderPxProblem(x, x.tick_size);
+}
+// every bad box of the form, naming its leg / rule
+function formProblems(f) {
+  const out = [];
+  f.legs.forEach((l, i) => { const p = legProblem(l, f.mode); if (p) out.push(`Leg ${i + 1} ${l.symbol}: ${p}`); });
+  for (const key of f.mode === "enter" ? ["entry_rules", "rules"] : ["rules"]) {
+    const label = key === "entry_rules" ? "Entry rule" : f.mode === "watch" ? "Rule" : "Exit rule";
+    f[key].forEach((r, n) => {
+      if (!isWhole(r.times) || Number(r.times) > 100) out.push(`${label} ${n + 1}: fire 1 to 100 times`);
+      if (r.then === "orders") r.actions.forEach((x) => { const p = actionProblem(x); if (p) out.push(`${label} ${n + 1} ${x.symbol || "order"}: ${p}`); });
+    });
+  }
+  return out;
+}
+// true when the form can be sent; else says what to correct
+function checkForm(what) {
+  const bad = formProblems(A.form);
+  if (!bad.length) return true;
+  toast(`${what}: correct ${bad.length > 1 ? "these" : "this"} first. ${bad.join("; ")}`, "err");
+  paintDraftLegs();
+  return false;
+}
+
+// One click at a time: a second click (Save, Start, Square off, Add...) while the first is still going, awaits and
+// dialogs included, does nothing. The editor and the list are locked meanwhile, so what is confirmed is what is sent.
+async function guarded(fn) {
+  if (A.busy) return;
+  A.busy = true; paintBusy();
+  try { return await fn(); } finally { A.busy = false; paintBusy(); }
+}
+function paintBusy() {
+  for (const id of ["al-detail", "al-list"]) { const n = document.getElementById(id); if (n) n.inert = A.busy; }
+  const nb = document.getElementById("al-new");
+  if (nb) nb.disabled = A.busy;
+}
+
 function payload() {
   const f = A.form;
   const body = { name: f.name, mode: f.mode, product: f.product };
   if (!ACTIVE.includes(current()?.state)) {
-    const out = (r, then) => ({ name: r.name, when: r.when, then, times: Number(r.times) || 1, stop: !!r.stop, basket: then === "basket" ? r.basket : "",
-      actions: then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: Number(x.qty) || 0,
+    const out = (r, then) => ({ name: r.name, when: r.when, then, times: Number(r.times), stop: !!r.stop, basket: then === "basket" ? r.basket : "",
+      actions: then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: x.side === "CLOSE" ? 0 : Number(x.qty),
         order_type: x.order_type || "MARKET", price: Number(x.price) || 0, trigger_price: Number(x.trigger_price) || 0 })) : [] });
     body.rules = f.rules.map((r) => out(r, r.then));
     body.entry_rules = f.mode === "enter" ? f.entry_rules.map((r) => out(r, r.then)) : [];
@@ -210,6 +264,7 @@ function payload() {
 }
 
 async function save(quiet = false) {
+  if (!checkForm("Not saved")) return false;
   try {
     const body = payload();
     const a = A.form.id
@@ -231,58 +286,105 @@ function upsert(a) {
   if (i >= 0) A.list[i] = a; else A.list.push(a);
 }
 
-async function action(kind) {
-  if (kind === "start" && (A.dirty || !A.form.id) && !(await save(true))) return;
-  const a = current();
-  if (kind === "start") {
-    const mode = getOrderMode();
-    const f = A.form;
-    const watch = f.mode === "watch";
-    // every rule, with what it does and whether it is TRUE now (it then fires as soon as it starts)
-    const ruleLines = [];
-    for (const [label, rules] of [["Entry rule", watch ? [] : f.entry_rules], [watch ? "Rule" : "Exit rule", f.rules]]) for (const [n, r] of rules.entries()) {
-      let now = "";
-      try { const t = await api("/api/expr/test", { method: "POST", body: testBody(r.when) }); now = t.ok && t.value === true ? "  ⚠ TRUE NOW" : ""; } catch { /* the server checks it too */ }
-      const does = r.then === "enter" ? "enter" : r.then === "exit" ? (watch ? "alert, close the legs" : "exit")
-        : (watch ? "alert: " : "") + (r.then === "basket" ? `execute basket "${basketName(r.basket)}"` : r.actions.map(actionText).join(", "));
-      // a basket that will really be executed: its margin, as Kite works it out now
-      let margin = "";
-      const bk = r.then === "basket" && !watch ? getBaskets().find((b) => b.id === r.basket) : null;
-      if (bk?.items.length) {
-        const m = await marginFor(bk.items.filter((it) => it.instrument));
-        margin = m.error ? "" : `, margin ₹${int(Math.round(m.final))}` + (marginShort(m) ? ` ⚠ short by ₹${int(Math.round(marginShort(m)))}` : "");
-      }
-      ruleLines.push(`${label} ${n + 1}: ${r.when} → ${does}${margin}${(r.then === "orders" || r.then === "basket") && r.times > 1 ? ` (up to ${r.times} times)` : ""}${now}`);
+// the algos as the server has them now (after a call failed in a way that may have changed one)
+async function reloadAlgos() {
+  try { A.list = await api("/api/algos"); } catch { return; }
+  if (A.sel && !A.list.some((a) => a.id === A.sel)) { A.sel = null; A.form = null; A.dirty = false; }
+  renderList();
+  if (A.sel && !A.dirty) { A.form = toForm(current()); renderDetail(); } else if (!A.form) renderEmpty();
+}
+
+const where = () => {
+  const mode = getOrderMode();
+  return mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
+};
+
+// Every rule of a list, with what it does and whether it is TRUE now (it then fires as soon as it starts).
+// fired: also how often an orders / basket rule has fired (a resume keeps the counts).
+async function ruleLines(label, rules, watch, fired = null) {
+  const out = [];
+  for (const [n, r] of rules.entries()) {
+    let now = "";
+    try { const t = await api("/api/expr/test", { method: "POST", body: testBody(r.when) }); now = t.ok && t.value === true ? "  ⚠ TRUE NOW" : ""; } catch { /* the server checks it too */ }
+    const does = r.then === "enter" ? "enter" : r.then === "exit" ? (watch ? "alert, close the legs" : "exit")
+      : (watch ? "alert: " : "") + (r.then === "basket" ? `execute basket "${basketName(r.basket)}"` : r.actions.map((x) => actionText(x) + vsLtp(x, x.side)).join(", "));
+    // a basket that will really be executed: its margin, as Kite works it out now
+    let margin = "";
+    const bk = r.then === "basket" && !watch ? getBaskets().find((b) => b.id === r.basket) : null;
+    if (bk?.items.length) {
+      const m = await marginFor(bk.items.filter((it) => it.instrument));
+      margin = m.error ? "" : `, margin ₹${int(Math.round(m.final))}` + (marginShort(m) ? ` ⚠ short by ₹${int(Math.round(marginShort(m)))}` : "");
     }
-    const rulesText = ruleLines.length ? `\n\n${ruleLines.join("\n")}` : "";
-    if (watch) {
-      const join = f.rules.length > 1 ? `\nAlerts when ${f.exit_join === "and" ? "ALL rules are" : "ANY rule is"} TRUE.` : "";
-      if (!confirm(`Start watching "${f.name}"?\n\nTracks ${f.legs.length} leg(s) from their prices now. No orders are sent: rules only alert.${join}${rulesText}`)) return;
-    } else {
-      // spell out every order it will send, so nothing comes as a surprise
-      if (f.legs.some((l) => l.held)) { A.posAt = 0; await loadPositionAverages(); }
-      // a held leg's order goes in the product of the position it adopts
-      const heldProd = (l) => { const rs = A.posRows?.get(Number(l.token)); return rs?.length ? String(pickRow(rs, f.product).product || f.product).toUpperCase() : f.product; };
-      const orders = [];
-      // above the exchange freeze quantity an order goes out as several orders
-      const sliced = (l, q) => (l.max_qty && Math.abs(q) > l.max_qty ? `, as ${Math.ceil(Math.abs(q) / l.max_qty)} orders of up to ${int(l.max_qty)}` : "");
-      for (const l of f.legs) {
-        const q = l.lots * (l.lot_size || 1);
-        if (!l.held) { orders.push(`${l.side} ${int(q)} ${l.symbol} ${typeText(l)} ${f.product}${vsLtp(l, l.side)} (new trade${sliced(l, q)})`); continue; }
-        const p = heldPlan(l);
-        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} ${typeText(l)} ${heldProd(l)}${vsLtp(l, p.order > 0 ? "BUY" : "SELL")} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"}${sliced(l, p.order)})`);
-      }
-      const lines = [
-        `Entry: ${f.entry_rules.length ? `when ${f.entry_rules.length > 1 ? (f.entry_join === "and" ? "ALL entry rules are" : "ANY entry rule is") : "the entry rule is"} TRUE` : "now, at Start"}`,
-        f.legs.length ? `Legs' orders at entry:\n  ${orders.join("\n  ") || "none"}` : "No legs",
-        `Exit: ${f.rules.length ? `when ${f.rules.length > 1 ? (f.exit_join === "and" ? "ALL exit rules are" : "ANY exit rule is") : "the exit rule is"} TRUE` : "none; done once the orders fill, positions left as they are"}`,
-      ].filter(Boolean);
-      const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
-      if (!confirm(`Start "${f.name}"?\n\n${lines.join("\n")}${rulesText}\n\nUsing ${where}.`)) return;
-    }
+    const sends = r.then === "orders" || r.then === "basket";
+    const times = sends && fired ? ` (fired ${fired[n]?.fired || 0} of ${r.times})` : sends && r.times > 1 ? ` (up to ${r.times} times)` : "";
+    out.push(`${label} ${n + 1}: ${r.when} → ${does}${margin}${times}${now}`);
   }
-  if (kind === "start" && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
-  if (kind === "exit") { if (a.mode === "watch") { if (!confirm(`Stop watching "${a.name}" and mark its legs closed at the last price? No orders are sent.`)) return; } else { squareOff(a); return; } }
+  return out;
+}
+
+// Start: saves unsaved edits first, then confirms exactly what the server will do with the saved algo, then starts it.
+// The editor is locked from the first click to the end (guarded); an edit that still got in stops the start.
+async function startAlgo() {
+  if (!checkForm("Not started")) return;
+  if ((A.dirty || !A.form.id) && !(await save(true))) return;
+  const f = A.form, a = current(), id = f.id;
+  const snap = JSON.stringify(payload());
+  const watch = f.mode === "watch";
+  const joinText = (rules, j, what) => rules.length > 1 ? (j === "and" ? `ALL ${what} rules are` : `ANY ${what} rule is`) : `the ${what} rule is`;
+  let text;
+  if (resumable(a)) {
+    // the server's resume: the open legs as they are, no entry orders, rule fired counts kept
+    const open = a.legs.filter((l) => l.status === "open").map((l) => `${signedQty(l.qty)} ${l.symbol}${l.product ? ` ${l.product}` : ""}`);
+    const rules = await ruleLines(watch ? "Rule" : "Exit rule", f.rules, watch, a.rules);
+    const exit = !f.rules.length ? `No ${watch ? "" : "exit "}rules: it finishes at once and leaves the legs open`
+      : `${watch ? "Rules" : "Exit rules"} are checked again (${f.rules.length > 1 ? `${f.exit_join === "and" ? "ALL" : "ANY"} of ${f.rules.length}` : "1 rule"})`;
+    text = `Resume "${f.name}"?\n\n${watch ? "Watching" : "Monitoring"} resumes for its open legs:\n  ${open.join("\n  ")}\n\n`
+      + `No entry orders are sent${watch ? "; rules only alert" : ""}. ${exit}.`
+      + (rules.length ? `\n\n${rules.join("\n")}` : "")
+      + `\n\nRefused if a rule that ${watch ? "closes the legs" : "exits"} is TRUE now.${watch ? "" : ` Using ${where()}.`}`;
+  } else if (watch) {
+    const rules = await ruleLines("Rule", f.rules, true);
+    const join = f.rules.length > 1 ? `\nAlerts when ${f.exit_join === "and" ? "ALL rules are" : "ANY rule is"} TRUE.` : "";
+    text = `Start watching "${f.name}"?\n\nTracks ${f.legs.length} leg(s) from their prices now. No orders are sent: rules only alert.${join}`
+      + (rules.length ? `\n\n${rules.join("\n")}` : "");
+  } else {
+    // every leg's order exactly as typed (all are sent at entry, held or not); held legs: what you hold, read now
+    const posOk = f.legs.some((l) => l.held) ? await loadPositionAverages(true) : true;
+    const heldProd = (l) => { const rs = A.posRows?.get(Number(l.token)); return rs?.length ? String(pickRow(rs, f.product).product || f.product).toUpperCase() : f.product; };
+    // above the exchange freeze quantity an order goes out as several orders
+    const sliced = (l, q) => (l.max_qty && q > l.max_qty ? `, as ${Math.ceil(q / l.max_qty)} orders of up to ${int(l.max_qty)}` : "");
+    const legLine = (l) => {
+      const q = Number(l.lots) * (l.lot_size || 1), base = `${l.side} ${int(q)} ${l.symbol} ${typeText(l)}`, ltp = vsLtp(l, l.side);
+      if (!l.held) return `${base} ${f.product}${ltp} (new trade${sliced(l, q)})`;
+      if (!posOk) return `${base}${ltp} (held leg: positions unavailable${sliced(l, q)})`;
+      const held = A.posQty?.get(Number(l.token)) || 0;
+      if (!held) return `${base} ${f.product}${ltp} (not held: new trade${sliced(l, q)})`;
+      const after = held + (l.side === "SELL" ? -q : q);
+      return `${base} ${heldProd(l)}${ltp} (you hold ${signedQty(held)} → ${after ? signedQty(after) : "flat"}${sliced(l, q)})`;
+    };
+    const orders = [...f.legs].sort((x, y) => (x.side !== "BUY") - (y.side !== "BUY")).map(legLine);  // sent buys first
+    const rules = [...await ruleLines("Entry rule", f.entry_rules, false), ...await ruleLines("Exit rule", f.rules, false)];
+    const lines = [
+      `Entry: ${f.entry_rules.length ? `when ${joinText(f.entry_rules, f.entry_join, "entry")} TRUE` : "now, at Start"}`,
+      f.legs.length ? `Legs' orders at entry, buys first:\n  ${orders.join("\n  ")}` : "No legs",
+      `Exit: ${f.rules.length ? `when ${joinText(f.rules, f.exit_join, "exit")} TRUE` : "none; done once the orders fill, positions left as they are"}`,
+    ];
+    text = `Start "${f.name}"?\n\n${lines.join("\n")}${rules.length ? `\n\n${rules.join("\n")}` : ""}\n\nUsing ${where()}.`;
+  }
+  if (!confirm(text)) return;
+  // what was confirmed must be what the server has saved: an edit or another algo picked meanwhile stops it here
+  if (A.sel !== id || A.dirty || JSON.stringify(payload()) !== snap) { toast("Changed while confirming: not started. Press Start again.", "err"); return; }
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
+  try {
+    const r = await api(`/api/algos/${id}/start`, { method: "POST" });
+    upsert(r); A.form = toForm(r); A.dirty = false;
+    renderList(); renderDetail();
+  } catch (e) { toast(e.message, "err"); await reloadAlgos(); }
+}
+
+async function action(kind) {
+  const a = current();
+  if (kind === "exit") { if (a.mode === "watch") { if (!confirm(`Stop watching "${a.name}" and mark its legs closed at the last price? No orders are sent.`)) return; } else { await squareOff(a); return; } }
   if (kind === "delete") {
     if (!confirm(`Delete "${a.name}"?`)) return;
     try { await api(`/api/algos/${a.id}`, { method: "DELETE" }); } catch (e) { toast(e.message, "err"); return; }
@@ -294,12 +396,13 @@ async function action(kind) {
     const r = await api(`/api/algos/${a.id}/${kind}`, { method: "POST" });
     upsert(r); A.form = toForm(r); A.dirty = false;
     renderList(); renderDetail();
-  } catch (e) { toast(e.message, "err"); }
+  } catch (e) { toast(e.message, "err"); await reloadAlgos(); }
 }
 
 // one algo: set its entry or exit rules TRUE (asks which when both can be); with no rules being checked,
 // cancel its unfilled orders and exit its open legs at market
 async function squareOff(a) {
+  a = A.list.find((x) => x.id === a.id) || a;  // as the server last sent it, not as the button was drawn
   const opts = forceOptions(a);
   if (opts.length) {
     const join = (rules, j) => rules.length > 1 ? `${rules.length} rules, ${j === "and" ? "ALL" : "ANY"}` : "1 rule";
@@ -309,7 +412,7 @@ async function squareOff(a) {
     if (!which) return;
     const rules = which === "entry" ? a.entry_rules : a.rules;
     const does = rules.map((r, n) => `${which === "entry" ? "Entry" : "Exit"} rule ${n + 1}: ${r.then === "enter" ? "enter" : r.then === "exit" ? "exit (square off every leg)"
-      : r.then === "basket" ? `execute basket "${basketName(r.basket)}"` : r.actions.map(actionText).join(", ")}`);
+      : r.then === "basket" ? `execute basket "${basketName(r.basket)}"` : r.actions.map((x) => actionText(x) + vsLtp(x, x.side)).join(", ")}`);
     if (which === "entry" && !rules.some((r) => r.then === "enter") && a.legs.length) does.push("then enter: place the legs' orders");
     if (!confirm(`Set the ${which} rules of "${a.name}" TRUE now?\n\n${does.join("\n")}`)) return;
     try {
@@ -318,7 +421,7 @@ async function squareOff(a) {
       if (A.sel === r.id && !A.dirty) A.form = toForm(r);
       renderList(); if (A.sel === r.id && !A.dirty) renderDetail();
       toast(`"${a.name}": ${which} rules set TRUE`, "ok");
-    } catch (e) { toast(e.message, "err"); }
+    } catch (e) { toast(e.message, "err"); await reloadAlgos(); }
     return;
   }
   const open = a.legs.filter((l) => l.status === "open" || l.status === "left");
@@ -333,7 +436,7 @@ async function squareOff(a) {
     if (A.sel === r.id && !A.dirty) A.form = toForm(r);
     renderList(); if (A.sel === r.id && !A.dirty) renderDetail();
     toast(`Squaring off "${a.name}"`, "ok");
-  } catch (e) { toast(e.message, "err"); }
+  } catch (e) { toast(e.message, "err"); await reloadAlgos(); }
 }
 
 // ---------------------------------------------------------------- detail
@@ -346,15 +449,16 @@ function renderDetail() {
 
   const name = el("input", { class: "nm", value: f.name, oninput: (e) => { f.name = e.target.value; touch(); } });
   const btns = [];
-  btns.push(el("button", { class: "btn small", id: "al-save", disabled: !A.dirty || busy, onclick: () => save() }, "Save"));
+  btns.push(el("button", { class: "btn small", id: "al-save", disabled: !A.dirty || busy, onclick: () => guarded(() => save()) }, "Save"));
   if (!a || ["draft", "done", "stopped"].includes(state))
-    btns.push(el("button", { class: "btn small primary", onclick: () => action("start") }, state === "stopped" && hasOpen ? "Resume" : "Start"));
+    btns.push(el("button", { class: "btn small primary", onclick: () => guarded(startAlgo), title: resumable(a) ? "Monitor the open legs again; no entry orders" : "" },
+      resumable(a) ? "Resume" : "Start"));
   if (ACTIVE.includes(state)) btns.push(el("button", { class: "btn small", title: busy ? "Cancel its unfilled orders and stop; legs are left as they are" : "",
-    onclick: () => action("stop") }, state === "running" ? "Stop monitoring" : "Stop"));
-  if (a && a.mode === "watch" && hasOpen && !busy) btns.push(el("button", { class: "btn small sell", onclick: () => action("exit") }, "Close now"));
-  if (canSquare(a)) btns.push(el("button", { class: "btn small sell", onclick: () => squareOff(a),
+    onclick: () => guarded(() => action("stop")) }, state === "running" ? "Stop monitoring" : "Stop"));
+  if (a && a.mode === "watch" && hasOpen && !busy) btns.push(el("button", { class: "btn small sell", onclick: () => guarded(() => action("exit")) }, "Close now"));
+  if (canSquare(a)) btns.push(el("button", { class: "btn small sell", onclick: () => guarded(() => squareOff(a)),
     title: forceOptions(a).length ? "Set its entry or exit rules TRUE" : "Cancel its unfilled orders and exit its open legs at market" }, "Square off"));
-  if (a && !ACTIVE.includes(state)) btns.push(el("button", { class: "btn small", onclick: () => action("delete") }, "Delete"));
+  if (a && !ACTIVE.includes(state)) btns.push(el("button", { class: "btn small", onclick: () => guarded(() => action("delete")) }, "Delete"));
 
   const parts = [
     el("div", { class: "ad-head" }, name, el("span", { class: `st ${state}`, "data-live": "state" }, a ? STATE_TEXT[state] : "unsaved"), el("div", { class: "spacer" }), ...btns),
@@ -365,6 +469,9 @@ function renderDetail() {
   parts.push(secRules(f, "rules"));
   if (a) parts.push(el("div", { class: "ad-sec" }, el("h3", {}, "Activity"), el("div", { class: "alog", id: "al-log" })));
   box.replaceChildren(...parts);
+  // rule orders' prices are shown beside their LTP at Start / Square off
+  const ruleToks = [...f.entry_rules, ...f.rules].flatMap((r) => (r.then === "orders" ? r.actions.map((x) => Number(x.token)).filter(Boolean) : []));
+  if (ruleToks.length) Feed.subscribe(ruleToks);
   if (f.legs.length) {
     Feed.subscribe(f.legs.map((l) => Number(l.token)));
     if (f.mode === "enter" && f.legs.some((l) => l.held)) loadPositionAverages();
@@ -404,25 +511,32 @@ function secLegs(f, a) {
     const side = editable
       ? el("select", { onchange: (e) => { l.side = e.target.value; touch(); paintDraftLegs(); } }, ...["BUY", "SELL"].map((s) => el("option", { selected: s === l.side }, s)))
       : el("span", { class: `side-${l.side}` }, l.side);
-    // lots and total quantity are both editable and kept in step: type 100 with a lot of 20 and lots becomes 5
+    // lots and total quantity are both editable and kept in step: type 100 with a lot of 20 and lots becomes 5.
+    // Kept as typed: a bad box (lots 2.5, qty off a lot multiple) turns red and blocks Save / Start; never rounded.
     let lotsIn = null, qtyIn = null;
     if (editable) {
-      lotsIn = el("input", { type: "number", min: "1", value: l.lots, oninput: (e) => {
-        l.lots = Math.max(1, Math.round(Number(e.target.value) || 1)); qtyIn.value = l.lots * lot; qtyIn.classList.remove("bad"); touch(); paintDraftLegs(); } });
-      qtyIn = el("input", { type: "number", class: "qty-in", min: String(lot), step: String(lot), value: l.lots * lot,
+      lotsIn = el("input", { type: "number", min: "1", step: "1", value: l.lots, class: isWhole(l.lots) ? "" : "bad", oninput: (e) => {
+        l.lots = e.target.value; l.qtyBad = null;
+        const ok = isWhole(l.lots);
+        lotsIn.classList.toggle("bad", !ok); qtyIn.classList.remove("bad");
+        qtyIn.value = ok ? Number(l.lots) * lot : "";
+        touch(); } });
+      qtyIn = el("input", { type: "number", class: `qty-in ${l.qtyBad != null ? "bad" : ""}`, min: String(lot), step: String(lot),
+        value: l.qtyBad != null ? l.qtyBad : isWhole(l.lots) ? Number(l.lots) * lot : "",
         title: lot > 1 ? `Multiple of ${lot}` : "", oninput: (e) => {
-          const q = Number(e.target.value) || 0;
-          const ok = q >= lot && q % lot === 0;
+          const ok = isLotQty(e.target.value, lot);
           qtyIn.classList.toggle("bad", !ok);
-          qtyIn.title = ok ? `${q / lot} lot(s)` : `Must be a multiple of the lot size (${lot})`;
-          if (ok) { l.lots = q / lot; lotsIn.value = l.lots; touch(); paintDraftLegs(); }
+          qtyIn.title = ok ? `${Number(e.target.value) / lot} lot(s)` : `Must be a multiple of the lot size (${lot})`;
+          if (ok) { l.lots = Number(e.target.value) / lot; l.qtyBad = null; lotsIn.value = l.lots; lotsIn.classList.remove("bad"); }
+          else l.qtyBad = e.target.value;
+          touch();
         } });
     }
     const row = el("tr", { dataset: { token: l.token, key: legKey(l) } },
       el("td", { class: "l" }, l.symbol), el("td", { class: "l" }, side),
       typed ? el("td", { class: "l" }, editable ? typeCell(l) : el("span", { class: "muted" }, typeText(l))) : null,
       el("td", {}, editable ? lotsIn : String(l.lots)),
-      el("td", { class: "num q" }, editable ? qtyIn : int(l.lots * lot)),
+      el("td", { class: "num q" }, editable ? qtyIn : int(Number(l.lots) * lot)),
       el("td", { class: "num", "data-c": "entry" }, "-"),
       el("td", { class: "num", "data-c": "ltp" }, "-"),
       el("td", { class: "num", "data-c": "pnl" }, "-"),
@@ -435,7 +549,7 @@ function secLegs(f, a) {
     el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument"),
     el("button", { class: "btn small", onclick: () => openPicker("basket") }, "+ From basket"),
     el("span", { class: "spacer" }),
-    f.legs.length ? el("button", { class: "btn small", title: "Every leg as written, as orders in a basket", onclick: () => legsToBasket(f) }, "Save to basket") : null) : null;
+    f.legs.length ? el("button", { class: "btn small", title: "Every leg as written, as orders in a basket", onclick: () => guarded(() => legsToBasket(f)) }, "Save to basket") : null) : null;
   const sec = el("div", { class: "ad-sec" },
     el("h3", {}, "Legs", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.legs.length ? `${f.legs.length} leg(s)` : "")),
     f.legs.length ? el("table", { class: "grid legs2", id: "al-legs" }, el("thead", {}, head), el("tbody", {}, ...rows))
@@ -449,8 +563,11 @@ function secLegs(f, a) {
 // a leg's entry order type, and its price / trigger when the type needs them
 function typeCell(l) {
   l.order_type ||= "MARKET";
-  const num = (key, title) => el("input", { type: "number", class: "px-in", min: "0", step: "0.05", placeholder: title === "Trigger price" ? "trg" : "price", title,
-    value: l[key] || "", oninput: (e) => { l[key] = Number(e.target.value) || 0; e.target.classList.toggle("bad", !(l[key] > 0)); touch(); } });
+  const tick = l.tick_size || 0.05;
+  const bad = (key) => !!pxProblem(l[key], tick);
+  const num = (key, title) => el("input", { type: "number", class: `px-in ${l[key] && bad(key) ? "bad" : ""}`, min: "0", step: String(tick),
+    placeholder: title === "Trigger price" ? "trg" : "price", title: `${title} (tick ${tick})`,
+    value: l[key] || "", oninput: (e) => { l[key] = e.target.value === "" ? 0 : Number(e.target.value); e.target.classList.toggle("bad", bad(key)); touch(); } });
   return el("span", { class: "otype" },
     el("select", { onchange: (e) => { l.order_type = e.target.value; touch(); renderDetail(); } },
       ...ORDER_TYPES.map((t) => el("option", { selected: t === l.order_type }, t))),
@@ -462,6 +579,8 @@ const basketName = (id) => getBaskets().find((b) => b.id === id)?.name || "?";
 
 // every leg as written (side, lots, order type), held or not, as orders in a basket
 async function legsToBasket(f) {
+  const bad = f.legs.map((l, i) => [l, i, legProblem(l, f.mode === "enter" ? "enter" : "watch")]).filter(([, , p]) => p);
+  if (bad.length) { toast(`Not added: ${bad.map(([l, i, p]) => `Leg ${i + 1} ${l.symbol}: ${p}`).join("; ")}`, "err"); return; }
   const items = f.legs.map((l) => ({ token: Number(l.token), side: l.side, qty: l.lots * (l.lot_size || 1), product: f.product,
     order_type: f.mode === "enter" ? l.order_type || "MARKET" : "MARKET", price: Number(l.price) || 0, trigger_price: Number(l.trigger_price) || 0 }));
   await addToBasket(items, `${items.length} leg(s)`);
@@ -491,7 +610,7 @@ function basketPicker(f) {
       const lot = i.lot_size || 1;
       if (it.qty % lot) { toast(`${i.symbol}: ${it.qty} isn't a whole number of lots; skipped`, "err"); continue; }
       f.legs.push({ token: i.token, symbol: i.symbol, side: it.side, lots: it.qty / lot, lot_size: lot, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1,
-        order_type: it.order_type || "MARKET", price: it.price || 0, trigger_price: it.trigger_price || 0 });
+        tick_size: i.tick_size || null, order_type: it.order_type || "MARKET", price: it.price || 0, trigger_price: it.trigger_price || 0 });
       n++;
     }
     A.picker = null; touch(); renderDetail();
@@ -503,14 +622,14 @@ function basketPicker(f) {
     el("div", { class: "pl" }, ...(bks.length ? bks.map((b) => el("div", { class: "pr", style: "grid-template-columns:1fr auto auto" },
       el("span", {}, b.name, basketDirty(b.id) ? el("span", { class: "muted", title: "Saved when you add it" }, " · unsaved edits") : null),
       el("span", { class: "muted" }, `${b.items.length} order(s)` + (b.items.length ? ` · ${typeCounts(b.items)}` : "")),
-      el("button", { class: "btn small", disabled: !b.items.length, onclick: () => add(b) }, "Add"))) : [el("div", { class: "empty" }, "No baskets yet: make one in the Baskets tab.")])));
+      el("button", { class: "btn small", disabled: !b.items.length, onclick: () => guarded(() => add(b)) }, "Add"))) : [el("div", { class: "empty" }, "No baskets yet: make one in the Baskets tab.")])));
 }
 
 function positionsPicker(f) {
   const list = el("div", { class: "pl" }, el("div", { class: "empty" }, "Loading positions…"));
   const box = el("div", { class: "picker" },
     el("div", { class: "ph" }, el("b", {}, "Your open positions"), el("span", { class: "spacer" }),
-      el("button", { class: "btn small primary", onclick: addChecked }, "Add selected"),
+      el("button", { class: "btn small primary", onclick: () => guarded(addChecked) }, "Add selected"),
       el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")), list);
   let rows = [];
   api("/api/positions").then((pos) => {
@@ -525,16 +644,21 @@ function positionsPicker(f) {
   async function addChecked() {
     const picked = [...list.querySelectorAll("input:checked")].map((c) => rows[Number(c.dataset.i)]);
     if (!picked.length) { toast("Tick the positions to add", "err"); return; }
+    // already a held leg (added since the list was drawn, or another product's row of it): one held leg per contract
+    const isLeg = (p) => f.legs.some((l) => l.held && Number(l.token) === Number(p.token));
+    const skipped = [];
     for (const p of picked) {
-      if (f.legs.some((l) => l.held && Number(l.token) === Number(p.token))) continue;  // another product's row of it: one held leg per contract
+      if (isLeg(p)) { skipped.push(p.symbol); continue; }
+      let inst;
+      try { inst = await api(`/api/instrument/${p.token}`); } catch (e) { toast(`${p.symbol}: ${e.message}`, "err"); continue; }
+      if (isLeg(p)) { skipped.push(p.symbol); continue; }  // checked again after the wait
       (A.posAvg ||= new Map()).set(Number(p.token), Number(p.avg_price));
       (A.posQty ||= new Map()).set(Number(p.token), Number(p.qty));
-      try {
-        const inst = await api(`/api/instrument/${p.token}`);
-        f.legs.push({ token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
-          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange, multiplier: inst.multiplier || 1, held: true });
-      } catch (e) { toast(`${p.symbol}: ${e.message}`, "err"); }
+      f.legs.push({ token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
+        lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange,
+        multiplier: inst.multiplier || 1, tick_size: inst.tick_size || null, held: true });
     }
+    if (skipped.length) toast(`Already a leg: ${[...new Set(skipped)].join(", ")}`, "err");
     A.picker = null; touch(); renderDetail();
   }
   return box;
@@ -577,7 +701,8 @@ function searchPicker(f) {
   q.addEventListener("input", run);
   if (q.value) run();
   function add(i, side) {
-    f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1 });
+    if (f.legs.some((l) => Number(l.token) === i.token && !l.held)) { toast(`${instLabel(i)} is already a leg`, "err"); return; }
+    f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1, tick_size: i.tick_size || null });
     touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
   }
   setTimeout(() => q.focus(), 0);
@@ -707,7 +832,7 @@ function secRules(f, key) {
     const thenSel = el("select", { onchange: (e) => {
       r.then = e.target.value;
       if (r.then === "basket" && !r.basket) r.basket = getBaskets()[0]?.id || "";
-      if (r.then === "orders" && !r.actions.length && legInsts[0]) r.actions.push({ token: legInsts[0].token, symbol: legInsts[0].symbol, lot_size: legInsts[0].lot_size, side: "BUY", qty: legInsts[0].lot_size });
+      if (r.then === "orders" && !r.actions.length && legInsts[0]) r.actions.push({ token: legInsts[0].token, symbol: legInsts[0].symbol, lot_size: legInsts[0].lot_size, tick_size: legInsts[0].tick_size, side: "BUY", qty: legInsts[0].lot_size });
       touch(); renderDetail();
     } },
       el("option", { value: act, selected: r.then === act }, entry ? "enter: place the legs' orders" : f.mode === "watch" ? "alert, and close every leg" : "exit: square off every leg"),
@@ -726,7 +851,7 @@ function secRules(f, key) {
     if (r.then === "orders" || r.then === "basket") {
       if (r.then === "orders") body.push(...r.actions.map((x, k) => actionRow(r, x, k, legInsts)));
       body.push(el("div", { class: "rc-opts" },
-        r.then === "orders" ? el("button", { class: "btn small", onclick: () => { const i = legInsts[0]; r.actions.push(i ? { token: i.token, symbol: i.symbol, lot_size: i.lot_size, side: "BUY", qty: i.lot_size } : { token: 0, side: "BUY", qty: 0 }); touch(); renderDetail(); } }, "+ Add order") : null,
+        r.then === "orders" ? el("button", { class: "btn small", onclick: () => { const i = legInsts[0]; r.actions.push(i ? { token: i.token, symbol: i.symbol, lot_size: i.lot_size, tick_size: i.tick_size, side: "BUY", qty: i.lot_size } : { token: 0, side: "BUY", qty: 0 }); touch(); renderDetail(); } }, "+ Add order") : null,
         el("span", { class: "spacer" }),
         el("label", { title: "Re-arms after the condition goes FALSE" }, "fire up to ", numIn(r, "times", { min: "1", max: "100", step: "1", class: "w60" }), " time(s)"),
         el("label", { title: f.mode === "watch" ? "Stops the algo after it alerts" : "Stops the algo after its orders are sent" },
@@ -760,10 +885,11 @@ function secRules(f, key) {
 // one order of a custom rule: instrument (a leg, or any other), BUY / SELL / close, quantity in units
 function actionRow(r, x, k, legInsts) {
   const hint = el("span", { class: "muted", style: "font-size:11px" });
-  const qty = el("input", { type: "number", class: "qty-in", min: "1", value: x.qty || "", placeholder: "qty", oninput: (e) => { x.qty = Number(e.target.value) || 0; check(); touch(); } });
+  // as typed: a quantity off a lot multiple stays red and blocks Save / Start
+  const qty = el("input", { type: "number", class: "qty-in", min: "1", value: x.qty || "", placeholder: "qty", oninput: (e) => { x.qty = e.target.value; check(); touch(); } });
   const check = () => {
     const lot = x.lot_size || 1;
-    const ok = x.side === "CLOSE" || (x.qty > 0 && x.qty % lot === 0);
+    const ok = x.side === "CLOSE" || isLotQty(x.qty, lot);
     qty.hidden = x.side === "CLOSE";
     qty.classList.toggle("bad", !ok && !!x.qty);
     hint.textContent = x.side === "CLOSE" ? "all held at that moment" : !x.qty ? "" : ok ? (lot > 1 ? `= ${x.qty / lot} lot(s)` : "") : `multiple of ${lot}`;
@@ -773,9 +899,9 @@ function actionRow(r, x, k, legInsts) {
   const inst = el("select", { onchange: (e) => {
     if (e.target.value === "other") { search.hidden = false; search.querySelector("input").focus(); return; }
     const i = [...legInsts, ...others].find((y) => String(y.token) === e.target.value);
-    Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: i.lot_size });
-    if (!x.qty || x.qty % (i.lot_size || 1)) { x.qty = i.lot_size; qty.value = x.qty; }  // keep it a whole number of lots
-    check(); touch();
+    Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: i.lot_size, tick_size: i.tick_size });
+    if (!x.qty) { x.qty = i.lot_size; qty.value = x.qty; }  // a typed quantity is kept (red if not a lot multiple)
+    check(); touch(); renderDetail();
   } },
     ...legInsts.map((l, n) => el("option", { value: l.token, selected: Number(l.token) === Number(x.token) }, `Leg ${n + 1} · ${l.symbol}`)),
     ...others.map((o) => el("option", { value: o.token, selected: true }, o.symbol)),
@@ -790,7 +916,7 @@ function actionRow(r, x, k, legInsts) {
       if (!q.value.trim()) { res.classList.add("hidden"); return; }
       const hits = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=30&options=true`)).filter((i) => i.tradable);
       res.replaceChildren(...(hits.length ? hits.map((i) => el("div", { class: "xp-hit", onclick: () => {
-        Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: i.lot_size }); if (!x.qty || x.qty % (i.lot_size || 1)) x.qty = i.lot_size; touch(); renderDetail();
+        Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: i.lot_size, tick_size: i.tick_size }); if (!x.qty) x.qty = i.lot_size; touch(); renderDetail();
       } }, el("span", {}, instLabel(i)), el("span", { class: "muted" }, `${i.exchange} · ${i.symbol}`))) : [el("div", { class: "muted", style: "padding:6px 10px" }, "No match")]));
       res.classList.remove("hidden");
     }, 150);
@@ -858,11 +984,17 @@ function patchLive() {
 // Legs that aren't running yet (just added, unsaved, or a saved draft) still show live numbers:
 // LTP from the browser's own price feed; for held legs also the entry (your position's average
 // price) and P&L. Enter / watch-only legs get their entry price when they fill / when you press Start.
-async function loadPositionAverages() {
-  if (A.posAt && Date.now() - A.posAt < 15000) return;
+// force: read them now (Start's confirmation), not a copy up to 15 s old. Returns whether this read worked.
+async function loadPositionAverages(force = false) {
+  if (!force && A.posAt && Date.now() - A.posAt < 15000) return A.posOk;
   A.posAt = Date.now();
+  const seq = A.posSeq = (A.posSeq || 0) + 1;
+  let ok = false;
   try {
     const pos = await api("/api/positions");
+    ok = true;
+    if (seq < (A.posDone || 0)) return ok;  // a later read already landed: never paint an older one over it
+    A.posDone = seq;
     A.posRows = new Map();
     for (const p of pos.filter((p) => p.qty && p.token)) A.posRows.set(Number(p.token), [...(A.posRows.get(Number(p.token)) || []), p]);
     const picked = [...A.posRows].map(([t, rows]) => [t, pickRow(rows, A.form?.product || "NRML")]);
@@ -870,7 +1002,9 @@ async function loadPositionAverages() {
     A.posQty = new Map(picked.map(([t, p]) => [t, Number(p.qty)]));
     A.posRow = new Map(picked);
   } catch { A.posAvg = A.posAvg || new Map(); }
+  if (seq === A.posSeq) A.posOk = ok;
   paintDraftLegs();
+  return ok;
 }
 
 function paintDraftLegs() {
@@ -878,6 +1012,8 @@ function paintDraftLegs() {
   if (!f) return;
   const a = current();
   const server = new Map((a && A.form.id === a.id ? a.legs : []).map((l) => [legKey(l), l]));
+  // boxes that can't go out as typed: Save and Start refuse them
+  const problems = ACTIVE.includes(a?.state) ? [] : formProblems(f);
   const blocked = [];
   for (const l of box ? f.legs : []) {
     const sv = server.get(legKey(l));
@@ -900,10 +1036,11 @@ function paintDraftLegs() {
     const p = tr.querySelector('[data-c="pnl"]');
     p.textContent = pnl != null ? signed(pnl, 0) : "-";
     p.className = `num ${cls(pnl)}`;
-    const [label, why, tone] = draftStatus(f.mode, l, qty);
+    const bad = legProblem(l, f.mode);
+    const [label, why, tone] = bad ? ["correct it", bad, "down"] : draftStatus(f.mode, l, qty);
     const st = tr.querySelector('[data-c="status"]');
     st.textContent = label; st.title = why; st.className = `l lst ${tone}`;
-    if (tone === "down") blocked.push(`${l.symbol}: ${why}`);
+    if (tone === "down" && !bad) blocked.push(`${l.symbol}: ${why}`);
   }
   if (!ACTIVE.includes(a?.state)) {
     const anyRules = f.entry_rules.length || f.rules.length;
@@ -920,8 +1057,9 @@ function paintDraftLegs() {
   // say it in plain sight, not just on hover: these legs stop the algo from starting
   const warn = document.getElementById("al-block");
   if (warn) {
-    warn.hidden = !blocked.length;
-    warn.replaceChildren(...(blocked.length ? [el("b", {}, "Can't start yet: "), ...blocked.flatMap((b, i) => [i ? el("br") : "", b])] : []));
+    const list = (head, items) => (items.length ? [el("div", {}, el("b", {}, head), ...items.flatMap((b, i) => [i ? el("br") : "", b]))] : []);
+    warn.hidden = !blocked.length && !problems.length;
+    warn.replaceChildren(...list("Correct before Save / Start: ", problems), ...list("Can't start yet: ", blocked));
   }
 }
 

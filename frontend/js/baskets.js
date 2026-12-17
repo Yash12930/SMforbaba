@@ -1,10 +1,10 @@
 // Baskets: named lists of orders placed together. Filled from the order ticket, the Strategy Builder and Algos;
 // edited and executed in the Baskets tab; an algo rule can execute one.
 import { api, Feed } from "./api.js";
-import { px, int, el, toast, instLabel } from "./fmt.js";
+import { px, int, el, toast, instLabel, isWhole, isLotQty, pxProblem, orderPxProblem } from "./fmt.js";
 import { getOrderMode } from "./orders.js";
 
-const B = { list: [], sel: null, form: null, dirty: false, loaded: false, searchQ: "" };
+const B = { list: [], sel: null, form: null, dirty: false, loaded: false, searchQ: "", busy: false };
 const TYPES = ["MARKET", "LIMIT", "SL", "SL-M"];
 
 export async function loadBaskets() {
@@ -182,12 +182,39 @@ async function newBasket() {
   } catch (e) { toast(e.message, "err"); }
 }
 
-const touch = () => { B.dirty = true; const s = document.getElementById("bk-save"); if (s) s.disabled = false; refreshMargin(); };
-const itemBody = (it) => ({ token: it.token, side: it.side, qty: Number(it.qty) || 0, product: it.product, order_type: it.order_type,
+const touch = () => { B.dirty = true; const s = document.getElementById("bk-save"); if (s) s.disabled = false; refreshMargin(); paintProblems(); };
+const itemBody = (it) => ({ token: it.token, side: it.side, qty: Number(it.qty), product: it.product, order_type: it.order_type,
   price: Number(it.price) || 0, trigger_price: Number(it.trigger_price) || 0 });
+
+// Boxes as typed, checked as the server checks them; a bad one blocks Save and Execute (never rounded).
+function itemProblem(it) {
+  const lot = it.inst.lot_size || 1;
+  if (it.lotsBad != null) return "lots must be a whole number, 1 or more";
+  if (!isLotQty(it.qty, lot)) return `qty must be a positive multiple of the lot size (${lot})`;
+  return orderPxProblem(it, it.inst.tick_size);
+}
+const problems = (f) => f.items.flatMap((it, i) => { const p = itemProblem(it); return p ? [`${i + 1}. ${it.side} ${it.inst.symbol}: ${p}`] : []; });
+function paintProblems() {
+  const box = document.getElementById("bk-block"), bad = B.form ? problems(B.form) : [];
+  if (!box) return;
+  box.hidden = !bad.length;
+  box.replaceChildren(...(bad.length ? [el("b", {}, "Correct before Save / Execute: "), ...bad.flatMap((b, i) => [i ? el("br") : "", b])] : []));
+}
+
+// One click at a time (Save, Execute): a second click while the first is still going does nothing, and the
+// basket can't be edited meanwhile, so what the confirmation lists is what is sent.
+async function guarded(fn) {
+  if (B.busy) return;
+  B.busy = true;
+  const box = document.getElementById("bk-detail");
+  if (box) box.inert = true;
+  try { return await fn(); } finally { B.busy = false; if (box) box.inert = false; }
+}
 
 async function save(quiet = false) {
   const f = B.form;
+  const bad = problems(f);
+  if (bad.length) { toast(`Not saved: correct ${bad.join("; ")}`, "err"); paintProblems(); return false; }
   try {
     const b = await api(`/api/baskets/${f.id}`, { method: "PUT", body: { name: f.name, items: f.items.map(itemBody) } });
     upsert(b); B.dirty = false; B.form = toForm(b);
@@ -201,17 +228,24 @@ async function execute() {
   if (B.dirty && !(await save(true))) return;
   const f = B.form;
   if (!f.items.length) { toast("The basket is empty", "err"); return; }
+  const bad = problems(f);
+  if (bad.length) { toast(`Not executed: correct ${bad.join("; ")}`, "err"); return; }
+  const snap = JSON.stringify(current()?.items || []);
   const mode = getOrderMode();
   const where = mode === "live" ? "REAL orders through Kite" : mode === "paper" ? "paper (simulated) orders" : "orders (live orders are locked, so they will be refused)";
-  const lines = [...f.items].sort((a, b) => (a.side !== "BUY") - (b.side !== "BUY")).map((it) => `  ${it.side} ${int(it.qty)} ${it.inst.symbol} · ${priceText(it)} · ${it.product}`);
+  const lines = [...f.items].sort((a, b) => (a.side !== "BUY") - (b.side !== "BUY")).map((it) => `  ${it.side} ${int(it.qty)} ${it.inst.symbol} · ${priceText(it)}${ltpText(it)} · ${it.product}`);
   const m = await marginFor(f.items);
   paintMargin(m);
   if (!confirm(`Execute basket "${f.name}"?\n\n${lines.join("\n")}\n\n${marginText(m)}\n\nBuys first; if a buy fails, no sells are sent. Using ${where}.`)) return;
+  // the server executes the saved basket: one changed meanwhile (orders added from elsewhere) isn't what was confirmed
+  if (B.sel !== f.id || B.dirty || JSON.stringify(current()?.items || []) !== snap) { toast("Basket changed while confirming: not executed. Press Execute again.", "err"); return; }
   try {
     showBasketResult(await api(`/api/baskets/${f.id}/execute`, { method: "POST" }), `Basket "${f.name}"`);
   } catch (e) { showBasketError(e); }
 }
 
+// a LIMIT / SL price is shown beside the last price
+const ltpText = (it) => (["LIMIT", "SL"].includes(it.order_type) ? ` (LTP ${Feed.get(it.token)?.ltp != null ? px(Feed.get(it.token).ltp) : "-"})` : "");
 const priceText = (it) => it.order_type === "MARKET" ? "MKT" : it.order_type === "LIMIT" ? `LMT ${px(it.price)}`
   : it.order_type === "SL" ? `SL ${px(it.price)} trg ${px(it.trigger_price)}` : `SL-M trg ${px(it.trigger_price)}`;
 
@@ -219,8 +253,8 @@ function renderDetail() {
   const f = B.form, box = document.getElementById("bk-detail");
   const name = el("input", { class: "nm", value: f.name, oninput: (e) => { f.name = e.target.value; touch(); } });
   const head = el("div", { class: "ad-head" }, name, el("span", { class: "spacer" }),
-    el("button", { class: "btn small", id: "bk-save", disabled: !B.dirty, onclick: () => save() }, "Save"),
-    el("button", { class: "btn small primary", onclick: execute }, "Execute"),
+    el("button", { class: "btn small", id: "bk-save", disabled: !B.dirty, onclick: () => guarded(() => save()) }, "Save"),
+    el("button", { class: "btn small primary", onclick: () => guarded(execute) }, "Execute"),
     el("button", { class: "btn small", onclick: remove }, "Delete"));
   const cols = ["Instrument", "Side", "Lots", "Qty", "Product", "Type", "Price", "Trigger", "LTP", ""];
   const rows = f.items.map((it, i) => itemRow(f, it, i));
@@ -230,10 +264,12 @@ function renderDetail() {
     f.items.length ? el("table", { class: "grid legs2", id: "bk-items" },
       el("thead", {}, el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Side", "Product", "Type"].includes(h) ? "l" : "" }, h)))),
       el("tbody", {}, ...rows)) : el("div", { class: "help" }, "No orders yet."),
+    el("div", { class: "block-warn", id: "bk-block", hidden: true }),
     el("div", { class: "bk-margin", id: "bk-margin" }),
     el("div", { class: "help", style: "margin-top:8px" }, "Execute checks every order first and sends nothing if one is invalid. Buys go first; if a buy fails, no sells are sent. Margin is Kite's, with the hedge benefit; on the live desk it counts your open positions."),
     searchBox(f));
   box.replaceChildren(head, sec);
+  paintProblems();
   Feed.subscribe(f.items.map((i) => i.token));
   paintLtp();
   refreshMargin(0);
@@ -243,13 +279,23 @@ function itemRow(f, it, i) {
   const lot = it.inst.lot_size || 1;
   const sel = (key, opts, after) => el("select", { onchange: (e) => { it[key] = e.target.value; touch(); if (after) after(); } },
     ...opts.map((o) => el("option", { selected: o === it[key] }, o)));
-  const num = (key, attrs = {}) => el("input", { type: "number", value: it[key] || "", ...attrs, oninput: (e) => { it[key] = e.target.value; touch(); } });
-  const lotsIn = el("input", { type: "number", min: "1", value: it.qty / lot, oninput: (e) => {
-    const n = Math.max(1, Math.round(Number(e.target.value) || 1)); it.qty = n * lot; qtyIn.value = it.qty; touch(); } });
-  const qtyIn = el("input", { type: "number", class: "qty-in", min: String(lot), step: String(lot), value: it.qty, oninput: (e) => {
-    const q = Number(e.target.value) || 0, ok = q >= lot && q % lot === 0;
-    qtyIn.classList.toggle("bad", !ok);
-    if (ok) { it.qty = q; lotsIn.value = q / lot; touch(); } } });
+  const tick = it.inst.tick_size || 0.05;
+  const num = (key, attrs = {}) => el("input", { type: "number", value: it[key] || "", ...attrs,
+    class: `${attrs.class || ""} ${it[key] && pxProblem(it[key], tick) ? "bad" : ""}`, oninput: (e) => {
+      it[key] = e.target.value; e.target.classList.toggle("bad", !!pxProblem(it[key], tick)); touch(); } });
+  // lots and qty kept in step, as typed: a bad box turns red and blocks Save / Execute (never rounded)
+  const lotsIn = el("input", { type: "number", min: "1", step: "1", class: it.lotsBad != null ? "bad" : "", value: it.lotsBad ?? (isLotQty(it.qty, lot) ? it.qty / lot : ""), oninput: (e) => {
+    const ok = isWhole(e.target.value);
+    lotsIn.classList.toggle("bad", !ok); qtyIn.classList.toggle("bad", !ok);
+    it.lotsBad = ok ? null : e.target.value;
+    if (ok) { it.qty = Number(e.target.value) * lot; qtyIn.value = it.qty; } else qtyIn.value = "";
+    touch(); } });
+  const qtyIn = el("input", { type: "number", class: `qty-in ${isLotQty(it.qty, lot) && it.lotsBad == null ? "" : "bad"}`, min: String(lot), step: String(lot), value: it.qty, oninput: (e) => {
+    const ok = isLotQty(e.target.value, lot);
+    it.qty = e.target.value; it.lotsBad = null;
+    qtyIn.classList.toggle("bad", !ok); lotsIn.classList.toggle("bad", !ok);
+    lotsIn.value = ok ? Number(e.target.value) / lot : "";
+    touch(); } });
   const needPrice = ["LIMIT", "SL"].includes(it.order_type), needTrig = ["SL", "SL-M"].includes(it.order_type);
   const products = ["NSE", "BSE"].includes(it.inst.exchange) ? ["CNC", "MIS"] : ["NRML", "MIS"];
   if (!products.includes(it.product)) it.product = products[0];
@@ -259,8 +305,8 @@ function itemRow(f, it, i) {
     el("td", {}, lotsIn), el("td", { class: "num q" }, qtyIn),
     el("td", { class: "l" }, sel("product", products)),
     el("td", { class: "l" }, sel("order_type", TYPES, renderDetail)),
-    el("td", {}, needPrice ? num("price", { step: it.inst.tick_size || 0.05, class: "w80" }) : el("span", { class: "muted" }, "-")),
-    el("td", {}, needTrig ? num("trigger_price", { step: it.inst.tick_size || 0.05, class: "w80" }) : el("span", { class: "muted" }, "-")),
+    el("td", {}, needPrice ? num("price", { step: tick, class: "w80" }) : el("span", { class: "muted" }, "-")),
+    el("td", {}, needTrig ? num("trigger_price", { step: tick, class: "w80" }) : el("span", { class: "muted" }, "-")),
     el("td", { class: "num", "data-c": "ltp" }, "-"),
     el("td", {}, el("button", { class: "act", title: "Remove", onclick: () => { f.items.splice(i, 1); touch(); renderDetail(); } }, "×")));
 }
