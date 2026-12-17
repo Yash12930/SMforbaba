@@ -124,6 +124,13 @@ function heldPlan(l) {
   return { held, want, order: want, adopt: held, after: held + want };
 }
 const sideQty = (q) => `${q > 0 ? "BUY" : "SELL"} ${int(Math.abs(q))}`;
+// a LIMIT / SL leg's price beside the last price, flagged when it is through the market (fills at market now)
+const vsLtp = (l, side) => {
+  const ltp = Feed.get(l.token)?.ltp;
+  if (!needPrice(l.order_type) || !ltp) return "";
+  const through = l.order_type === "LIMIT" && (side === "BUY" ? l.price > ltp * 1.1 : l.price < ltp * 0.9);
+  return ` (LTP ${px(ltp)}${through ? ` ⚠ limit is through the market: fills at about ${px(ltp)}` : ""})`;
+};
 const signedQty = (q) => `${q > 0 ? "+" : ""}${int(q)}`;
 
 // ---------------------------------------------------------------- selection / form
@@ -251,9 +258,9 @@ async function action(kind) {
       // spell out every order it will send, so nothing comes as a surprise
       const orders = [];
       for (const l of f.legs) {
-        if (!l.held) { orders.push(`${l.side} ${int(l.lots * (l.lot_size || 1))} ${l.symbol} ${typeText(l)} (new trade)`); continue; }
+        if (!l.held) { orders.push(`${l.side} ${int(l.lots * (l.lot_size || 1))} ${l.symbol} ${typeText(l)}${vsLtp(l, l.side)} (new trade)`); continue; }
         const p = heldPlan(l);
-        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} ${typeText(l)} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"})`);
+        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} ${typeText(l)}${vsLtp(l, p.order > 0 ? "BUY" : "SELL")} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"})`);
       }
       const keep = f.legs.filter((l) => l.held && heldPlan(l)?.order === 0).length;
       const lines = [

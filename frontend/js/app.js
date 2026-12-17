@@ -27,6 +27,13 @@ import { initLayout, visiblePanels } from "./layout.js";
   paint();
 }
 
+// the mouse wheel over a focused number box would step its value (a price of 0.5 becomes 0.05 in nine notches):
+// the box lets go of focus instead, and the page scrolls
+document.addEventListener("wheel", (e) => {
+  const t = e.target;
+  if (t instanceof HTMLInputElement && t.type === "number" && t === document.activeElement) t.blur();
+}, { passive: true, capture: true });
+
 let started = false;
 let status = null;
 

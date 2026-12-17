@@ -460,7 +460,7 @@ class AlgoEngine:
                 l["qty"] = (1 if l["side"] == "BUY" else -1) * l["lots"] * l["lot_size"]
                 l.update(status="pending", entry_price=None, exit_price=None, entry_order=None,
                          exit_order=None, exit_tries=0, note="", adjust=0, adjust_order=None,
-                         adjusting=False, adjusted=False, adjust_failed=False)
+                         adjusting=False, adjusted=False, adjust_failed=False, booked=0.0)
                 l.pop("exit_qty", None)
             a.update(state="waiting", pnl=0.0, peak=None, realised=0.0, exit_reason=None)
             if held:
@@ -847,7 +847,10 @@ class AlgoEngine:
         q1 = q0 + d
         if (d > 0) != (q0 > 0):  # reduces, closes or reverses the position: the closed part is booked
             closed = min(abs(d), abs(q0))
-            a["realised"] += (fill - p0) * closed * (1 if q0 > 0 else -1) * m
+            booked = (fill - p0) * closed * (1 if q0 > 0 else -1) * m
+            a["realised"] += booked
+            if q1:  # a leg left open shows what was booked in its own P&L (a closed one shows it via exit_price)
+                l["booked"] = l.get("booked", 0.0) + booked
             p1 = p0 if q1 and (q1 > 0) == (q0 > 0) else fill
         else:  # adds to it: average price
             p1 = (p0 * abs(q0) + fill * abs(d)) / abs(q1)
@@ -866,6 +869,11 @@ class AlgoEngine:
         for p in self.ev.positions(max_age=0):
             if p.get("token"):
                 held[int(p["token"])] = held.get(int(p["token"]), 0) + int(p.get("qty") or 0)
+        # what ALGOPNL() stood at, leg by leg, so the fills can be checked against it
+        parts = [f"{l['symbol']} {l['qty']:+d} @ {l['entry_price']:.2f}, LTP {self._ltp(l['token']) or 0:.2f}"
+                 for l in legs if l["entry_price"] is not None]
+        self._log(a, f"Exit sent at ALGOPNL ₹{self._pnl(a):,.2f} (booked ₹{a.get('realised', 0.0):,.2f}"
+                     + (f"; {'; '.join(parts)}" if parts else "") + ")")
         # buy back shorts before selling longs
         for l in sorted(legs, key=lambda x: x["qty"] > 0):
             h = held.get(l["token"], 0)
@@ -927,8 +935,10 @@ class AlgoEngine:
                 if st in FILLED:
                     px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l.update(exit_price=px, status="closed")
-                    a["realised"] += (px - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
-                    self._log(a, f"Exit filled: {l['symbol']} @ {px:.2f}", notify="fill")
+                    got = (px - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
+                    a["realised"] += got
+                    self._log(a, f"Exit filled: {l['symbol']} {l.get('exit_qty', l['qty']):+d} @ {px:.2f} "
+                                 f"(entry {l['entry_price']:.2f}): ₹{got + l.get('booked', 0.0):,.2f}", notify="fill")
                 elif st in FAILED:
                     l["status"] = "open"
                     l["note"] = f"exit {st.lower()}: {o.get('message', '')}"
@@ -1083,6 +1093,8 @@ class AlgoEngine:
                     pnl = (l["exit_price"] - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
                 elif ltp is not None:
                     pnl = (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
+                if pnl is not None:
+                    pnl += l.get("booked", 0.0)  # booked earlier, when an order cut this leg's size
             legs.append({**l, "ltp": ltp, "pnl": round(pnl, 2) if pnl is not None else None})
         v["legs"] = legs
         if a["state"] in ("running", "stopped", "exiting") or (a["state"] == "waiting" and any(l["status"] == "open" for l in a["legs"])):
