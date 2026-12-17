@@ -7,6 +7,8 @@ import asyncio
 import json
 import logging
 import threading
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -22,6 +24,7 @@ from .analytics import Analytics
 from .forward import current_rate, forward, parity_tokens
 from .greeks import expiry_close, greeks, implied_vol, years_to_expiry
 from .hub import Client, TickHub
+from .models import price_error
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
 from .algos import AlgoEngine, AlgoError
@@ -496,9 +499,41 @@ def _product(inst, product: str) -> str:
     return product
 
 
-def _place(o: OrderIn, desk: Desk) -> str:
-    _require_ready()
+def _target(inst, desk: Desk):
+    """The broker's own instrument for inst, once this desk may send orders at all (the live-orders lock)."""
     broker = desk.broker
+    if broker is paper:
+        data.subscribe([inst.token])
+        return inst
+    if not config.ALLOW_LIVE_ORDERS:
+        raise HTTPException(403, "Live orders are locked. Set ALLOW_LIVE_ORDERS=true in .env to send real orders.")
+    if not broker.is_authenticated():
+        raise HTTPException(401, f"log in to {broker.name} first")
+    target = inst if broker is data else broker.instruments.by_key.get(inst.key)
+    if not target:
+        raise HTTPException(400, f"{inst.symbol} not found in {broker.name}'s instrument list")
+    return target
+
+
+def _held(desk: Desk, cache: dict) -> dict:
+    """{(broker token, product): net qty}, read fresh from the broker once per cache."""
+    if "pos" not in cache:
+        try:
+            rows = desk.broker.positions()
+        except Exception as e:
+            raise HTTPException(502, f"could not read positions to check the quantity: {e}")
+        pos: dict = {}
+        for p in rows:
+            k = (int(p["token"]), str(p["product"]).upper())
+            pos[k] = pos.get(k, 0) + int(p.get("qty") or 0)
+        cache["pos"] = pos
+    return cache["pos"]
+
+
+def _validate(o: OrderIn, desk: Desk, cache: Optional[dict] = None) -> dict:
+    """Every check an order gets before it is sent; nothing is sent here. cache: shared by a basket's orders
+    (positions read once, and what each reducing order closes is taken off for the next)."""
+    _require_ready()
     inst = _inst(o.token)
     side, otype, product = o.side.upper(), o.order_type.upper(), o.product.upper()
     if inst.kind == "IDX":
@@ -507,34 +542,67 @@ def _place(o: OrderIn, desk: Desk) -> str:
         raise HTTPException(400, "side must be BUY or SELL")
     if otype not in ("MARKET", "LIMIT", "SL", "SL-M"):
         raise HTTPException(400, "order_type must be MARKET, LIMIT, SL or SL-M")
-    if o.qty <= 0 or o.qty % inst.lot_size:
+    err = price_error(inst, otype, o.price, o.trigger_price)
+    if err:
+        raise HTTPException(400, err)
+    if o.qty <= 0:
         raise HTTPException(400, f"quantity must be a positive multiple of the lot size ({inst.lot_size})")
-    if otype in ("LIMIT", "SL") and o.price <= 0:
-        raise HTTPException(400, "limit price required")
-    if otype in ("SL", "SL-M") and o.trigger_price <= 0:
-        raise HTTPException(400, "trigger price required")
     product = _product(inst, product)
+    target = _target(inst, desk)
+    if o.qty % inst.lot_size:
+        # allowed only to close part of an open position: one left off a lot multiple when the exchange
+        # revised the lot size can still be squared off
+        pos = _held(desk, cache if cache is not None else {})
+        k = (int(target.token), product)
+        held = pos.get(k, 0)
+        if not (side == "SELL" and 0 < o.qty <= held) and not (side == "BUY" and 0 < o.qty <= -held):
+            raise HTTPException(400, f"quantity must be a positive multiple of the lot size ({inst.lot_size}), "
+                                     "or reduce an open position of that product")
+        pos[k] = held - o.qty if side == "SELL" else held + o.qty
+    return {"inst": inst, "target": target, "side": side, "order_type": otype, "product": product, "qty": int(o.qty),
+            "price": float(o.price or 0), "trigger_price": float(o.trigger_price or 0)}
 
-    if broker is paper:
-        data.subscribe([inst.token])
-        target = inst
-    else:
-        if not config.ALLOW_LIVE_ORDERS:
-            raise HTTPException(403, "Live orders are locked. Set ALLOW_LIVE_ORDERS=true in .env to send real orders.")
-        if not broker.is_authenticated():
-            raise HTTPException(401, f"log in to {broker.name} first")
-        target = inst if broker is data else broker.instruments.by_key.get(inst.key)
-        if not target:
-            raise HTTPException(400, f"{inst.symbol} not found in {broker.name}'s instrument list")
+
+UNKNOWN = "order status unknown: check Orders before retrying"
+
+
+def _by_tag(broker, tag: str) -> Optional[str]:
+    """The id of today's order sent with this tag, if the order book shows one (read a few times: an order
+    accepted just before a timeout can take a moment to appear)."""
+    for i in range(3):
+        if i:
+            time.sleep(1)
+        try:
+            for r in broker.orders():
+                if r.get("tag") == tag:
+                    return str(r["id"])
+        except Exception as e:
+            log.warning("order book read after a failed placement: %s", e)
+    return None
+
+
+def _send(v: dict, desk: Desk) -> str:
+    """Send one validated order. Each order carries a unique tag, so an error that leaves its fate unclear
+    (a timeout after the broker accepted it) is settled from the order book, never by sending it again."""
+    broker = desk.broker
+    tag = "GD" + uuid.uuid4().hex[:18]  # Kite: alphanumeric, at most 20 characters
     try:
-        oid = broker.place_order(target, side, o.qty, otype, o.price, o.trigger_price, product)
-    except ProviderError as e:
+        oid = broker.place_order(v["target"], v["side"], v["qty"], v["order_type"], v["price"], v["trigger_price"],
+                                 v["product"], tag=tag)
+    except ProviderError as e:  # refused: nothing was placed
         raise HTTPException(400, str(e))
     except Exception as e:
-        log.exception("order failed")
-        raise HTTPException(502, f"{broker.name} rejected the order: {e}")
+        log.exception("order placement failed; looking it up by tag %s", tag)
+        oid = _by_tag(broker, tag)
+        if not oid:
+            raise HTTPException(502, f"{UNKNOWN} ({broker.name}: {e})")
+        log.warning("order %s (tag %s) was placed despite the error", oid, tag)
     hub.event({"type": "orders"})
-    return oid
+    return str(oid)
+
+
+def _place(o: OrderIn, desk: Desk) -> str:
+    return _send(_validate(o, desk), desk)
 
 
 @app.post("/api/orders")
@@ -542,17 +610,84 @@ def place_order(o: OrderIn, request: Request):
     return {"order_id": _place(o, _desk(request))}
 
 
+BUY_SETTLE = 3.0                       # seconds a basket waits for its buys' first status before the sells
+DEAD = ("REJECTED", "CANCELLED")
+
+
+def _label(o: OrderIn) -> str:
+    inst = data.instruments.get(o.token)
+    return f"{o.side.upper()} {o.qty} {inst.symbol if inst else o.token}"
+
+
+def _dead_buys(broker, ids: dict) -> dict:
+    """{order id: reason} for the basket's buys the broker rejected or cancelled after accepting them (a hedge
+    refused for margin comes back this way), read until each has a status past validation or BUY_SETTLE ends."""
+    out, end = {}, time.time() + BUY_SETTLE
+    while True:
+        try:
+            book = {str(r["id"]): r for r in broker.orders()}
+        except Exception as e:
+            log.warning("basket: order book read failed: %s", e)
+            book = {}
+        pending = False
+        for oid in ids:
+            r = book.get(oid)
+            st = str((r or {}).get("status") or "").upper()
+            if st in DEAD:
+                out[oid] = f"{st.lower()}: {(r or {}).get('message') or ''}".rstrip(": ")
+            elif not st or ("PENDING" in st and st != "TRIGGER PENDING") or "REQ" in st:
+                pending = True
+        if not pending or time.time() >= end:
+            return out
+        time.sleep(0.4)
+
+
 @app.post("/api/orders/basket")
 def place_basket(b: BasketIn, request: Request):
+    """Every order is checked first; if any can't go, nothing is sent (400 listing each problem). Then buys go
+    first, so hedges are in place before short legs. A buy that isn't placed (or is rejected right after) holds
+    back every sell: no short goes out without its hedge. results[].status: placed | failed | rejected | not sent."""
     desk = _desk(request)
-    # buys first, so hedges are in place before short legs (better margin, less naked risk)
-    results = []
-    for o in sorted(b.orders, key=lambda x: x.side.upper() != "BUY"):
+    _require_ready()
+    if not b.orders:
+        raise HTTPException(400, "no orders")
+    cache, checked, problems = {}, [], []
+    for o in b.orders:
         try:
-            results.append({"token": o.token, "ok": True, "order_id": _place(o, desk)})
+            checked.append((o, _validate(o, desk, cache)))
         except HTTPException as e:
-            results.append({"token": o.token, "ok": False, "error": e.detail})
-    return {"results": results}
+            if e.status_code in (401, 403, 502, 503):  # the desk, not the order: same for every order
+                raise HTTPException(e.status_code, f"Nothing sent: {e.detail}")
+            problems.append(f"{_label(o)}: {e.detail}")
+    if problems:
+        raise HTTPException(400, "Nothing sent. " + "; ".join(problems))
+    results, failed, buys = [], None, {}
+    checked.sort(key=lambda x: x[1]["side"] != "BUY")
+    for o, v in checked:
+        row = {"token": o.token, "symbol": v["inst"].symbol, "side": v["side"], "qty": v["qty"]}
+        if v["side"] == "SELL" and failed is None and buys:
+            dead = _dead_buys(desk.broker, buys)
+            if dead:
+                for r in results:
+                    if r.get("order_id") in dead:
+                        r.update(ok=False, status="rejected", error=dead[r["order_id"]])
+                failed = next(r["symbol"] for r in results if r.get("order_id") in dead)
+            buys = {}
+        if v["side"] == "SELL" and failed is not None:
+            results.append({**row, "ok": False, "status": "not sent", "error": f"BUY {failed} failed"})
+            continue
+        try:
+            oid = _send(v, desk)
+            results.append({**row, "ok": True, "status": "placed", "order_id": oid})
+            if v["side"] == "BUY":
+                buys[oid] = True
+        except HTTPException as e:
+            results.append({**row, "ok": False, "status": "failed", "error": e.detail})
+            if v["side"] == "BUY" and failed is None:
+                failed = row["symbol"]
+    count = lambda st: sum(r["status"] == st for r in results)
+    return {"results": results, "placed": count("placed"), "failed": count("failed") + count("rejected"),
+            "not_sent": count("not sent")}
 
 
 class MarginIn(BaseModel):
@@ -578,6 +713,10 @@ def margin(body: MarginIn, request: Request):
         if not target or inst.kind == "IDX":
             raise HTTPException(400, f"{inst.symbol} can't be traded")
         otype = o.order_type.upper()
+        err = next((f"{inst.symbol}: {w} must be a finite number" for w, v in (("price", o.price), ("trigger price", o.trigger_price))
+                    if not math.isfinite(v)), None)
+        if err:
+            raise HTTPException(400, err)
         orders.append({"inst": target, "side": o.side.upper(), "qty": o.qty, "order_type": otype,
                        "price": o.price, "trigger_price": o.trigger_price, "product": _product(inst, o.product.upper())})
         segs.add("commodity" if inst.exchange == "MCX" else "equity")
@@ -754,8 +893,11 @@ def get_orders(request: Request):
 
 @app.delete("/api/orders/{order_id}")
 def cancel_order(order_id: str, request: Request):
+    desk = _desk(request)
+    if not desk.paper and not config.ALLOW_LIVE_ORDERS:  # the lock covers every change to the real order book
+        raise HTTPException(403, "Live orders are locked. Set ALLOW_LIVE_ORDERS=true in .env to change real orders.")
     try:
-        _desk(request).broker.cancel_order(order_id)
+        desk.broker.cancel_order(order_id)
     except ProviderError as e:
         raise HTTPException(400, str(e))
     except Exception as e:
@@ -773,6 +915,47 @@ def get_positions(request: Request):
         return broker.positions()
     except Exception as e:
         raise HTTPException(502, str(e))
+
+
+class ExitIn(BaseModel):
+    token: int
+    product: str
+
+
+DONE_ST = ("COMPLETE", "REJECTED", "CANCELLED")
+_exit_lock = threading.Lock()
+
+
+@app.post("/api/positions/exit")
+def exit_position(body: ExitIn, request: Request):
+    """Square off one position at MARKET: the quantity is read fresh from the broker, so it is exactly what is
+    open now (not what the page last showed). Refused while a MARKET order closing it is still open (a second
+    click). Other open orders on it are left alone and listed in "open_orders"."""
+    desk = _desk(request)
+    _require_ready()
+    inst = _inst(body.token)
+    if inst.kind == "IDX":
+        raise HTTPException(400, "indices are not tradable")
+    product = _product(inst, body.product.upper())
+    with _exit_lock:  # two clicks: the second reads positions / orders after the first was sent
+        target = _target(inst, desk)
+        try:
+            rows = desk.broker.positions()
+            book = desk.broker.orders()
+        except Exception as e:
+            raise HTTPException(502, f"could not read positions: {e}")
+        qty = sum(int(p.get("qty") or 0) for p in rows
+                  if int(p["token"]) == int(target.token) and str(p["product"]).upper() == product)
+        if not qty:
+            raise HTTPException(400, "already flat")
+        side = "SELL" if qty > 0 else "BUY"
+        mine = [r for r in book if str(r.get("token")) == str(target.token) and str(r.get("product")).upper() == product
+                and str(r.get("status")).upper() not in DONE_ST]
+        if any(r["side"] == side and r["order_type"] == "MARKET" for r in mine):
+            raise HTTPException(409, "a MARKET order closing this position is still open; check Orders")
+        oid = _place(OrderIn(token=inst.token, side=side, qty=abs(qty), order_type="MARKET", product=product), desk)
+    return {"order_id": oid, "side": side, "qty": abs(qty), "product": product,
+            "open_orders": [str(r["id"]) for r in mine]}
 
 
 @app.get("/api/holdings")

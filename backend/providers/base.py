@@ -128,10 +128,14 @@ class Provider:
 
     # -- broker -------------------------------------------------------------
     def place_order(self, inst: Instrument, side: str, qty: int, order_type: str,
-                    price: float, trigger_price: float, product: str) -> str:
+                    price: float, trigger_price: float, product: str, tag: Optional[str] = None) -> str:
+        """The order id. ProviderError: refused, nothing placed. Any other error leaves it unknown whether the
+        order was placed: the caller looks for tag (unique per order) in orders()."""
         raise ProviderError(f"{self.name} cannot place orders")
 
     def orders(self) -> list[dict]:
+        """Today's orders: {id, time, symbol, exchange, token, side, qty, filled_qty, price, trigger_price,
+        avg_price, order_type, product, status, message, tag}."""
         return []
 
     def cancel_order(self, order_id: str) -> None:

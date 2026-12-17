@@ -10,7 +10,7 @@ A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, st
 - **Positions and Orders** (sidebar tabs): live P&L, B / S, cancel, one-click exit
 - **Algo** on hover (watchlists, F&O, search, positions, orders): adds the instrument as a leg of the algo being edited, or of a new algo. A position is added as a held leg; an order as a new leg with its side and quantity
 - **Movers**: stocks (or commodities, or your watchlists) that moved X% or more in the last N minutes. You set X, N and the direction
-- **Baskets**: named lists of orders, executed together (buys first). Filled from the order ticket (**Add to basket**), **Basket** on hover in every sidebar row (a position as held, an order as placed, anything else 1 lot BUY), the Strategy Builder and Algos (**Save to basket**: every leg as written). Execute places one order per row, each filled or rejected on its own. The basket shows Kite's margin for it (with the hedge benefit and, on the live desk, your open positions) against your available funds, and Execute warns when it is short. An algo rule can execute one
+- **Baskets**: named lists of orders, executed together (buys first). Filled from the order ticket (**Add to basket**), **Basket** on hover in every sidebar row (a position as held, an order as placed, anything else 1 lot BUY), the Strategy Builder and Algos (**Save to basket**: every leg as written). Execute (and the Strategy Builder's basket order) checks every order first and sends nothing if one is invalid, listing each problem. Buys go first; if a buy is not placed, or is rejected right after, no sells are sent. The result lists each order as placed, failed, rejected or not sent. The basket shows Kite's margin for it (with the hedge benefit and, on the live desk, your open positions) against your available funds, and Execute warns when it is short. An algo rule can execute one
 - **Holdings**: your demat stocks with invested value, current value, total and day's P&L, updated live. While paper trading, it reads your real Kite holdings read-only and offers no Sell button
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, Kite's margin for the legs, and one-click basket orders. **From positions** loads your open F&O positions as legs at their average price. Strategies can be saved, loaded and **compared** (up to 4: payoffs on one chart, figures side by side)
 - **Analytics**: OI and change in OI by strike, PCR and max pain through the session, OI of chosen contracts through the session, the IV smile and ATM IV term structure, and futures long / short buildup (price change against OI change since the previous session)
@@ -53,6 +53,7 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `BROKER` | `paper` / `kite` | Where orders go. `paper` simulates fills against the live Kite feed |
 | `ALLOW_LIVE_ORDERS` | `false` / `true` | Real orders are refused unless this is `true` |
 | `MARKET_PROTECTION` | `quote` / `auto` | Kite turns MARKET orders into LIMIT orders at LTP ± a protection %. `quote` sets it from the live quote to reach the best offer / bid plus 2 ticks; `auto` uses Kite's band |
+| `MARKET_PROTECTION_MAX` | % (default `20`) | With `quote`: the most the protection reaches past LTP (at least 5 ticks, never below Kite's band). A wider spread is not chased: the order may rest as a limit, and the log warns |
 | `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
 | `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices |
 | `SCAN_MAX_MINUTES` | minutes (default `60`) | Longest look-back the Movers tab can use |
@@ -230,5 +231,9 @@ frontend/          plain HTML/CSS/ES modules, no build step
 ## Safety
 
 - `.env` (keys) and `data/` (access tokens, paper orders, algos, watchlists) are git-ignored. Never commit them.
-- The default broker is `paper`. With a real broker, orders are still refused until `ALLOW_LIVE_ORDERS=true`, and the header shows a red **LIVE ORDERS** badge when they're on. Starting an algo asks for confirmation and says whether its orders will be paper or real.
+- The default broker is `paper`. With a real broker, orders (and cancels) are still refused until `ALLOW_LIVE_ORDERS=true`, and the header shows a red **LIVE ORDERS** badge when they're on. Starting an algo asks for confirmation and says whether its orders will be paper or real.
+- Prices are never rounded: a LIMIT / SL price or a trigger that isn't a multiple of the instrument's tick is refused, as is any price that isn't a finite number.
+- Quantity must be a multiple of the lot size, except for an order that only reduces an open position of the same product (one left off a lot multiple after a lot-size revision).
+- Every Kite order carries a unique tag. If placing it errors without a clear refusal (a timeout), the order book is searched for the tag: found means placed; otherwise the order is reported as *status unknown: check Orders before retrying*, never resent.
+- `POST /api/positions/exit` `{token, product}` squares off one position at MARKET with the quantity read fresh from the broker (`400 already flat`; `409` while a MARKET order closing it is still open).
 - This is a personal tool, not investment advice. Test with paper trading first.

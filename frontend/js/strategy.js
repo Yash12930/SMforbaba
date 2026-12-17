@@ -3,7 +3,7 @@ import { api, Feed, on } from "./api.js";
 import { px, money, signed, el, expiryLabel, toast, fixed, pick } from "./fmt.js";
 import * as BS from "./bs.js";
 import { fetchChain, getChain } from "./chain.js";
-import { addToBasket, marginFor, paintMargin } from "./baskets.js";
+import { addToBasket, marginFor, paintMargin, showBasketError, showBasketResult } from "./baskets.js";
 import { Chart, PALETTE } from "./charts.js";
 import { css, onTheme, alpha } from "./theme.js";
 
@@ -581,11 +581,8 @@ async function placeBasket() {
   if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}`)) return;
   const orders = basketOrders(legs);
   try {
-    const res = await api("/api/orders/basket", { method: "POST", body: { orders } });
-    const bad = res.results.filter((r) => !r.ok);
-    if (bad.length) toast(`${bad.length} leg(s) failed: ${bad.map((b) => b.error).join("; ")}`, "err");
-    else toast(`Basket placed: ${res.results.length} orders`, "ok");
-  } catch (e) { toast(e.message, "err"); }
+    showBasketResult(await api("/api/orders/basket", { method: "POST", body: { orders } }), "Strategy");
+  } catch (e) { showBasketError(e); }
 }
 
 // ---------- margin (Kite, for the ticked legs as orders) ----------

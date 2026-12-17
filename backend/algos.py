@@ -120,8 +120,9 @@ def _rule(when: str, then: str) -> dict:
             "fired": 0, "armed": True, "now": None, "error": None}
 
 
-def _order_type(x: dict, what: str) -> tuple[str, float, float]:
-    """An order's type, price and trigger, checked (price for LIMIT / SL, trigger for SL / SL-M)."""
+def _order_type(x: dict, what: str, tick: float = 0) -> tuple[str, float, float]:
+    """An order's type, price and trigger, checked (price for LIMIT / SL, trigger for SL / SL-M; on the
+    instrument's tick when tick is given, as the order path refuses one off it)."""
     otype = str(x.get("order_type") or "MARKET").upper()
     if otype not in ORDER_TYPES:
         raise AlgoError(f"{what}: order type must be MARKET, LIMIT, SL or SL-M")
@@ -130,6 +131,9 @@ def _order_type(x: dict, what: str) -> tuple[str, float, float]:
         raise AlgoError(f"{what}: enter the price for a {otype} order")
     if otype in ("SL", "SL-M") and trig <= 0:
         raise AlgoError(f"{what}: enter the trigger price for a {otype} order")
+    for name, v, used in (("price", price, otype in ("LIMIT", "SL")), ("trigger price", trig, otype in ("SL", "SL-M"))):
+        if tick and used and abs(v - round(v / tick) * tick) > 1e-6:
+            raise AlgoError(f"{what}: {name} must be a multiple of {tick:g}")
     return otype, price if otype in ("LIMIT", "SL") else 0.0, trig if otype in ("SL", "SL-M") else 0.0
 
 
@@ -322,7 +326,7 @@ class AlgoEngine:
                 raise AlgoError(f"{inst.symbol}: lots must be at least 1")
             units = lots * inst.lot_size
             if mode == "enter":
-                otype, price, trig = _order_type(l, inst.symbol)
+                otype, price, trig = _order_type(l, inst.symbol, getattr(inst, "tick_size", 0) or 0.05)
             else:  # watch sends nothing, but keeps the leg's order as typed for a switch back to enter
                 otype = str(l.get("order_type") or "MARKET").upper()
                 otype = otype if otype in ORDER_TYPES else "MARKET"
@@ -376,7 +380,7 @@ class AlgoEngine:
                     if qty % inst.lot_size:
                         raise AlgoError(f"{what}: {inst.symbol} trades in lots of {inst.lot_size}; "
                                         f"{qty} isn't a whole number of lots")
-                otype, price, trig = _order_type(x, f"{what}: {inst.symbol}")
+                otype, price, trig = _order_type(x, f"{what}: {inst.symbol}", getattr(inst, "tick_size", 0) or 0.05)
                 actions.append({"token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange,
                                 "lot_size": inst.lot_size, "side": side, "qty": qty,
                                 "order_type": otype, "price": price, "trigger_price": trig})
@@ -420,7 +424,8 @@ class AlgoEngine:
             for l in a["legs"]:
                 if l.get("kind") == "IDX":
                     raise AlgoError(f"{l['symbol']} is an index and can't be traded")
-                _order_type(l, l["symbol"])
+                inst = self.data.instruments.get(l["token"])
+                _order_type(l, l["symbol"], (getattr(inst, "tick_size", 0) or 0.05) if inst else 0)
         a["mode"], a["product"] = mode, product
         for key, (prefix, _, _, join) in RULE_SETS.items():
             if join in body and body[join] is not None:

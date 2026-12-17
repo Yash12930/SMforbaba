@@ -54,14 +54,14 @@ class PaperBroker:
 
     # -- orders -----------------------------------------------------------
     def place_order(self, inst: Instrument, side: str, qty: int, order_type: str,
-                    price: float, trigger_price: float, product: str) -> str:
+                    price: float, trigger_price: float, product: str, tag: str | None = None) -> str:
         oid = uuid.uuid4().hex[:10].upper()
         order = {
             "id": oid, "time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), "symbol": inst.symbol,
             "exchange": inst.exchange, "token": inst.token, "side": side, "qty": int(qty), "filled_qty": 0,
             "price": float(price or 0), "trigger_price": float(trigger_price or 0), "avg_price": 0.0,
             "order_type": order_type, "product": product, "status": "OPEN", "message": "",
-            "triggered": order_type in ("MARKET", "LIMIT"), "multiplier": inst.multiplier,
+            "triggered": order_type in ("MARKET", "LIMIT"), "multiplier": inst.multiplier, "tag": tag,
         }
         with self._lock:
             self._orders.insert(0, order)

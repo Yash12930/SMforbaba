@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Optional
 
 from kiteconnect import KiteConnect, KiteTicker
+from kiteconnect import exceptions as kex
 
 from .. import config
 from ..hub import normalize_tick
@@ -203,12 +204,18 @@ class KiteProvider(Provider):
                  "close": r["close"], "volume": r.get("volume", 0), **({"oi": r["oi"]} if "oi" in r else {})} for r in rows]
 
     # -- broker -----------------------------------------------------------
-    def place_order(self, inst, side, qty, order_type, price, trigger_price, product) -> str:
+    # Kite answered with one of these: the order was refused and not placed. Others (a timeout, General /
+    # Data / Network exceptions) leave it unknown, so the caller looks the order up by its tag.
+    REFUSED = (kex.InputException, kex.OrderException, kex.TokenException, kex.PermissionException)
+
+    def place_order(self, inst, side, qty, order_type, price, trigger_price, product, tag=None) -> str:
         params = dict(
             variety=self.kite.VARIETY_REGULAR, exchange=inst.exchange,
             tradingsymbol=inst.symbol, transaction_type=side, quantity=int(qty), product=product,
             order_type=ORDER_TYPE[order_type], validity=self.kite.VALIDITY_DAY,
         )
+        if tag:
+            params["tag"] = tag
         if order_type in ("LIMIT", "SL"):
             params["price"] = price
         if order_type in ("SL", "SL-M"):
@@ -220,9 +227,13 @@ class KiteProvider(Provider):
             # Since April 2026 Kite rejects API market and SL-M orders without market protection;
             # -1 lets Kite apply its automatic protection band
             params["market_protection"] = -1
-        return str(self.kite.place_order(**params))
+        try:
+            return str(self.kite.place_order(**params))
+        except self.REFUSED as e:
+            raise ProviderError(f"kite rejected the order: {e}")
 
     PROTECT_TICKS = 2  # ticks past the best offer / bid that a MARKET order's limit reaches
+    PROTECT_MIN_TICKS = 5  # MARKET_PROTECTION_MAX never caps the distance below this many ticks
 
     def _quote(self, inst) -> dict:
         """LTP, best bid and best offer: from the feed when fresh, else one REST quote."""
@@ -244,7 +255,9 @@ class KiteProvider(Provider):
         """Kite turns an API MARKET order into a LIMIT at LTP ± market_protection %. Its automatic band (-1) is
         5% for options under Rs 10, less than one tick on a Rs 0.40 option, so the order can sit at LTP waiting
         for the offer to come down. This sets the % from the live quote so the limit reaches the best offer
-        (buy) or bid (sell) plus PROTECT_TICKS ticks, and fills at once. Never below Kite's automatic band.
+        (buy) or bid (sell) plus PROTECT_TICKS ticks, and fills at once. The distance is capped at
+        MARKET_PROTECTION_MAX % of LTP (at least PROTECT_MIN_TICKS ticks), so a one-sided book can't fill it far
+        away: with a wider spread the order may rest as a limit. Never below Kite's automatic band.
         -1 when MARKET_PROTECTION=auto, or there is no usable quote."""
         if config.MARKET_PROTECTION != "quote":
             return -1
@@ -256,15 +269,22 @@ class KiteProvider(Provider):
         if side == "BUY":
             if not q.get("ask"):
                 return -1
-            pct, cap = (q["ask"] + self.PROTECT_TICKS * tick) / ltp * 100 - 100, 100
+            best = q["ask"]
+            pct, cap = (best + self.PROTECT_TICKS * tick) / ltp * 100 - 100, 100
         else:
             if not q.get("bid"):
                 return -1
-            target = max(q["bid"] - self.PROTECT_TICKS * tick, tick)
+            best = q["bid"]
+            target = max(best - self.PROTECT_TICKS * tick, tick)
             pct, cap = 100 - target / ltp * 100, math.floor(100 - tick / ltp * 100)  # keep the limit at least a tick
             if cap < 1:
                 return -1
-        return int(min(math.ceil(max(pct, _auto_band(inst.kind, ltp)) - 1e-9), cap))
+        widest = max(config.MARKET_PROTECTION_MAX / 100 * ltp, self.PROTECT_MIN_TICKS * tick) / ltp * 100
+        if pct > widest + 1e-9:
+            log.warning("%s %s: wide spread (LTP %s, best %s %s): market protection capped at %.1f%%; the order "
+                        "may rest as a limit", side, inst.symbol, ltp, "offer" if side == "BUY" else "bid", best, widest)
+            pct = max(math.floor(widest + 1e-9), 1)  # whole %: rounded down, so never past the cap
+        return int(min(max(math.ceil(pct - 1e-9), _auto_band(inst.kind, ltp)), cap))
 
     def orders(self) -> list[dict]:
         out = []
@@ -276,6 +296,7 @@ class KiteProvider(Provider):
                 "trigger_price": o.get("trigger_price") or 0, "avg_price": o.get("average_price") or 0,
                 "order_type": o["order_type"], "product": o["product"], "status": o["status"],
                 "message": o.get("status_message") or "", "variety": o.get("variety", "regular"),
+                "tag": o.get("tag"),
             })
         out.sort(key=lambda r: r["time"], reverse=True)
         return out

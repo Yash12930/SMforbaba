@@ -8,6 +8,7 @@ import uuid
 from typing import Optional
 
 from .config import DATA_DIR
+from .models import price_error
 
 FILE = DATA_DIR / "baskets.json"
 SIDES = ("BUY", "SELL")
@@ -50,7 +51,6 @@ def clean_item(it: dict, inst) -> dict:
     otype = str(it.get("order_type") or "MARKET").upper()
     product = str(it.get("product") or "NRML").upper()
     qty = int(it.get("qty") or 0)
-    price, trig = float(it.get("price") or 0), float(it.get("trigger_price") or 0)
     if inst.kind == "IDX":
         raise BasketError(f"{inst.symbol}: indices are not tradable")
     if side not in SIDES:
@@ -61,10 +61,10 @@ def clean_item(it: dict, inst) -> dict:
         raise BasketError("product must be NRML, MIS or CNC")
     if qty <= 0 or qty % inst.lot_size:
         raise BasketError(f"{inst.symbol}: quantity must be a positive multiple of the lot size ({inst.lot_size})")
-    if otype in ("LIMIT", "SL") and price <= 0:
-        raise BasketError(f"{inst.symbol}: price required for {otype}")
-    if otype in ("SL", "SL-M") and trig <= 0:
-        raise BasketError(f"{inst.symbol}: trigger price required for {otype}")
+    err = price_error(inst, otype, it.get("price"), it.get("trigger_price"))
+    if err:
+        raise BasketError(f"{inst.symbol}: {err}")
+    price, trig = float(it.get("price") or 0), float(it.get("trigger_price") or 0)
     return {"key": inst.key, "side": side, "qty": qty, "product": product, "order_type": otype,
             "price": price if otype in ("LIMIT", "SL") else 0.0, "trigger_price": trig if otype in ("SL", "SL-M") else 0.0}
 

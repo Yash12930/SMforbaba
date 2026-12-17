@@ -52,6 +52,9 @@ KITE_IPV4_ONLY = _flag("KITE_IPV4_ONLY", True)
 # API MARKET orders become Kite LIMIT orders at LTP ± a protection %. quote: wide enough to reach the best
 # offer / bid (fills at once) | auto: Kite's own band (can sit unfilled on cheap options)
 MARKET_PROTECTION = _env("MARKET_PROTECTION", "quote").lower()
+# quote: the most that protection reaches past LTP, % of LTP (at least 5 ticks). A wider spread is not chased:
+# the order may then rest as a limit
+MARKET_PROTECTION_MAX = float(_env("MARKET_PROTECTION_MAX", "20"))
 
 # Greeks
 RISK_FREE_RATE = float(_env("RISK_FREE_RATE", "0.055"))  # discounting only: options are priced off the market forward

@@ -1,6 +1,7 @@
 """Provider-neutral instrument model."""
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Optional
@@ -39,3 +40,26 @@ class Instrument:
         d["key"] = self.key
         d["tradable"] = self.kind != "IDX"
         return d
+
+
+def price_error(inst: Instrument, order_type: str, price, trigger_price) -> Optional[str]:
+    """Why an order's price / trigger can't go out as typed, or None. Typed prices are never rounded: a price
+    off the instrument's tick is refused rather than changed."""
+    vals = {}
+    for what, v in (("price", price), ("trigger price", trigger_price)):
+        try:
+            f = float(v or 0)
+        except (TypeError, ValueError):
+            return f"{what} must be a number"
+        if not math.isfinite(f):  # NaN / inf would be stored and sent as is
+            return f"{what} must be a finite number"
+        vals[what] = f
+    need = (["price"] if order_type in ("LIMIT", "SL") else []) + (["trigger price"] if order_type in ("SL", "SL-M") else [])
+    tick = inst.tick_size or 0.05
+    for what in need:
+        f = vals[what]
+        if f <= 0:
+            return f"{what} required for {order_type}"
+        if abs(f - round(f / tick) * tick) > 1e-6:
+            return f"{what} must be a multiple of {tick:g}"
+    return None
