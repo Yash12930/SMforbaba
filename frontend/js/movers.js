@@ -3,6 +3,17 @@ import { api, Feed, showChart } from "./api.js";
 import { px, el, toast, instLabel, cls } from "./fmt.js";
 import { openTicket } from "./orders.js";
 import { addToActive } from "./watchlist.js";
+import { getShown, showButton, signedPx } from "./show.js";
+
+const COL_OPTS = [
+  { k: "ref", label: "Reference price", on: true },
+  { k: "change", label: "Change", on: true },
+  { k: "change_pct", label: "Change %", on: true },
+  { k: "day_change", label: "Day change", on: true },
+  { k: "day_change_pct", label: "Day change %", on: true },
+];
+let shown = getShown("movers", COL_OPTS);
+let lastData = null;
 
 const KEY = "movers-settings";
 const S = Object.assign({ universe: "fno", minutes: 5, hours: 3, days: 5, unit: "min", pct: 2, direction: "up", auto: true }, JSON.parse(localStorage.getItem(KEY) || "{}"));
@@ -12,7 +23,7 @@ const UNIT_NAME = { min: "Minutes", hours: "Hours", days: "Days" };
 let timer = null, busy = false, active = false, maxMinutes = 1440, maxDays = 30;
 const unitMax = () => (S.unit === "days" ? maxDays : S.unit === "hours" ? maxMinutes / 60 : maxMinutes);
 const hm = (m) => (m >= 60 && m % 60 === 0 ? `${m / 60} h` : m > 60 ? `${Math.floor(m / 60)} h ${Math.round(m % 60)} min` : `${m} min`);
-let cells = new Map();   // token -> {ltp, chg, pct, ref}
+let cells = new Map();   // token -> {ltp, change, change_pct, day_change, day_change_pct, ref}
 
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 const pctText = (v) => (v == null ? "-" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
@@ -68,15 +79,15 @@ export async function initMovers() {
   auto.checked = S.auto;
   auto.addEventListener("change", () => { S.auto = auto.checked; save(); });
   document.getElementById("mv-refresh").addEventListener("click", refresh);
+  document.getElementById("mv-refresh").before(showButton("movers", COL_OPTS, (v) => { shown = v; if (lastData) render(lastData); }));
 
   Feed.onTicks((batch) => {
     for (const tk of batch) {
       const c = cells.get(tk.token);
       if (!c || tk.ltp == null) continue;
-      const chg = (tk.ltp - c.ref) / c.ref * 100;
       c.ltp.textContent = px(tk.ltp);
-      c.pct.textContent = pctText(chg);
-      c.pct.className = `num ${cls(chg)}`;
+      paintCells(c, { change: tk.ltp - c.ref, change_pct: ((tk.ltp - c.ref) / c.ref) * 100,
+        ...(tk.change != null ? { day_change: tk.change, day_change_pct: tk.change_pct } : {}) });
     }
   });
   timer = setInterval(() => { if (active && S.auto) refresh(); }, 5000);
@@ -105,7 +116,17 @@ async function refresh() {
   } finally { busy = false; }
 }
 
+// the change cells of one row: rupees or %
+function paintCells(c, v) {
+  for (const k of ["change", "change_pct", "day_change", "day_change_pct"]) {
+    if (!c[k] || !(k in v)) continue;
+    c[k].textContent = k.endsWith("pct") ? pctText(v[k]) : signedPx(v[k], px);
+    c[k].className = `num ${cls(v[k])}`;
+  }
+}
+
 function render(d) {
+  lastData = d;
   const word = { up: `up ${d.pct}% or more`, down: `down ${d.pct}% or more`, both: `${d.pct}% or more either way` }[d.direction];
   const days = d.days != null;
   const span = days ? (d.days === 1 ? "since the previous close" : `since the close ${d.days} sessions ago`) : `in the last ${hm(d.minutes)}`;
@@ -123,10 +144,12 @@ function render(d) {
   setStatus(parts.join(" · "), warn);
 
   const tbl = document.getElementById("mv-table");
-  const head = el("tr", {}, ...["Instrument", "LTP", days ? (d.days === 1 ? "Prev close" : `Close ${d.days} sessions ago`) : `${hm(d.minutes)} ago`, "Change", "Change %", "Day %", ""].map((h, i) => el("th", { class: i === 0 ? "l" : "" }, h)));
+  const refHead = days ? (d.days === 1 ? "Prev close" : `Close ${d.days} sessions ago`) : `${hm(d.minutes)} ago`;
+  const opt = [["ref", refHead], ["change", "Change"], ["change_pct", "Change %"], ["day_change", "Day chg"], ["day_change_pct", "Day %"]].filter(([k]) => shown[k]);
+  const head = el("tr", {}, ...["Instrument", "LTP", ...opt.map(([, h]) => h), ""].map((h, i) => el("th", { class: i === 0 ? "l" : "" }, h)));
   cells = new Map();
   if (!d.rows.length) {
-    tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: 7, style: "padding:24px" },
+    tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: opt.length + 3, style: "padding:24px" },
       d.priced ? "Nothing has moved that much yet." : d.loading ? "Loading price history…" : "No prices yet.")));
     return;
   }
@@ -134,16 +157,15 @@ function render(d) {
   tbl.replaceChildren(head, ...d.rows.map((r) => {
     const i = r.instrument;
     const ltp = el("td", { class: "num" }, px(r.ltp));
-    const pctCell = el("td", { class: `num ${cls(r.change_pct)}` }, pctText(r.change_pct));
-    cells.set(i.token, { ltp, pct: pctCell, ref: r.ref_price });
+    const c = { ltp, ref: r.ref_price };
+    for (const [k] of opt) if (k !== "ref") c[k] = el("td", { class: "num" });
+    paintCells(c, r);
+    cells.set(i.token, c);
     tokens.push(i.token);
     return el("tr", { class: "click", title: "Open chart", onclick: () => showChart(i) },
       el("td", { class: "l" }, instLabel(i), i.exchange !== "NSE" ? el("span", { class: "muted", style: "margin-left:6px;font-size:11px" }, i.exchange) : null),
       ltp,
-      el("td", { class: "num", title: r.ref_date ? `Close on ${r.ref_date}` : "" }, px(r.ref_price)),
-      el("td", { class: `num ${cls(r.change)}` }, `${r.change >= 0 ? "+" : ""}${px(r.change)}`),
-      pctCell,
-      el("td", { class: `num ${cls(r.day_change_pct)}` }, pctText(r.day_change_pct)),
+      ...opt.map(([k]) => (k === "ref" ? el("td", { class: "num", title: r.ref_date ? `Close on ${r.ref_date}` : "" }, px(r.ref_price)) : c[k])),
       el("td", { class: "acts" },
         el("button", { class: "act b", title: "Buy", onclick: (e) => { e.stopPropagation(); openTicket(i, "BUY"); } }, "B"),
         el("button", { class: "act s", title: "Sell", onclick: (e) => { e.stopPropagation(); openTicket(i, "SELL"); } }, "S"),

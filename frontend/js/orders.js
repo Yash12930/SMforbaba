@@ -3,6 +3,7 @@ import { api, Feed, emit, showChart } from "./api.js";
 import { px, int, cls, signed, el, instLabel, toast, flash, icon } from "./fmt.js";
 import { addToAlgo } from "./algos.js";
 import { addToBasket } from "./baskets.js";
+import { getShown, showButton, signedPx } from "./show.js";
 
 let mode = { order_mode: "paper", broker: "paper" };
 let posCells = new Map();
@@ -283,13 +284,30 @@ function paintPositions() {
   paintTotal();
 }
 
-// change of the LTP against the average price (open positions)
+// change of the LTP against the average price (open positions): rupees and %
 function paintChg(c) {
   const p = c.p;
-  const v = p.qty && p.avg_price ? ((p.ltp - p.avg_price) / p.avg_price) * 100 : null;
-  c.chg.textContent = pctOf(v);
-  c.chg.className = `num ${v == null ? "muted" : cls(v)}`;
+  const d = p.qty && p.avg_price ? p.ltp - p.avg_price : null;
+  const v = d == null ? null : (d / p.avg_price) * 100;
+  if (c.chgAbs) {
+    c.chgAbs.textContent = signedPx(d, px);
+    c.chgAbs.className = `num ${d == null ? "muted" : cls(d)}`;
+  }
+  if (c.chg) {
+    c.chg.textContent = pctOf(v);
+    c.chg.className = `num ${v == null ? "muted" : cls(v)}`;
+  }
 }
+
+const POS_OPTS = [
+  { k: "product", label: "Product", on: true },
+  { k: "avg", label: "Avg price", on: true },
+  { k: "ltp", label: "LTP", on: true },
+  { k: "pnl", label: "P&L", on: true },
+  { k: "chg", label: "Change (from avg)", on: true },
+  { k: "chg_pct", label: "Change % (from avg)", on: true },
+];
+let posShown = getShown("positions", POS_OPTS);
 
 function paintPositionsWide() {
   const toks = [];
@@ -298,23 +316,29 @@ function paintPositionsWide() {
     const tok = Number(p.token) || 0;
     const ltp = el("td", { class: "num" }, px(p.ltp));
     const pnl = el("td", { class: `num ${cls(p.pnl)}` }, signed(p.pnl));
-    const c = { p, ltp, pnl, chg: el("td"), pnlClass: "num" };
+    const c = { p, ltp, pnl, chgAbs: posShown.chg ? el("td") : null, chg: posShown.chg_pct ? el("td") : null, pnlClass: "num" };
     paintChg(c);
     if (tok) { posCells.set(tok, c); toks.push(tok); }
     return el("tr", { class: p.qty ? "" : "closed" },
       el("td", { class: "l" }, p.symbol, p.exchange ? el("span", { class: "muted exch" }, p.exchange) : null),
-      el("td", { class: "l" }, tag(p.product)),
+      posShown.product ? el("td", { class: "l" }, tag(p.product)) : null,
       el("td", { class: `num ${cls(p.qty)}` }, p.qty ? `${p.qty > 0 ? "+" : ""}${int(p.qty)}` : "0"),
-      el("td", { class: "num" }, p.qty ? px(p.avg_price) : "-"), ltp, pnl, c.chg,
+      posShown.avg ? el("td", { class: "num" }, p.qty ? px(p.avg_price) : "-") : null,
+      posShown.ltp ? ltp : null, posShown.pnl ? pnl : null, c.chgAbs, c.chg,
       actsCell(positionActions(p, tok)));
   });
-  const totalRow = el("tr", { class: "total" }, el("td", { class: "l", colspan: 5 }, "Total"), el("td", { class: "num", id: "pos-total" }), el("td", { colspan: 2 }));
+  const before = 2 + ["product", "avg", "ltp"].filter((k) => posShown[k]).length;  // columns left of P&L
+  const after = 1 + ["chg", "chg_pct"].filter((k) => posShown[k]).length;
+  const totalRow = el("tr", { class: "total" }, el("td", { class: "l", colspan: before }, "Total"),
+    posShown.pnl ? el("td", { class: "num", id: "pos-total" }) : null, el("td", { colspan: after }));
   document.getElementById("pos-wide").replaceChildren(
     el("div", { class: "hold-sum", id: "pos-sum" }),
     bookHead("Positions",
+      showButton("positions", POS_OPTS, (v) => { posShown = v; paintPositions(); }),
       mode.order_mode === "paper" ? el("button", { class: "btn small", onclick: resetPaper }, "Reset paper") : null,
       el("button", { class: "btn small", onclick: refreshPositions }, "Refresh")),
-    el("div", { class: "scroll" }, tableOf([["Instrument", 1], ["Product", 1], ["Qty"], ["Avg price"], ["LTP"], ["P&L"], ["Chg"], [""]],
+    el("div", { class: "scroll" }, tableOf([["Instrument", 1], ["Product", 1, "product"], ["Qty"], ["Avg price", 0, "avg"], ["LTP", 0, "ltp"], ["P&L", 0, "pnl"],
+      ["Chg", 0, "chg"], ["Chg %", 0, "chg_pct"], [""]].filter(([, , k]) => !k || posShown[k]),
       rows, "No positions", [totalRow])));
   Feed.subscribe(toks);
   paintTotal();
@@ -400,7 +424,7 @@ export function initOrders() {
       c.ltp.textContent = px(p.ltp);
       c.pnl.textContent = signed(p.pnl);
       c.pnl.className = `${c.pnlClass} ${cls(p.pnl)}`;
-      if (c.chg) paintChg(c);
+      if (c.chg || c.chgAbs) paintChg(c);
       touched = true;
     }
     if (touched) paintTotal();

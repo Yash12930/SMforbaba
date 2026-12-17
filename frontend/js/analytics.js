@@ -3,6 +3,17 @@
 import { api } from "./api.js";
 import { px, el, expiryLabel, toast, fixed } from "./fmt.js";
 import { Chart, PALETTE, compactNum } from "./charts.js";
+import { getShown, showButton, signedPx } from "./show.js";
+
+const BU_OPTS = [
+  { k: "ltp", label: "LTP", on: true },
+  { k: "change", label: "Change", on: true },
+  { k: "change_pct", label: "Change %", on: true },
+  { k: "oi", label: "OI", on: true },
+  { k: "oi_change", label: "OI change", on: true },
+  { k: "oi_change_pct", label: "OI change %", on: true },
+];
+let buShown = getShown("buildup", BU_OPTS);
 
 const CE = PALETTE[0], PE = PALETTE[1];
 const A = {
@@ -314,7 +325,9 @@ function buildBuildup() {
     el("div", { class: "an-head" },
       seg([["stocks", "Stocks"], ["indices", "Indices"], ["all", "All"]], A.segment, (v) => { A.segment = v; refresh(true); }),
       el("div", { class: "seg", id: "an-bu-filter" }),
-      el("span", { class: "muted", style: "font-size:12px" }, "Near-month futures, against the previous session")),
+      el("span", { class: "muted", style: "font-size:12px" }, "Near-month futures, against the previous session"),
+      el("span", { class: "spacer" }),
+      showButton("buildup", BU_OPTS, (v) => { buShown = v; renderBuildup(); })),
     el("div", { class: "an-table" }, el("table", { class: "grid", id: "an-bu-table" })));
 }
 
@@ -331,7 +344,8 @@ function renderBuildup() {
   const counts = Object.fromEntries(KINDS.map((k) => [k, d.rows.filter((r) => r.buildup === k).length]));
   $("an-bu-filter").replaceChildren(...[["", `All ${d.rows.length}`], ...KINDS.map((k) => [k, `${k} ${counts[k]}`])].map(([v, label]) =>
     el("button", { class: A.filter === v ? "on" : "", onclick: () => { A.filter = v; renderBuildup(); } }, label)));
-  const cols = [["name", "Symbol", "l"], ["ltp", "LTP"], ["change_pct", "Chg %"], ["oi", "OI"], ["oi_change_pct", "OI chg %"], ["buildup", "Buildup", "l"]];
+  const cols = [["name", "Symbol", "l"], ["ltp", "LTP"], ["change", "Chg"], ["change_pct", "Chg %"], ["oi", "OI"], ["oi_change", "OI chg"],
+    ["oi_change_pct", "OI chg %"], ["buildup", "Buildup", "l"]].filter(([k]) => !(k in buShown) || buShown[k]);
   const [key, dir] = A.sort;
   const rows = d.rows.filter((r) => !A.filter || r.buildup === A.filter).sort((a, b) => {
     const x = a[key], y = b[key];
@@ -343,12 +357,17 @@ function renderBuildup() {
     class: `${cls || ""} sortable`, title: "Sort", onclick: () => { A.sort = [k, A.sort[0] === k ? -A.sort[1] : -1]; renderBuildup(); },
   }, label + (k === key ? (dir > 0 ? " ▲" : " ▼") : ""))));
   const cls = (v) => (v == null ? "" : v >= 0 ? "up" : "down");
-  $("an-bu-table").replaceChildren(head, ...rows.map((r) => el("tr", {},
-    el("td", { class: "l", title: r.symbol }, r.name),
-    el("td", { class: "num" }, px(r.ltp)),
-    el("td", { class: `num ${cls(r.change_pct)}` }, signedPct(r.change_pct)),
-    el("td", { class: "num" }, r.oi == null ? "-" : compactNum(r.oi)),
-    el("td", { class: `num ${cls(r.oi_change_pct)}` }, r.prev_oi == null ? (d.loading ? "…" : "-") : signedPct(r.oi_change_pct)),
-    el("td", { class: "l" }, r.buildup || "-"))));
+  const waiting = (r) => (r.prev_oi == null ? (d.loading ? "…" : "-") : null);
+  const td = {
+    name: (r) => el("td", { class: "l", title: r.symbol }, r.name),
+    ltp: (r) => el("td", { class: "num" }, px(r.ltp)),
+    change: (r) => el("td", { class: `num ${cls(r.change)}` }, signedPx(r.change, px)),
+    change_pct: (r) => el("td", { class: `num ${cls(r.change_pct)}` }, signedPct(r.change_pct)),
+    oi: (r) => el("td", { class: "num" }, r.oi == null ? "-" : compactNum(r.oi)),
+    oi_change: (r) => el("td", { class: `num ${cls(r.oi_change)}` }, waiting(r) ?? signedNum(r.oi_change)),
+    oi_change_pct: (r) => el("td", { class: `num ${cls(r.oi_change_pct)}` }, waiting(r) ?? signedPct(r.oi_change_pct)),
+    buildup: (r) => el("td", { class: "l" }, r.buildup || "-"),
+  };
+  $("an-bu-table").replaceChildren(head, ...rows.map((r) => el("tr", {}, ...cols.map(([k]) => td[k](r)))));
 }
 

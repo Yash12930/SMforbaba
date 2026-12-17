@@ -199,7 +199,7 @@ function onTicks(batch) {
   const t = batch.find((x) => x.token === current.token);
   if (!t) return;
   const ltpEl = document.getElementById("chart-ltp");
-  ltpEl.innerHTML = `${px(t.ltp)} <span class="${cls(t.change)}">${pct(t.change_pct)}</span>`;
+  ltpEl.innerHTML = `${px(t.ltp)} <span class="${cls(t.change)}">${t.change != null ? `${t.change > 0 ? "+" : ""}${px(t.change)} ` : ""}${pct(t.change_pct)}</span>`;
   if (!lastBar) return;
   const now = Math.floor((t.ts || Date.now() / 1000)) + IST;
   let time = bucketFor(now);

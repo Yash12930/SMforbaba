@@ -378,6 +378,7 @@ class Scanner:
                 rows.append({
                     "instrument": inst.to_dict(), "ltp": round(p1, 2), "ref_price": round(p0, 2), "ref_date": ref_date,
                     "change": round(p1 - p0, 2), "change_pct": round(chg_pct, 2),
+                    "day_change": round(p1 - close, 2) if close else None,
                     "day_change_pct": round((p1 - close) / close * 100, 2) if close else None,
                 })
             as_of = self.ts[self.head] if self.head >= 0 else None
@@ -443,6 +444,7 @@ class Scanner:
                 rows.append({
                     "instrument": inst.to_dict(), "ltp": round(p1, 2), "ref_price": round(p0, 2),
                     "change": round(p1 - p0, 2), "change_pct": round(chg_pct, 2),
+                    "day_change": round(p1 - close, 2) if close else None,
                     "day_change_pct": round((p1 - close) / close * 100, 2) if close else None,
                 })
             history = self.ts[head] - self.ts[oldest]

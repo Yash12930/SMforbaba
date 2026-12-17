@@ -2,6 +2,7 @@
 import { api, emit } from "./api.js";
 import { px, pct, cls, compact, fixed, el, expiryLabel, toast } from "./fmt.js";
 import { openTicket } from "./orders.js";
+import { getShown, showButton, signedPx } from "./show.js";
 
 const state = { underlying: null, expiry: null, strikes: 20, clickMode: "ticket", data: null, sig: "", rows: new Map(), timer: null, busy: false, active: false, seq: 0 };
 
@@ -14,9 +15,14 @@ const COLS = [
   { k: "gamma", h: "Gamma", greek: true },
   { k: "theta", h: "Theta", greek: true },
   { k: "vega", h: "Vega", greek: true },
+  { k: "change", h: "Chg" },
   { k: "change_pct", h: "Chg%" },
   { k: "ltp", h: "LTP", cls: "ltp" },
 ];
+// every column but LTP can be hidden (Columns menu)
+const COL_OPTS = COLS.filter((c) => c.k !== "ltp").map((c) => ({ k: c.k, label: { oi: "OI", volume: "Volume", iv: "IV", change: "Change", change_pct: "Change %" }[c.k] || c.h, on: true }));
+let shownCols = getShown("chain", COL_OPTS);
+const cols = () => COLS.filter((c) => c.k === "ltp" || shownCols[c.k]);
 
 export function getChain() { return state.data; }
 
@@ -32,7 +38,11 @@ export async function initChain() {
   uSel.addEventListener("change", () => { state.underlying = uSel.value; state.expiry = null; state.sig = ""; load(true); });
   eSel.addEventListener("change", () => { state.expiry = eSel.value; state.sig = ""; load(true); });
   sSel.addEventListener("change", () => { state.strikes = Number(sSel.value); state.sig = ""; load(true); });
-  document.getElementById("oc-greeks").addEventListener("change", (e) => document.getElementById("oc-table").classList.toggle("no-greeks", !e.target.checked));
+  document.getElementById("oc-greeks").replaceWith(showButton("chain", COL_OPTS, (v) => {
+    shownCols = v;
+    state.sig = "";
+    if (state.data) render(state.data);
+  }, "Columns"));
   document.querySelectorAll("#oc-click button").forEach((b) => b.addEventListener("click", () => {
     state.clickMode = b.dataset.mode;
     document.querySelectorAll("#oc-click button").forEach((x) => x.classList.toggle("on", x === b));
@@ -111,13 +121,12 @@ function render(d) {
 function build(d, spotAfter) {
   const tbl = document.getElementById("oc-table");
   state.rows = new Map();
-  const greekCount = COLS.filter((c) => c.greek).length;
+  const COLS = cols();
   const sideSpan = COLS.length;
   const head1 = el("tr", {},
     el("th", { class: "side", colspan: sideSpan, style: "color:var(--down)" }, "CALLS"),
     el("th", { class: "side" }, ""),
     el("th", { class: "side", colspan: sideSpan, style: "color:var(--up)" }, "PUTS"));
-  head1.children[0].dataset.greekCount = greekCount;
   const head2 = el("tr", {},
     ...COLS.map((c) => el("th", { class: c.greek ? "greek" : "" }, c.h)),
     el("th", { style: "text-align:center" }, "Strike"),
@@ -177,6 +186,7 @@ function act(side, kind, strike) {
 }
 
 function update(d) {
+  const COLS = cols();
   const maxOi = Math.max(1, ...d.rows.flatMap((r) => [r.ce?.oi || 0, r.pe?.oi || 0]));
   if (state.spotLabel) state.spotLabel.textContent = `${d.underlying} ${px(d.spot)}`;
   for (const r of d.rows) {
@@ -196,6 +206,10 @@ function update(d) {
           const span = td.querySelector(".v");
           span.textContent = px(v);
           span.className = `v ${cls(leg.change)}`;
+        } else if (c.k === "change") {
+          td.textContent = signedPx(v, px);
+          td.classList.toggle("up", v > 0);
+          td.classList.toggle("down", v < 0);
         } else if (c.k === "change_pct") {
           td.textContent = v == null ? "-" : pct(v);
           td.classList.toggle("up", v > 0);

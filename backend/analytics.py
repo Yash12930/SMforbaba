@@ -348,7 +348,8 @@ class Analytics:
             chg = q.get("change_pct")
             rows.append({
                 "name": f.name, "symbol": f.symbol, "token": f.token, "expiry": f.expiry.isoformat() if f.expiry else None,
-                "ltp": q.get("ltp"), "change_pct": chg, "oi": oi, "prev_oi": prev,
+                "ltp": q.get("ltp"), "change": q.get("change"), "change_pct": chg, "oi": oi, "prev_oi": prev,
+                "oi_change": oi - prev if oi is not None and prev else None,
                 "oi_change_pct": round(oi_chg, 2) if oi_chg is not None else None,
                 "buildup": BUILDUP.get((_sign(chg), _sign(oi_chg))) if oi_chg is not None else None,
             })

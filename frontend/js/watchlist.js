@@ -1,6 +1,7 @@
 // Watchlists (user lists + the F&O universe) and instrument search.
 import { api, Feed, emit, showChart } from "./api.js";
-import { px, pct, cls, el, instLabel, toast, flash, expiryLabel, icon } from "./fmt.js";
+import { px, pct, cls, el, instLabel, toast, flash, expiryLabel, icon, compact } from "./fmt.js";
+import { getShown, showButton, signedPx } from "./show.js";
 import { openTicket, algoButton, basketButton, basketItem, chartButton } from "./orders.js";
 import { addToBasket } from "./baskets.js";
 import { addToAlgo } from "./algos.js";
@@ -9,8 +10,25 @@ let lists = [];
 let active = localStorage.getItem("wl-active") || "indices";
 let fnoRows = null;
 let fnoFilter = "";
-let cells = new Map(); // token -> [{ltp, chg, row, last}]
+let cells = new Map(); // token -> [{ltp, chg, extra, row, last}]
 const BUILTIN = ["fno"];
+
+// what a row shows (Show menu, shared by every list and F&O)
+const SHOW_OPTS = [
+  { k: "chg", label: "Change", on: true },
+  { k: "pct", label: "Change %", on: true },
+  { k: "arrow", label: "Direction arrow", on: false },
+  { k: "from", label: "Change from", choices: [["close", "Previous close"], ["open", "Today's open"]], def: "close" },
+  { k: "ohlc", label: "Open, high, low", on: false },
+  { k: "close", label: "Previous close", on: false },
+  { k: "volume", label: "Volume", on: false },
+  { k: "oi", label: "Open interest", on: false },
+  { k: "depth", label: "Bid / ask", on: false },
+  { k: "fut", label: "F&O: future price", on: true },
+  { k: "lot", label: "F&O: lot size", on: true },
+];
+let show = getShown("watchlist", SHOW_OPTS);
+const showBtn = () => showButton("watchlist", SHOW_OPTS, (v) => { show = v; render(); });
 
 export async function initWatchlists() {
   Feed.onTicks(onTicks);
@@ -63,6 +81,7 @@ function renderList(w) {
   tools.replaceChildren(
     el("span", {}, `${w.items.length} instruments`),
     el("span", { class: "spacer" }),
+    showBtn(),
     el("button", { class: "btn small", onclick: () => renameList(w) }, "Rename"),
     el("button", { class: "btn small", onclick: () => deleteList(w) }, "Delete"),
   );
@@ -95,11 +114,12 @@ function renderList(w) {
 function row(inst, label, sub, actions, tokenForPrice = inst.token) {
   const ltp = el("div", { class: "ltp num" }, "-");
   const chg = el("div", { class: "chg num" }, "");
+  const extra = el("div", { class: "extra num hidden" });
   const r = el("div", { class: "wl-row", onclick: () => emit("chart", inst) },
     el("div", { style: "min-width:0" }, el("div", { class: "sym" }, label), el("div", { class: "sub" }, sub)),
-    ltp, chg, el("div", { class: "actions" }, ...actions));
+    ltp, chg, extra, el("div", { class: "actions" }, ...actions));
   if (!cells.has(tokenForPrice)) cells.set(tokenForPrice, []);
-  cells.get(tokenForPrice).push({ ltp, chg, row: r, last: null });
+  cells.get(tokenForPrice).push({ ltp, chg, extra, row: r, last: null });
   return r;
 }
 
@@ -148,7 +168,7 @@ async function renderFno() {
   cells = new Map();
   const filter = el("input", { class: "field", placeholder: "Filter F&O underlyings", value: fnoFilter, style: "padding:4px 8px" });
   filter.addEventListener("input", () => { fnoFilter = filter.value.toUpperCase(); paintFno(); });
-  tools.replaceChildren(filter);
+  tools.replaceChildren(filter, showBtn());
   if (!fnoRows) {
     body.replaceChildren(el("div", { class: "empty" }, "Loading F&O list…"));
     try { fnoRows = await api("/api/fno"); } catch (e) { body.replaceChildren(el("div", { class: "empty" }, e.message)); return; }
@@ -164,19 +184,22 @@ function paintFno() {
   const tokens = [];
   body.replaceChildren(...rows.map((r) => {
     const spot = r.spot, fut = r.future;
-    const show = spot || fut;
-    tokens.push(show.token);
+    const und = spot || fut;
+    tokens.push(und.token);
     if (fut) tokens.push(fut.token);
     const futCell = el("span", { class: "num", dataset: { fut: fut ? fut.token : "" } }, "-");
-    const sub = el("span", { title: fut ? `${fut.symbol} · expiry ${expiryLabel(fut.expiry)}` : "" }, fut ? "FUT " : "", futCell, ` · lot ${r.lot_size ?? "-"}`);
-    const node = row(show, r.name, sub, [chartButton(show), ...(fut ? [
+    const bits = [fut && show.fut ? ["FUT ", futCell] : null, show.lot ? `lot ${r.lot_size ?? "-"}` : null].filter(Boolean);
+    const sub = el("span", { title: fut ? `${fut.symbol} · expiry ${expiryLabel(fut.expiry)}` : "" },
+      ...bits.flatMap((b, i) => (i ? [" · ", b] : [b])).flat());
+    const node = row(und, r.name, sub, [chartButton(und), ...(fut ? [
       el("button", { class: "act b", title: `Buy ${fut.symbol}`, onclick: (e) => { e.stopPropagation(); openTicket(fut, "BUY"); } }, "B"),
       el("button", { class: "act s", title: `Sell ${fut.symbol}`, onclick: (e) => { e.stopPropagation(); openTicket(fut, "SELL"); } }, "S"),
       algoButton(() => addToAlgo(fut)),
       basketButton(() => addToBasket([basketItem(fut)], fut.symbol)),
-      el("button", { class: "act", title: "Add to watchlist", onclick: (e) => { e.stopPropagation(); pickListAndAdd(show); } }, "+"),
+      el("button", { class: "act", title: "Add to watchlist", onclick: (e) => { e.stopPropagation(); pickListAndAdd(und); } }, "+"),
     ] : [])]);
-    if (fut) {
+    if (fut && und !== fut) cells.get(und.token).at(-1).futTok = fut.token;  // OI / volume come from the future
+    if (fut && show.fut) {
       if (!cells.has(fut.token)) cells.set(fut.token, []);
       cells.get(fut.token).push({ ltp: futCell, chg: null, row: null, last: null });
     }
@@ -205,6 +228,26 @@ function paintAll() {
   for (const tok of cells.keys()) { const t = Feed.get(tok); if (t) paint(t, false); }
 }
 
+// change against the previous close or today's open (Show menu)
+function changeOf(t) {
+  const base = show.from === "open" ? t.open : t.close;
+  if (!base || t.ltp == null) return [null, null];
+  const d = t.ltp - base;
+  return [d, (d / base) * 100];
+}
+
+function extraText(t, futTok) {
+  const f = futTok ? Feed.get(futTok) || {} : null;
+  const out = [];
+  if (show.ohlc && t.open != null) out.push(`O ${px(t.open)} H ${px(t.high)} L ${px(t.low)}`);
+  if (show.close && t.close != null) out.push(`C ${px(t.close)}`);
+  const vol = f ? f.volume : t.volume, oi = f ? f.oi : t.oi;
+  if (show.volume && vol != null) out.push(`${f ? "FUT vol" : "Vol"} ${compact(vol)}`);
+  if (show.oi && oi != null) out.push(`${f ? "FUT OI" : "OI"} ${compact(oi)}`);
+  if (show.depth && (t.bid != null || t.ask != null)) out.push(`${px(t.bid)} / ${px(t.ask)}`);
+  return out.join(" · ");
+}
+
 function paint(t, animate = true) {
   const list = cells.get(t.token);
   if (!list) return;
@@ -213,9 +256,19 @@ function paint(t, animate = true) {
     c.last = t.ltp;
     c.ltp.textContent = px(t.ltp);
     if (c.chg) {
-      c.chg.textContent = pct(t.change_pct);
-      c.chg.className = `chg num ${cls(t.change)}`;
-      c.ltp.className = `ltp num ${cls(t.change)}`;
+      const [d, p] = changeOf(t);
+      const parts = [];
+      if (show.chg) parts.push(signedPx(d, px));
+      if (show.pct) parts.push(pct(p));
+      if (show.arrow && d) parts.push(d > 0 ? "▲" : "▼");
+      c.chg.textContent = parts.join(" ");
+      c.chg.className = `chg num ${cls(d)}`;
+      c.ltp.className = `ltp num ${cls(d)}`;
+    }
+    if (c.extra) {
+      const x = extraText(t, c.futTok);
+      c.extra.textContent = x;
+      c.extra.classList.toggle("hidden", !x);
     }
   }
 }

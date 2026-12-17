@@ -3,9 +3,10 @@
 A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, stocks, F&O and commodities), built on Zerodha Kite Connect, with a Python (FastAPI) backend.
 
 - **Live NIFTY chart**: candlesticks with volume (1m / 5m / 15m / 1h / 1D) that update from the live feed
-- **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (priced off the market forward, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain, ATM IV and the forward. ±10 to ±30 strikes, or all
+- **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (priced off the market forward, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain, ATM IV and the forward. ±10 to ±30 strikes, or all. **Columns** picks which columns show (OI, volume, IV, each Greek, change, change %)
 - **Multiple watchlists**: create, rename, delete and search, stored by instrument rather than broker token, so they survive a provider switch
 - **F&O watchlist**: every F&O underlying with spot, near-month future and lot size
+- **Show** menus (watchlists, F&O, Movers, Positions, Holdings, futures buildup) pick what each row or table shows, remembered in the browser. Watchlist and F&O rows: change in rupees and/or %, a direction arrow, change from the previous close or today's open, open / high / low, previous close, volume, OI and bid / ask (on F&O rows, volume and OI are the future's)
 - **Positions and Orders** (sidebar tabs): live P&L, B / S, cancel, one-click exit
 - **Algo** on hover (watchlists, F&O, search, positions, orders): adds the instrument as a leg of the algo being edited, or of a new algo. A position is added as a held leg; an order as a new leg with its side and quantity
 - **Movers**: stocks (or commodities, or your watchlists) that moved X% or more in the last N minutes. You set X, N and the direction

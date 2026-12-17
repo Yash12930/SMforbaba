@@ -3,6 +3,21 @@
 import { api, Feed } from "./api.js";
 import { px, int, cls, signed, el, flash } from "./fmt.js";
 import { tradeButtons, rowButtons, sideRow } from "./orders.js";
+import { getShown, showButton, signedPx } from "./show.js";
+
+// optional columns of the full table (Show menu)
+const COLS = [
+  { k: "avg_price", label: "Avg cost", h: "Avg cost", on: true },
+  { k: "ltp", label: "LTP", h: "LTP", on: true },
+  { k: "invested", label: "Invested", h: "Invested", on: true },
+  { k: "current", label: "Current value", h: "Cur. value", on: true },
+  { k: "pnl", label: "P&L", h: "P&L", on: true },
+  { k: "pnl_pct", label: "Net change %", h: "Net chg", on: true },
+  { k: "day_chg", label: "Day change (per share)", h: "Day chg", on: true },
+  { k: "day_pct", label: "Day change %", h: "Day chg %", on: true },
+  { k: "day", label: "Day P&L", h: "Day P&L", on: true },
+];
+let shown = getShown("holdings", COLS);
 
 let rows = [];
 let cells = new Map();
@@ -21,6 +36,7 @@ function calc(h) {
   h.pnl_pct = h.invested ? (h.pnl / h.invested) * 100 : null;
   h.day = h.close ? (h.ltp - h.close) * h.qty : 0;
   h.day_pct = h.close ? ((h.ltp - h.close) / h.close) * 100 : null;
+  h.day_chg = h.close ? h.ltp - h.close : null;
 }
 
 export async function refreshHoldings() {
@@ -93,7 +109,8 @@ function paintWide() {
     tbl.replaceChildren(el("tr", {}, el("td", { class: "l muted", style: "padding:24px" }, error)));
     return;
   }
-  const cols = ["Instrument", "Qty", "Avg cost", "LTP", "Invested", "Cur. value", "P&L", "Net chg", "Day chg", ""];
+  const opt = COLS.filter((c) => shown[c.k]);
+  const cols = ["Instrument", "Qty", ...opt.map((c) => c.h), ""];
   const head = el("tr", {}, ...cols.map((h, i) => el("th", { class: i === 0 ? "l" : "" }, h)));
   if (!rows.length) {
     tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: cols.length }, loaded ? "No holdings" : "Loading…")));
@@ -101,18 +118,13 @@ function paintWide() {
     return;
   }
   tbl.replaceChildren(head, ...rows.map((h) => {
-    const c = {
-      kind: "wide",
-      ltp: el("td", { class: "num" }), current: el("td", { class: "num" }), pnl: el("td", { class: "num" }),
-      pnl_pct: el("td", { class: "num" }), day_pct: el("td", { class: "num" }),
-    };
+    const c = { kind: "wide", td: Object.fromEntries(opt.map((o) => [o.k, el("td", { class: "num" })])) };
     if (h.token) cells.set(Number(h.token), { h, c });
     paintRow(h, c);
     return el("tr", {},
       el("td", { class: "l" }, h.symbol, h.exchange !== "NSE" ? el("span", { class: "muted", style: "margin-left:6px;font-size:11px" }, h.exchange) : null),
       el("td", { class: "num", title: h.t1_qty ? `${h.t1_qty} still in T1 settlement` : "" }, int(h.qty), h.t1_qty ? el("span", { class: "muted", style: "font-size:11px" }, ` (T1 ${int(h.t1_qty)})`) : null),
-      el("td", { class: "num" }, px(h.avg_price)),
-      c.ltp, el("td", { class: "num" }, px(h.invested)), c.current, c.pnl, c.pnl_pct, c.day_pct,
+      ...opt.map((o) => c.td[o.k]),
       el("td", { class: "row-acts" }, ...(h.token ? tradeButtons(h.token, { product: "CNC" }) : [])));
   }));
   paintSummary();
@@ -127,14 +139,14 @@ function paintRow(h, c) {
     c.pnl.title = `${pctText(h.pnl_pct)} overall · day ${pctText(h.day_pct)}`;
     return;
   }
-  c.ltp.textContent = px(h.ltp);
-  c.current.textContent = px(h.current);
-  c.pnl.textContent = signed(h.pnl);
-  c.pnl.className = `num ${cls(h.pnl)}`;
-  c.pnl_pct.textContent = pctText(h.pnl_pct);
-  c.pnl_pct.className = `num ${cls(h.pnl_pct)}`;
-  c.day_pct.textContent = pctText(h.day_pct);
-  c.day_pct.className = `num ${cls(h.day_pct)}`;
+  for (const [k, td] of Object.entries(c.td)) {
+    const v = h[k];
+    if (k === "pnl" || k === "day") td.textContent = signed(v);
+    else if (k === "day_chg") td.textContent = signedPx(v, px);
+    else if (k.endsWith("pct")) td.textContent = pctText(v);
+    else td.textContent = px(v);
+    if (["pnl", "day", "day_chg", "pnl_pct", "day_pct"].includes(k)) td.className = `num ${cls(v)}`;
+  }
 }
 
 function paintSummary() {
@@ -156,6 +168,7 @@ function paintSummary() {
 
 export function initHoldings() {
   document.getElementById("hold-refresh").addEventListener("click", refreshHoldings);
+  document.getElementById("hold-refresh").before(showButton("holdings", COLS, (v) => { shown = v; paint(); }));
   // moved to the other side: redraw in that side's style
   let wide = null;
   window.addEventListener("tablayout", () => { if (isWide() !== wide) { wide = isWide(); paint(); } });
