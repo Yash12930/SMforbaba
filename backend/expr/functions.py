@@ -302,7 +302,7 @@ def _pnl(ctx, a):
     return float(sum(p.get("pnl") or 0 for p in ctx.positions()))
 
 
-@fn("ALGOPNL", "ALGOPNL()", "This algo's combined P&L: its legs, plus P&L booked by its orders. Only in an algo's rules",
+@fn("ALGOPNL", "ALGOPNL()", "This algo's combined P&L: held legs at Kite's P&L column for the contract, its own legs from their fills. Only in an algo's rules",
     "Algo", (0, 0))
 def _algopnl(ctx, a):
     return ctx.algo("pnl")

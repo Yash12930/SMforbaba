@@ -380,8 +380,8 @@ class AlgoEngine:
             return self.ev.test(expr, f"{key}:test")
 
     def _preview_pnl(self, legs: list, mode: str) -> Optional[float]:
-        """ALGOPNL() if the algo started now: held legs count from your average price (as adopted at Start);
-        new trades and watch-only legs start at 0. None while a held leg has no price yet."""
+        """ALGOPNL() if the algo started now: held legs count the broker's P&L column for their contracts (as
+        adopted at Start); new trades and watch-only legs start at 0."""
         if mode != "enter":
             return 0.0
         held = [l for l in legs if l.get("held") and l.get("token")]
@@ -389,19 +389,9 @@ class AlgoEngine:
             return 0.0
         pos = self.ev.positions(max_age=0)
         self.data.subscribe([int(l["token"]) for l in held])
-        total = 0.0
-        for l in held:
-            tok = int(l["token"])
-            p = next((p for p in pos if p.get("token") and int(p["token"]) == tok), None)
-            qty = int(p["qty"]) if p else 0
-            if not qty:
-                continue  # not held: ordered at entry like a new trade
-            ltp = self._ltp(tok)
-            if ltp is None:
-                return None
-            inst = self.data.instruments.get(tok)
-            total += (ltp - float(p["avg_price"])) * qty * (inst.multiplier if inst else 1)
-        return round(total, 2)
+        toks = {int(l["token"]) for l in held}
+        toks = {t for t in toks if any(p.get("token") and int(p["token"]) == t and int(p.get("qty") or 0) for p in pos)}
+        return round(sum(self._broker_pnl(toks, max_age=0).values()), 2)
 
     def start(self, algo_id: str) -> dict:
         with self.lock:
@@ -460,7 +450,7 @@ class AlgoEngine:
                 l["qty"] = (1 if l["side"] == "BUY" else -1) * l["lots"] * l["lot_size"]
                 l.update(status="pending", entry_price=None, exit_price=None, entry_order=None,
                          exit_order=None, exit_tries=0, note="", adjust=0, adjust_order=None,
-                         adjusting=False, adjusted=False, adjust_failed=False, booked=0.0)
+                         adjusting=False, adjusted=False, adjust_failed=False, booked=0.0, adopted=False)
                 l.pop("exit_qty", None)
             a.update(state="waiting", pnl=0.0, peak=None, realised=0.0, exit_reason=None)
             if held:
@@ -611,10 +601,11 @@ class AlgoEngine:
             if held == 0:
                 l["note"] = "not held at Start: ordered at entry like a new trade"
                 continue  # stays pending
+            # adopted: its P&L is the broker's P&L column for the contract (_broker_pnl), live
             if want == held:  # left as your position: tracked only
-                l.update(entry_price=float(p["avg_price"]), status="open")
+                l.update(entry_price=float(p["avg_price"]), status="open", adopted=True)
                 continue
-            l.update(qty=held, entry_price=float(p["avg_price"]), status="open", adjust=want)
+            l.update(qty=held, entry_price=float(p["avg_price"]), status="open", adjust=want, adopted=True)
         a["realised"] = 0.0
         a["pnl"] = self._pnl(a)
         a["peak"] = None
@@ -633,19 +624,53 @@ class AlgoEngine:
         t = self.hub.latest.get(token)
         return t["ltp"] if t else None
 
-    def _pnl(self, a: dict) -> float:
+    def _broker_pnl(self, tokens, max_age: float = 3.0) -> dict[int, float]:
+        """The broker's P&L column for these contracts (as on Kite's Positions page: today's closed trades in them
+        plus what is open), moved on with the live price between position fetches."""
+        out = {t: 0.0 for t in tokens}
+        for p in self.ev.positions(max_age=max_age):
+            t = int(p.get("token") or 0)
+            if t not in out:
+                continue
+            pnl = float(p.get("pnl") or 0)
+            ltp, then = self._ltp(t), p.get("ltp")
+            if ltp is not None and then:
+                pnl += (ltp - float(then)) * int(p.get("qty") or 0) * float(p.get("multiplier") or 1)
+            out[t] += pnl
+        return out
+
+    def _pnl(self, a: dict, max_age: float = 3.0) -> float:
+        """Legs adopted from your positions: the broker's P&L column for those contracts. Legs this algo opened:
+        from their own fills, at the live price while open."""
         total = a.get("realised", 0.0)
+        adopted = {l["token"] for l in a["legs"] if l.get("adopted")}
         for l in a["legs"]:
-            if l["status"] in ("open", "exiting") and l["entry_price"] is not None:
+            if l["status"] in ("open", "exiting") and l["entry_price"] is not None and not l.get("adopted"):
                 ltp = self._ltp(l["token"])
                 if ltp is not None:
                     total += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
+        if adopted:
+            total += sum(self._broker_pnl(adopted, max_age).values())
         return round(total, 2)
+
+    def _final_pnl(self, a: dict) -> float:
+        """The algo's P&L as it ends, from fresh positions; each adopted leg keeps its broker figure."""
+        broker = self._broker_pnl({l["token"] for l in a["legs"] if l.get("adopted")}, max_age=0)
+        for l in a["legs"]:
+            if l.get("adopted"):
+                l["final_pnl"] = round(broker.pop(l["token"], 0.0), 2)
+        return self._pnl(a, max_age=0)
+
+    def _book(self, a: dict, l: dict, amount: float) -> None:
+        """P&L booked on a leg this algo opened (an adopted leg's is in the broker's P&L column already)."""
+        if not l.get("adopted"):
+            a["realised"] += amount
 
     def _pnl_complete(self, a: dict) -> Optional[float]:
         """Combined P&L, or None while any open leg has no price yet (a partial sum could trip a rule)."""
         for l in a["legs"]:
-            if l["status"] in ("open", "exiting") and l["entry_price"] is not None and self._ltp(l["token"]) is None:
+            if (l["status"] in ("open", "exiting") and l["entry_price"] is not None and not l.get("adopted")
+                    and self._ltp(l["token"]) is None):
                 return None
         return self._pnl(a)
 
@@ -848,7 +873,7 @@ class AlgoEngine:
         if (d > 0) != (q0 > 0):  # reduces, closes or reverses the position: the closed part is booked
             closed = min(abs(d), abs(q0))
             booked = (fill - p0) * closed * (1 if q0 > 0 else -1) * m
-            a["realised"] += booked
+            self._book(a, l, booked)
             if q1:  # a leg left open shows what was booked in its own P&L (a closed one shows it via exit_price)
                 l["booked"] = l.get("booked", 0.0) + booked
             p1 = p0 if q1 and (q1 > 0) == (q0 > 0) else fill
@@ -881,7 +906,7 @@ class AlgoEngine:
                 ltp = self._ltp(l["token"])
                 l.update(status="closed", exit_price=ltp, note="already flat at the broker; nothing sent")
                 if ltp is not None and l["entry_price"] is not None:
-                    a["realised"] += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
+                    self._book(a, l, (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1))
                 self._log(a, f"{l['symbol']} is already flat at the broker; skipped", "warn")
                 continue
             qty = min(abs(l["qty"]), abs(h))
@@ -936,9 +961,10 @@ class AlgoEngine:
                     px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l.update(exit_price=px, status="closed")
                     got = (px - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
-                    a["realised"] += got
-                    self._log(a, f"Exit filled: {l['symbol']} {l.get('exit_qty', l['qty']):+d} @ {px:.2f} "
-                                 f"(entry {l['entry_price']:.2f}): ₹{got + l.get('booked', 0.0):,.2f}", notify="fill")
+                    self._book(a, l, got)
+                    self._log(a, f"Exit filled: {l['symbol']} {l.get('exit_qty', l['qty']):+d} @ {px:.2f}"
+                                 + ("" if l.get("adopted") else f" (entry {l['entry_price']:.2f}): ₹{got + l.get('booked', 0.0):,.2f}"),
+                              notify="fill")
                 elif st in FAILED:
                     l["status"] = "open"
                     l["note"] = f"exit {st.lower()}: {o.get('message', '')}"
@@ -954,7 +980,7 @@ class AlgoEngine:
                     a["realised"] += (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
             elif l["status"] == "open":
                 l["status"] = "left"
-        a.update(state="done", ended=_now(), pnl=self._pnl(a), exit_reason=a.get("exit_reason") or why)
+        a.update(state="done", ended=_now(), pnl=self._final_pnl(a), exit_reason=a.get("exit_reason") or why)
         self._log(a, f"Done: {why}")
 
     # ---------------------------------------------------------------- loop
@@ -1004,7 +1030,7 @@ class AlgoEngine:
                     a.update(state="exiting", _exit_pending=True)
                     self._log(a, "Square off: exiting the legs that filled", "warn")
                 else:
-                    a.update(state="done", ended=_now(), pnl=round(a["realised"], 2))
+                    a.update(state="done", ended=_now(), pnl=self._final_pnl(a))
                     self._log(a, "Square off: no entry filled; nothing to exit")
                 return
             bad = [l for l in legs if l["status"] == "error" or l.get("adjust_failed")]
@@ -1079,16 +1105,20 @@ class AlgoEngine:
                 self._log(a, f"EXIT FAILED for {len(open_legs)} leg(s) after {MAX_EXIT_RETRIES} tries. "
                              "Close them manually.", "error")
             else:
-                a.update(state="done", ended=_now(), pnl=round(a["realised"], 2))
-                self._log(a, f"Exited ({a['exit_reason']}). Realised ₹{a['realised']:,.2f}")
+                a.update(state="done", ended=_now(), pnl=self._final_pnl(a))
+                self._log(a, f"Exited ({a['exit_reason']}). Realised ₹{a['pnl']:,.2f}")
 
     def view(self, a: dict) -> dict:
         v = {k: val for k, val in a.items() if not k.startswith("_")}
         legs = []
+        live = a["state"] in ACTIVE or a["state"] == "stopped"
+        broker = self._broker_pnl({l["token"] for l in a["legs"] if l.get("adopted")}) if live else {}
         for l in a["legs"]:
             ltp = self._ltp(l["token"])
             pnl = None
-            if l["entry_price"] is not None:
+            if l.get("adopted"):
+                pnl = broker.pop(l["token"], None) if live else l.get("final_pnl")
+            elif l["entry_price"] is not None:
                 if l["status"] == "closed" and l["exit_price"] is not None:
                     pnl = (l["exit_price"] - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
                 elif ltp is not None:

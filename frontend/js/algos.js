@@ -854,6 +854,7 @@ async function loadPositionAverages() {
     const pos = await api("/api/positions");
     A.posAvg = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), Number(p.avg_price)]));
     A.posQty = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), Number(p.qty)]));
+    A.posRow = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), p]));
   } catch { A.posAvg = A.posAvg || new Map(); }
   paintDraftLegs();
 }
@@ -875,7 +876,10 @@ function paintDraftLegs() {
     const qty = (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1);
     const plan = f.mode === "enter" && l.held ? heldPlan(l) : null;
     const pnlQty = plan ? plan.adopt : qty;  // an Enter held leg: P&L of what you hold now, not of the target
-    const pnl = entry != null && ltp != null && pnlQty ? (ltp - entry) * pnlQty * (l.multiplier || 1) : null;
+    // a held leg: Kite's P&L column for the contract, moved on with the live price
+    const row = fromPosition && A.posRow ? A.posRow.get(Number(l.token)) : undefined;
+    const pnl = row ? Number(row.pnl) + (ltp != null && row.ltp ? (ltp - row.ltp) * row.qty * (row.multiplier || 1) : 0)
+      : entry != null && ltp != null && pnlQty ? (ltp - entry) * pnlQty * (l.multiplier || 1) : null;
     tr.querySelector('[data-c="entry"]').textContent = entry != null ? px(entry) : "-";
     tr.querySelector('[data-c="entry"]').title = entry != null ? "Your position's average price" : "Set at entry (watch-only: at Start)";
     tr.querySelector('[data-c="ltp"]').textContent = ltp != null ? px(ltp) : "-";
