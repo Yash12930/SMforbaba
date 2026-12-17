@@ -384,7 +384,7 @@ table.grid td.l, table.grid th.l { text-align: left; }
 .picker .pr:hover { background: var(--panel-3); }
 .test-out { font-family: var(--mono); font-size: 11px; white-space: nowrap; }
 .alog { font-family: var(--mono); font-size: 11px; max-height: 260px; overflow-y: auto; }
-.alog .e { display: grid; grid-template-columns: 62px 1fr; gap: 8px; padding: 3px 0; }
+.alog .e { display: grid; grid-template-columns: max-content 1fr; gap: 8px; padding: 3px 0; }
 .alog .e.error { color: var(--down); }
 .alog .e.warn, .alog .e.alert { color: var(--warn); }
 .alog .e.alert { font-weight: 600; }

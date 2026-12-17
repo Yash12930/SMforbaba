@@ -15,7 +15,7 @@ const needPrice = (t) => t === "LIMIT" || t === "SL", needTrig = (t) => t === "S
 const typeText = (l) => !l.order_type || l.order_type === "MARKET" ? "MKT" : l.order_type === "LIMIT" ? `LMT ${px(l.price)}`
   : l.order_type === "SL" ? `SL ${px(l.price)} trg ${px(l.trigger_price)}` : `SL-M trg ${px(l.trigger_price)}`;
 // a leg as the server wants it
-const legBody = (l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, held: !!l.held, order_type: l.order_type || "MARKET",
+const legBody = (l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, held: !!l.held, order: l.held ? l.order ?? null : null, order_type: l.order_type || "MARKET",
   price: Number(l.price) || 0, trigger_price: Number(l.trigger_price) || 0 });
 // Square off sets the entry / exit rules TRUE while an Enter algo checks them (as the server's force_options)
 const forceOptions = (a) => {
@@ -114,13 +114,14 @@ function entryText(a) {
 
 // What a held leg of an Enter algo does at Start / entry, from your positions right now (null until they load).
 // The leg is the position you want after entry: what you hold is adopted, the difference is ordered.
+const sendsOrder = (l, held, want) => l.order == null ? want !== held : !!l.order;
 function heldPlan(l) {
   if (!A.posQty) return null;
   const held = A.posQty.get(Number(l.token)) || 0;
   const want = (l.side === "SELL" ? -1 : 1) * l.lots * (l.lot_size || 1);
-  // left exactly as your position: tracked only; anything else is the order sent at entry, as typed
+  // Keep: tracked only; BUY / SELL: that order at entry, as typed (saved before the choice: only if it differs)
   if (!held) return { held, want, order: want, adopt: 0, after: want };
-  if (want === held) return { held, want, order: 0, adopt: held, after: held };
+  if (!sendsOrder(l, held, want)) return { held, want, order: 0, adopt: held, after: held };
   return { held, want, order: want, adopt: held, after: held + want };
 }
 const sideQty = (q) => `${q > 0 ? "BUY" : "SELL"} ${int(Math.abs(q))}`;
@@ -139,7 +140,7 @@ const ruleForm = (r) => ({ name: r.name, when: r.when, then: r.then, times: r.ti
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
-    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held,
+    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held, order: l.order ?? null,
       order_type: l.order_type || "MARKET", price: l.price || 0, trigger_price: l.trigger_price || 0 })),
     rules: (a.rules || []).map(ruleForm), entry_rules: (a.entry_rules || []).map(ruleForm),
     entry_join: a.entry_join || "or", exit_join: a.exit_join || "or",
@@ -183,7 +184,7 @@ export function addToAlgo(inst, leg = {}) {
   const side = held ? (leg.qty > 0 ? "BUY" : "SELL") : leg.side || "BUY";
   const lots = Math.max(1, Math.round(Math.abs(Number(leg.qty) || lot) / lot));
   f.legs.push({ token: inst.token, symbol: inst.symbol, side, lots, lot_size: lot, kind: inst.kind, exchange: inst.exchange,
-    multiplier: inst.multiplier || 1, ...(held ? { held: true } : {}) });
+    multiplier: inst.multiplier || 1, ...(held ? { held: true, order: false } : {}) });
   touch(); renderDetail();
   toast(`Added ${held ? "held " : ""}${side} ${int(lots * lot)} ${instLabel(inst)} to "${f.name}"`, "ok");
 }
@@ -379,7 +380,7 @@ function secMode(f, a) {
         el("select", { onchange: (e) => { f.product = e.target.value; touch(); } }, ...["NRML", "MIS", "CNC"].map((p) => el("option", { selected: p === f.product }, p))))),
     el("div", { class: "help", style: "margin:8px 0 0" }, f.mode === "watch"
       ? "No orders: a TRUE rule only alerts. Legs are optional; P&L counts from their prices at Start."
-      : "Sends the legs' orders at entry, then exits by the exit rules. Held legs (+ From my positions): unchanged = monitored, no order; changed side / quantity = that order at entry."));
+      : "Sends the legs' orders at entry, then exits by the exit rules. Held legs (+ From my positions): Keep = monitored, no order; BUY / SELL = that order at entry."));
 }
 
 function secLegs(f, a) {
@@ -391,9 +392,14 @@ function secLegs(f, a) {
     title: h === "Type" ? "Entry order type. Exits are at market." : "" }, h)));
   const rows = f.legs.map((l, i) => {
     const lot = l.lot_size || 1;
+    const keepable = typed && l.held;  // a held leg: Keep (no order) or the order to send at entry
+    const kept = keepable && l.order === false;
     const side = editable
-      ? el("select", { onchange: (e) => { l.side = e.target.value; touch(); paintDraftLegs(); } }, ...["BUY", "SELL"].map((s) => el("option", { selected: s === l.side }, s)))
-      : el("span", { class: `side-${l.side}` }, l.side);
+      ? el("select", { title: keepable ? "Keep: no order. BUY / SELL: sent at entry as typed" : "", onchange: (e) => {
+          if (e.target.value === "KEEP") l.order = false; else { l.side = e.target.value; if (keepable) l.order = true; }
+          touch(); renderDetail(); } },
+        ...(keepable ? ["KEEP", "BUY", "SELL"] : ["BUY", "SELL"]).map((s) => el("option", { value: s, selected: kept ? s === "KEEP" : s === l.side }, s === "KEEP" ? "Keep" : s)))
+      : el("span", { class: kept ? "muted" : `side-${l.side}` }, kept ? "Keep" : l.side);
     // lots and total quantity are both editable and kept in step: type 100 with a lot of 20 and lots becomes 5
     let lotsIn = null, qtyIn = null;
     if (editable) {
@@ -408,6 +414,7 @@ function secLegs(f, a) {
           if (ok) { l.lots = q / lot; lotsIn.value = l.lots; touch(); paintDraftLegs(); }
         } });
     }
+    if (kept && lotsIn) { lotsIn.disabled = true; qtyIn.disabled = true; }  // Keep: no order, so no quantity to send
     const row = el("tr", { dataset: { token: l.token, key: legKey(l) } },
       el("td", { class: "l" }, l.symbol), el("td", { class: "l" }, side),
       typed ? el("td", { class: "l" }, editable ? typeCell(l) : el("span", { class: "muted" }, typeText(l))) : null,
@@ -521,7 +528,7 @@ function positionsPicker(f) {
       try {
         const inst = await api(`/api/instrument/${p.token}`);
         f.legs.push({ token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
-          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange, multiplier: inst.multiplier || 1, held: true });
+          lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange, multiplier: inst.multiplier || 1, held: true, order: false });
       } catch (e) { toast(`${p.symbol}: ${e.message}`, "err"); }
     }
     A.picker = null; touch(); renderDetail();

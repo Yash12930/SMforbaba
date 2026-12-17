@@ -241,6 +241,9 @@ class AlgoEngine:
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
                 # an existing position (picked from your positions): adopted at Start, not ordered unless changed
                 "held": bool(l.get("held")) and mode == "enter",
+                # a held leg: True = its side / quantity is sent at entry, False = kept as it is (no order);
+                # None (saved before this choice existed) = sent only if it differs from what you hold
+                "order": (bool(l["order"]) if l.get("order") is not None else None) if l.get("held") else None,
             })
         return out
 
@@ -590,9 +593,9 @@ class AlgoEngine:
 
     # ---------------------------------------------------------------- positions and P&L
     def _adopt_positions(self, a: dict, legs: list[dict]) -> None:
-        """Held legs: whatever you hold is adopted at your average price. A leg left exactly as your position
-        (side and quantity) gets no order; any other side / quantity is the order sent at entry, as typed
-        (adjust, signed units). Not held at all -> ordered like a new trade."""
+        """Held legs: whatever you hold is adopted. A leg set to Keep gets no order; one set to BUY / SELL sends
+        that side and quantity at entry, as typed (adjust, signed units), even if it equals what you hold.
+        Not held at all -> ordered like a new trade."""
         pos = self.ev.positions(max_age=0)
         for l in legs:
             p = next((p for p in pos if (p.get("token") and int(p["token"]) == l["token"]) or p.get("symbol") == l["symbol"]), None)
@@ -602,7 +605,8 @@ class AlgoEngine:
                 l["note"] = "not held at Start: ordered at entry like a new trade"
                 continue  # stays pending
             # adopted: its P&L is the broker's P&L column for the contract (_broker_pnl), live
-            if want == held:  # left as your position: tracked only
+            send = l.get("order") if l.get("order") is not None else want != held
+            if not send:  # kept as your position: tracked only
                 l.update(entry_price=float(p["avg_price"]), status="open", adopted=True)
                 continue
             l.update(qty=held, entry_price=float(p["avg_price"]), status="open", adjust=want, adopted=True)
