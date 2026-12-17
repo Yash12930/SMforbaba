@@ -171,12 +171,16 @@ class Evaluator:
             self._fetching.discard(key)
             time.sleep(0.35)  # stay under Kite's 3 requests/second historical limit
 
-    def positions(self, max_age: float = 3.0) -> list[dict]:
+    def positions(self, max_age: float = 3.0, strict: bool = False) -> list[dict]:
+        """Positions, re-read when older than max_age. A failed read keeps the last list, unless strict: then it
+        raises (exits and adoption must never act on a stale list)."""
         if time.time() - self._positions_at > max_age:
             try:
                 self._positions = self._get_broker().positions()
             except Exception as e:
                 log.warning("positions: %s", e)
+                if strict:
+                    raise
             self._positions_at = time.time()
         return self._positions
 

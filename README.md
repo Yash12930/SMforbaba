@@ -96,16 +96,18 @@ The **Algos** tab is where you automate entries and exits. An algo is a set of l
 1. **+ New algo**, then pick a type:
    - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the legs' orders itself at entry. **+ From basket** adds a basket's orders as legs (at market, in the algo's product). You can also add positions you already hold with **+ From my positions**; they are adopted at Start, and their P&L is Kite's P&L column for those contracts (today's closed trades in them plus what is open), live. Every leg's order is sent at entry exactly as typed, held or not; a held leg also counts what you already hold in the algo's P&L. Legs are optional when a rule sends orders or executes a basket.
 
+     Each leg has its own product: a new leg the algo's, a held leg the product of the position it adopts (held in several: the algo's product, else the largest; the log says which). Its entry order, exit and a rule's order on it go in that product. Product and type can't change while the algo runs or holds legs. Leg orders go out buys first; if a BUY can't be placed, the SELL legs are not sent and the algo stops. The same contract can't be a leg twice (one held leg and one new leg is allowed).
+
      The Status column shows the plan for each leg before you start, and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
    - **Watch only (no orders)**: an alert. Its rules only alert (a message that stays on screen, a chime, and a desktop notification if the tab is in the background); nothing is ever sent to the broker. A rule set to *alert, and close every leg* marks the legs closed at their last price. A rule set to *alert: these orders* or *alert: a basket* names the orders it would send, and can fire up to N times. Legs are optional: any instruments, including ones you don't hold, with P&L counted from the prices at Start. A watch-only algo has no entry rules. Switch the same algo to **Enter new trades** and those rules send for real.
 
    In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then options closest to the money for the expiry picked in the dropdown (nearest by default). Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`). An expiry can also be typed, here and in the sidebar search: `JAN`, `5 JAN`, `05JAN`.
-2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. A Qty that isn't a whole number of lots turns red.
+2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. A Qty that isn't a whole number of lots turns red. Lots, quantities and *times* must be whole numbers: the server refuses 1.9, it doesn't round it.
 3. Add **entry rules** and **exit rules**. Each rule is *when this formula is TRUE, then …*:
    - **enter** (entry rules): place the legs' orders.
    - **exit** (exit rules): square off every open leg at market, shorts first.
-   - **send these orders**: the orders you list, at market, in that order. Each order is an instrument (one of the legs, or *other instrument…* to search any), BUY or SELL a quantity in units (a whole number of lots), or *close position* (whatever you hold of it at that moment). The orders go to Kite as they are and Kite nets them into your positions. An order on one of the algo's legs also updates that leg when it fills (its size and average price), so a later exit closes the right amount.
-   - **execute a basket**: places the basket's orders as they are in the Baskets tab at that moment (each with its own type, price and product), buys first.
+   - **send these orders**: the orders you list, buys first; if a BUY can't be placed, the rule's SELLs are not sent. Each order is an instrument (one of the legs, or *other instrument…* to search any), BUY or SELL a quantity in units (a whole number of lots), or *close position* (whatever you hold of it at that moment: a leg's in its product, another instrument's in the algo's product, else its largest). An order on a leg goes in the leg's product, any other in the algo's. The orders go to Kite as they are and Kite nets them into your positions. An order on one of the algo's legs also updates that leg when it fills (its size and average price), so a later exit closes the right amount.
+   - **execute a basket**: places the basket's orders as they are in the Baskets tab at that moment (each with its own type, price and product), buys first. If one of its instruments is no longer listed, none is sent; if a BUY can't be placed, its SELLs are not sent.
 
    With two or more rules in a list, **Act when** joins them: **ANY is TRUE (OR)**, so each rule acts on its own, or **ALL are TRUE (AND)**, so they act together only when every one is TRUE.
 
@@ -119,7 +121,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a set of l
 | none | none | enters at Start and is done once the orders fill (direct execution) |
 
    A rule that sends orders fires once, or up to the number of times you set. After firing it waits for its condition to go FALSE before it can fire again, so it never repeats every second. Tick *then stop the algo* to stop everything once that rule's orders are sent. With no *enter* rule, the algo enters once every entry rule has fired.
-4. **Start**. The panel shows live combined P&L, the peak, per-leg P&L, each rule's state, and an activity log. **Square off** (on the algo and its card in the list) sets its entry or exit rules TRUE, asking which when both are set; with no rules being checked, it exits its open legs at market.
+4. **Start**. The panel shows live combined P&L, the peak, per-leg P&L, each rule's state, and an activity log. **Square off** (on the algo and its card in the list) sets its entry or exit rules TRUE, asking which when both are set; with no rules being checked, it exits its open legs at market. While a LIMIT / SL entry waits to fill, exit rules that exit are still checked against the legs that are open: one TRUE cancels the unfilled entry orders and exits the rest. **Stop** works in every state: it cancels the algo's unfilled orders and leaves open legs as they are. Exiting, finishing or stopping cancels the algo's resting rule orders (not those of a rule set to *then stop the algo*).
 
 **Formulas** use the function library. Some exits written as formulas:
 
@@ -130,6 +132,8 @@ The **Algos** tab is where you automate entries and exits. An algo is a set of l
 | trailing: after ₹1,000 profit, ₹300 off the peak | `AND(ALGOPEAK() >= 1000, ALGOPNL() <= ALGOPEAK() - 300)` |
 | at 15:15 | `TIME() >= "15:15"` |
 | NIFTY above 26,500 | `LTP("NIFTY") >= 26500` |
+
+A rule must come out TRUE or FALSE: `ALGOPNL() -2000` is an error (#VALUE!), not "non-zero is TRUE". Two clock times compare as times: `TIME() >= "9:20"` is TRUE from 09:20:00.
 
 `ALGOPNL()` is the algo's combined P&L: held legs count Kite's P&L column for their contracts; legs the algo opened count from their fills, plus P&L booked by its exits. `ALGOPEAK()` is the highest ALGOPNL() since entry. Both work only in an algo's rules. Before Start, **Test** shows what they would be if it started now: held legs at Kite's P&L column, new trades at 0.
 
@@ -146,7 +150,7 @@ You don't have to type instrument names. Under the formula box:
 | Signals | `CROSSUP CROSSDOWN ABOVE BELOW LATCH PREV HOLD` |
 | Positions | `POS(symbol)`, `AVGPRICE(symbol)`, `PNL([symbol])` |
 | Algo | `ALGOPNL()`, `ALGOPEAK()` |
-| Time | `TIME()` (compare as text, e.g. `TIME()>="09:20"`), `TODAY WEEKDAY MARKETOPEN` |
+| Time | `TIME()` (compared with `"H:MM"` or `"H:MM:SS"` text as a time), `TODAY WEEKDAY MARKETOPEN` |
 | Logic / math | `IF IFERROR ISERROR AND OR NOT SUM AVERAGE MIN MAX COUNT ABS ROUND MROUND FLOOR CEILING MOD SQRT LN EXP CONCAT TEXT` |
 
 Instruments can be written as `"NIFTY"`, `"SENSEX"`, `"RELIANCE"` (NSE), `"BSE:RELIANCE"`, `"NIFTY FUT"`, `"SENSEX 85000 CE"` (nearest expiry) or an exact Kite symbol such as `"NFO:NIFTY26DEC26000CE"` or `"BFO:SENSEX..."`.
@@ -163,8 +167,11 @@ Instruments can be written as `"NIFTY"`, `"SENSEX"`, `"RELIANCE"` (NSE), `"BSE:R
 
 Safety model:
 - **Start refuses** if there is nothing to do (no orders to send and no rules), if a formula has an error, if a rule's basket was deleted, or, with no entry rules, if an exit rule is already TRUE. The **Can't start yet** box says why before you press Start, and the Start confirmation marks rules that are TRUE now.
-- Before exiting, the algo re-reads your positions and skips any leg you already closed by hand, so it never reverses a position. Shorts are bought back before longs are sold.
+- Before exiting, the algo re-reads your positions and skips any leg you already closed by hand, so it never reverses a position. Each leg exits in its own product, never for more than is still held there: two legs on one contract share what is held, and an exit another algo has open on it is waited for. If positions can't be read, nothing is sent; it retries every second without using up a try. Shorts are bought back before longs are sold.
 - A failed exit order is retried up to 3 times. After that the algo stops and the log says **EXIT FAILED**: close those legs yourself.
+- An order the algo tracks that is missing from the broker's order book for 5 reads in a row (about 8 seconds) counts as failed: *order not found at broker*.
+- Stop or Square off pressed while an order is going out: that order is cancelled if unfilled, and nothing more is sent. Edit, Delete and setting rules TRUE wait until it is back.
+- `algos.json` is saved to a temp file and swapped in; the previous copy is kept as `algos.json.bak`. An unreadable `algos.json` is kept as `algos.json.corrupt-<n>` and the backup is loaded.
 - Orders take the same path as manual orders. They are paper trades by default, and real only with `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`. The Start confirmation says which mode is on.
 
 ## Exchanges

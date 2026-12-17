@@ -314,7 +314,7 @@ def _algopeak(ctx, a):
 
 
 # ---------------------------------------------------------------- time
-@fn("TIME", "TIME()", "Current IST time as \"HH:MM:SS\"; compare with text, e.g. TIME()>=\"09:20\"", "Time", (0, 0))
+@fn("TIME", "TIME()", "Current IST time as \"HH:MM:SS\"; compared with \"H:MM\" or \"H:MM:SS\" text as a time", "Time", (0, 0))
 def _time(ctx, a):
     return now_ist().strftime("%H:%M:%S")
 

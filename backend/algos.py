@@ -25,18 +25,27 @@ Safety
 - Orders go through the same path as manual orders (paper by default; live needs BROKER=kite and
   ALLOW_LIVE_ORDERS=true).
 - A leg's own order type (MARKET, LIMIT, SL, SL-M) is used for its entry order; exits are always at market.
+- Each leg has its own product: an adopted leg the product of the position it adopted, a new leg the algo's.
+  Its orders (entry, exit, a rule's order on it) go in that product.
 - Square off (one algo): cancels its unfilled orders, then exits its open legs at market (and legs a finished
-  algo left open).
-- Before exiting, open positions are re-read and each leg is only squared off up to the quantity still
-  held, so a leg you closed by hand is never reversed. Short legs are bought back before long legs are sold.
-- Start is refused if a formula has a mistake, or (with no entry rules) if a rule that exits is already TRUE.
-- Orders are sent without holding the engine lock, so a slow broker call doesn't block edits.
+  algo left open). Going to exit, done or stopped also cancels its resting rule orders.
+- Before exiting, open positions are re-read (no exit while they can't be) and each leg is only squared off up
+  to the quantity still held in its product, less what other exits on that contract already take, so a leg
+  you closed by hand is never reversed. Short legs are bought back before long legs are sold.
+- Start is refused if a formula has a mistake (a rule must be TRUE or FALSE, not a number), or (with no entry
+  rules) if a rule that exits is already TRUE.
+- Orders are sent without holding the engine lock, so a slow broker call doesn't block Stop or Square off.
+  Those bump the algo's generation: a step already sending sends nothing more. Edit / Delete wait for it.
+- An order missing from the broker's order book for 5 reads in a row counts as failed.
 """
 from __future__ import annotations
 
 import copy
 import json
 import logging
+import math
+import os
+import shutil
 import threading
 import time
 import uuid
@@ -46,7 +55,7 @@ from typing import Callable, Optional
 from . import baskets
 from .config import DATA_DIR
 from .expr.evaluator import Evaluator, ExprError, LOADING
-from .expr.formula import to_bool
+from .expr.formula import rule_bool
 from .greeks import IST
 
 log = logging.getLogger("algos")
@@ -55,8 +64,11 @@ STATE_FILE = DATA_DIR / "algos.json"
 ACTIVE = ("waiting", "entering", "running", "exiting")
 FILLED = ("COMPLETE",)
 FAILED = ("REJECTED", "CANCELLED")
+MISSING = "MISSING"  # not in the broker's order book for MISS_READS reads in a row: treated as failed
+MISS_READS = 5
 MAX_EXIT_RETRIES = 3
 MAX_RULE_TIMES = 100
+BUSY = "orders for this algo are going out right now; try again in a moment"
 # rule lists: key -> (evaluator owner prefix, label, what "then" can be besides orders / basket, join key)
 RULE_SETS = {"entry_rules": ("erule", "Entry rule", "enter", "entry_join"),
              "rules": ("rule", "Exit rule", "exit", "exit_join")}
@@ -68,8 +80,39 @@ class AlgoError(Exception):
     pass
 
 
+class _Abandon(Exception):
+    """Stop / Square off came in while this step was sending: it sends nothing more."""
+
+
 def _now() -> float:
     return time.time()
+
+
+def _whole(v, what: str) -> int:
+    """A whole number as typed: 1.9 is refused, never cut to 1."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise AlgoError(f"{what} must be a whole number")
+    if isinstance(v, bool) or not math.isfinite(f) or f != int(f):
+        raise AlgoError(f"{what} must be a whole number")
+    return int(f)
+
+
+def _price(v, what: str) -> float:
+    try:
+        f = float(v or 0)
+    except (TypeError, ValueError):
+        raise AlgoError(f"{what} must be a number")
+    if not math.isfinite(f):
+        raise AlgoError(f"{what} must be a number")
+    return f
+
+
+def _pick_row(rows: list[dict], product: str) -> dict:
+    """Of the position rows of one contract (one per product): the one in this product, else the largest."""
+    return (next((p for p in rows if str(p.get("product") or "").upper() == product), None)
+            or max(rows, key=lambda p: abs(int(p.get("qty") or 0))))
 
 
 def _rule(when: str, then: str) -> dict:
@@ -82,7 +125,7 @@ def _order_type(x: dict, what: str) -> tuple[str, float, float]:
     otype = str(x.get("order_type") or "MARKET").upper()
     if otype not in ORDER_TYPES:
         raise AlgoError(f"{what}: order type must be MARKET, LIMIT, SL or SL-M")
-    price, trig = float(x.get("price") or 0), float(x.get("trigger_price") or 0)
+    price, trig = _price(x.get("price"), f"{what}: price"), _price(x.get("trigger_price"), f"{what}: trigger price")
     if otype in ("LIMIT", "SL") and price <= 0:
         raise AlgoError(f"{what}: enter the price for a {otype} order")
     if otype in ("SL", "SL-M") and trig <= 0:
@@ -166,7 +209,10 @@ class AlgoEngine:
         self.algos: list[dict] = []
         self._orders_at = 0.0
         self._orders: dict[str, dict] = {}
+        self._misses: dict[str, int] = {}  # order id -> order book reads in a row it was missing from
         self._dirty_at = 0.0
+        self._bak = self.state_file.with_name(self.state_file.name + ".bak")
+        self._no_save = False  # a corrupt file couldn't be set aside: never write over it
         self._load()
 
     @property
@@ -174,12 +220,39 @@ class AlgoEngine:
         return self._get_data()
 
     # ---------------------------------------------------------------- persistence
-    def _load(self) -> None:
-        if self.state_file.exists():
+    def _read_state(self) -> list:
+        """algos.json, else its .bak (the copy before the last save). A corrupt file is renamed to
+        .corrupt-<n> first, so it is never overwritten."""
+        for path in (self.state_file, self._bak):
+            if not path.exists():
+                continue
             try:
-                self.algos = json.loads(self.state_file.read_text())
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, list):
+                    raise ValueError("not a list of algos")
+                if path is self._bak:
+                    log.warning("algos: loaded the backup %s", path)
+                return data
             except Exception:
-                log.exception("could not read %s", self.state_file)
+                log.exception("could not read %s", path)
+                n = 1
+                while path.with_name(f"{path.name}.corrupt-{n}").exists():
+                    n += 1
+                aside = path.with_name(f"{path.name}.corrupt-{n}")
+                try:
+                    os.replace(path, aside)
+                except OSError:
+                    try:
+                        shutil.copyfile(path, aside)
+                    except OSError:
+                        log.error("could not set %s aside; algos will not be saved, to keep it", path)
+                        self._no_save = True
+                        continue
+                log.error("algos: %s was unreadable; kept as %s", path, aside)
+        return []
+
+    def _load(self) -> None:
+        self.algos = self._read_state()
         for a in self.algos:
             a.setdefault("log", [])
             if a.get("mode") == "monitor":  # the old mode: an enter algo of held legs, entering at Start
@@ -198,9 +271,20 @@ class AlgoEngine:
                 self._log(a, "Server restarted; algo resumed", "warn", save=False)
 
     def _save(self) -> None:
+        """Never raises (a locked file must not break order tracking): written to a temp file and swapped in,
+        the previous file kept as .bak."""
+        if self._no_save:
+            return
         with self.lock:
-            out = [{k: v for k, v in a.items() if not k.startswith("_")} for a in self.algos]
-        self.state_file.write_text(json.dumps(out, indent=1))
+            try:
+                out = json.dumps([{k: v for k, v in a.items() if not k.startswith("_")} for a in self.algos], indent=1)
+                tmp = self.state_file.with_name(self.state_file.name + ".tmp")
+                tmp.write_text(out, encoding="utf-8")
+                if self.state_file.exists():
+                    os.replace(self.state_file, self._bak)
+                os.replace(tmp, self.state_file)
+            except Exception as e:
+                log.error("could not save %s: %s", self.state_file, e)
 
     def _log(self, a: dict, msg: str, level: str = "info", save: bool = True, notify: Optional[str] = None) -> None:
         """notify tags what the page should make noise about: condition (a rule was met), order (an order was
@@ -208,29 +292,41 @@ class AlgoEngine:
         entry = {"time": datetime.now(IST).strftime("%H:%M:%S"), "msg": msg, "level": level}
         a["log"] = ([entry] + a.get("log", []))[:200]
         log.info("algo %s%s: %s", "[paper] " if self.desk == "paper" else "", a.get("name"), msg)
-        self.hub.event({"type": "algo_log", "desk": self.desk, "id": a["id"], "name": a.get("name"), "entry": entry,
-                        "notify": notify or ("error" if level == "error" else None)})
+        try:
+            self.hub.event({"type": "algo_log", "desk": self.desk, "id": a["id"], "name": a.get("name"), "entry": entry,
+                            "notify": notify or ("error" if level == "error" else None)})
+        except Exception:
+            log.exception("algo log event")
         if save:
             self._save()
 
     # ---------------------------------------------------------------- building
     def _clean_legs(self, legs: list[dict], mode: str) -> list[dict]:
         store = self.data.instruments
-        out = []
+        out, seen = [], set()
         for l in legs or []:
-            inst = store.get(int(l["token"]))
+            inst = store.get(_whole(l.get("token") or 0, "leg instrument"))
             if not inst:
-                raise AlgoError(f"unknown instrument {l.get('symbol') or l['token']}")
+                raise AlgoError(f"unknown instrument {l.get('symbol') or l.get('token')}")
             if inst.kind == "IDX" and mode != "watch":
                 raise AlgoError(f"{inst.symbol} is an index and can't be traded")
+            held = bool(l.get("held"))
+            if (inst.token, held) in seen:
+                raise AlgoError(f"{inst.symbol} is a{' held' if held else ' new'} leg twice; remove one")
+            seen.add((inst.token, held))
             side = str(l.get("side", "BUY")).upper()
             if side not in ("BUY", "SELL"):
                 raise AlgoError("leg side must be BUY or SELL")
-            lots = int(l.get("lots") or 0)
+            lots = _whole(l.get("lots") or 0, f"{inst.symbol}: lots")
             if lots < 1:
                 raise AlgoError(f"{inst.symbol}: lots must be at least 1")
             units = lots * inst.lot_size
-            otype, price, trig = _order_type(l, inst.symbol) if mode == "enter" else ("MARKET", 0.0, 0.0)
+            if mode == "enter":
+                otype, price, trig = _order_type(l, inst.symbol)
+            else:  # watch sends nothing, but keeps the leg's order as typed for a switch back to enter
+                otype = str(l.get("order_type") or "MARKET").upper()
+                otype = otype if otype in ORDER_TYPES else "MARKET"
+                price, trig = _price(l.get("price"), f"{inst.symbol}: price"), _price(l.get("trigger_price"), f"{inst.symbol}: trigger price")
             out.append({
                 "token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange, "kind": inst.kind,
                 "lot_size": inst.lot_size, "multiplier": inst.multiplier, "side": side, "lots": lots,
@@ -239,8 +335,9 @@ class AlgoEngine:
                 "qty": units if side == "BUY" else -units,
                 "entry_price": None, "exit_price": None, "status": "pending",
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
-                # an existing position (picked from your positions): adopted at Start for P&L; its order is still sent as typed
-                "held": bool(l.get("held")) and mode == "enter",
+                # an existing position (picked from your positions): adopted at Start for P&L; its order is still sent
+                # as typed. Kept in watch mode too (unused there) so a switch back to enter keeps it.
+                "held": held,
             })
         return out
 
@@ -258,12 +355,12 @@ class AlgoEngine:
             basket = str(r.get("basket") or "") if then == "basket" else ""
             if then == "basket" and not baskets.get(basket):
                 raise AlgoError(f"{what}: pick the basket to execute")
-            times = int(r.get("times") or 1)
+            times = _whole(r.get("times") or 1, f"{what}: times")
             if not 1 <= times <= MAX_RULE_TIMES:
                 raise AlgoError(f"{what}: it can fire 1 to {MAX_RULE_TIMES} times")
             actions = []
             for x in (r.get("actions") or []) if then == "orders" else []:
-                inst = store.get(int(x.get("token") or 0))
+                inst = store.get(_whole(x.get("token") or 0, f"{what}: instrument"))
                 if not inst:
                     raise AlgoError(f"{what}: pick the instrument for each order")
                 if inst.kind == "IDX":
@@ -273,7 +370,7 @@ class AlgoEngine:
                     raise AlgoError(f"{what}: an order must be BUY, SELL or CLOSE")
                 qty = 0
                 if side != "CLOSE":
-                    qty = int(x.get("qty") or 0)
+                    qty = _whole(x.get("qty") or 0, f"{what}: quantity of {side} {inst.symbol}")
                     if qty <= 0:
                         raise AlgoError(f"{what}: enter the quantity for {side} {inst.symbol}")
                     if qty % inst.lot_size:
@@ -307,11 +404,23 @@ class AlgoEngine:
         product = str(body.get("product") or a.get("product") or "NRML").upper()
         if product not in ("NRML", "MIS", "CNC"):
             raise AlgoError("product must be NRML, MIS or CNC")
+        # what its orders and exits go by can't change under it
+        busy_legs = any(l["status"] in ("open", "entering", "exiting") for l in a["legs"])
+        if old and (a["state"] in ACTIVE or busy_legs):
+            if mode != a.get("mode"):
+                raise AlgoError("stop the algo and close its legs before changing its type")
+            if product != a.get("product"):
+                raise AlgoError("stop the algo and close its legs before changing its product")
         if "legs" in body and body["legs"] is not None:
             editable = a["state"] in ("draft", "done", "stopped") and not any(l["status"] == "open" for l in a["legs"])
             if old and not editable:
                 raise AlgoError("legs can't be changed while the algo holds open legs")
             a["legs"] = self._clean_legs(body["legs"], mode)
+        elif mode == "enter" and a.get("mode") == "watch":  # watch kept the legs' orders unchecked
+            for l in a["legs"]:
+                if l.get("kind") == "IDX":
+                    raise AlgoError(f"{l['symbol']} is an index and can't be traded")
+                _order_type(l, l["symbol"])
         a["mode"], a["product"] = mode, product
         for key, (prefix, _, _, join) in RULE_SETS.items():
             if join in body and body[join] is not None:
@@ -351,20 +460,33 @@ class AlgoEngine:
     def update(self, algo_id: str, body: dict) -> dict:
         with self.lock:
             old = self.get(algo_id)
+            if old.get("_busy"):
+                raise AlgoError(BUSY)
             if old["state"] in ("entering", "exiting"):
                 raise AlgoError("wait for the pending orders to finish before editing")
             new = self._clean(body, old)
-            self.algos[self.algos.index(old)] = new
-            self._log(new, "Settings updated")
-            return self.view(new)
+            # the same dict, edited: nothing holding it (the engine's step) is left with a stale copy
+            old.clear()
+            old.update(new)
+            self._halt(old)
+            self._log(old, "Settings updated")
+            return self.view(old)
 
     def delete(self, algo_id: str) -> None:
         with self.lock:
             a = self.get(algo_id)
+            if a.get("_busy"):
+                raise AlgoError(BUSY)
             if a["state"] in ACTIVE:
                 raise AlgoError("stop the algo before deleting it")
+            self._halt(a)
             self.algos.remove(a)
             self._save()
+
+    @staticmethod
+    def _halt(a: dict) -> None:
+        """A new generation: a step that was already sending for this algo sends nothing more (see _send)."""
+        a["_gen"] = a.get("_gen", 0) + 1
 
     def test(self, algo_id: Optional[str], expr: str, mode: Optional[str] = None, legs: Optional[list] = None) -> dict:
         """The Test button: a formula's value now. In an algo's rule, ALGOPNL() / ALGOPEAK() are the algo's own
@@ -377,7 +499,13 @@ class AlgoEngine:
             elif a or legs is not None:
                 pnl = self._preview_pnl(legs if legs is not None else a["legs"], mode or (a["mode"] if a else "enter"))
                 self.ev.algo_vars[key] = {"pnl": pnl, "peak": pnl}
-            return self.ev.test(expr, f"{key}:test")
+            res = self.ev.test(expr, f"{key}:test")
+            if res["ok"]:  # every formula here is a rule: TRUE or FALSE, as the engine reads it
+                try:
+                    res["value"] = rule_bool(res["value"])
+                except ExprError as e:
+                    res = {"ok": False, "error": e.code, "message": e.message}
+            return res
 
     def _preview_pnl(self, legs: list, mode: str) -> Optional[float]:
         """ALGOPNL() if the algo started now: held legs count the broker's P&L column for their contracts (as
@@ -396,6 +524,8 @@ class AlgoEngine:
     def start(self, algo_id: str) -> dict:
         with self.lock:
             a = self.get(algo_id)
+            if a.get("_busy"):
+                raise AlgoError(BUSY)
             saved = copy.deepcopy({k: a.get(k) for k in ("legs", "pnl", "peak", "realised", "state", "orders")})
             try:
                 return self._start(a)
@@ -422,7 +552,7 @@ class AlgoEngine:
                 if r["then"] == "basket" and not baskets.get(r["basket"]):
                     raise AlgoError(f"{label.lower()} {n + 1}: its basket was deleted; pick another")
                 try:
-                    self.ev.evaluate(r["when"], f"{a['id']}:check")
+                    rule_bool(self.ev.evaluate(r["when"], f"{a['id']}:check"))
                 except ExprError as e:
                     if e.code != LOADING:
                         raise AlgoError(f"{label.lower()} {n + 1}: {e.code} {e.message}")
@@ -450,7 +580,8 @@ class AlgoEngine:
                 l["qty"] = (1 if l["side"] == "BUY" else -1) * l["lots"] * l["lot_size"]
                 l.update(status="pending", entry_price=None, exit_price=None, entry_order=None,
                          exit_order=None, exit_tries=0, note="", adjust=0, adjust_order=None,
-                         adjusting=False, adjusted=False, adjust_failed=False, booked=0.0, adopted=False)
+                         adjusting=False, adjusted=False, adjust_failed=False, booked=0.0, adopted=False,
+                         product=a["product"], unsent=False, exit_wait=False)
                 l.pop("exit_qty", None)
             a.update(state="waiting", pnl=0.0, peak=None, realised=0.0, exit_reason=None)
             if held:
@@ -483,15 +614,36 @@ class AlgoEngine:
                 raise AlgoError(f"an exit rule is already TRUE: {r['when']}")
 
     def stop(self, algo_id: str) -> dict:
+        """Works in every active state, even mid-send: its unfilled orders are cancelled (entry, rule and, while
+        exiting, exit orders), nothing more is sent, and open legs are left as they are."""
         with self.lock:
             a = self.get(algo_id)
-            if a["state"] in ("entering", "exiting"):
-                raise AlgoError("orders are in flight; wait a moment")
-            if a["state"] not in ("waiting", "running"):
+            if a["state"] not in ACTIVE:
                 raise AlgoError("not running")
-            a["state"] = "stopped"
-            self._log(a, "Stopped. Open legs are left as they are")
+            self._halt(a)
+            self._set_stopped(a, "Stopped. Open legs are left as they are", exits=True)
             return self.view(a)
+
+    def _set_stopped(self, a: dict, msg: str, level: str = "info", exits: bool = False) -> None:
+        self._cancel_pending(a, exits=exits)
+        self._mark_unsent(a, "not sent: the algo stopped")
+        a["state"] = "stopped"
+        a.pop("_exit_pending", None)
+        if any(l["status"] in ("entering", "exiting") for l in a["legs"]):
+            self._orders_at = 0  # one last read: fills that beat the cancels show as open legs
+            self._track(a)
+        self._log(a, msg, level)
+
+    def _mark_unsent(self, a: dict, why: str) -> None:
+        """Once entry began, legs whose order was never sent say so (a fresh Start sends them again)."""
+        if not any(l.get("entry_order") or l.get("adjust_order") or l.get("unsent") for l in a["legs"]):
+            return
+        for l in a["legs"]:
+            if l["status"] == "pending":
+                l.update(status="unsent", note=why)
+            elif l["status"] == "open" and l.get("adjust") and not (l.get("adjust_order") or l.get("adjusted")
+                                                                   or l.get("adjust_failed")):
+                l.update(unsent=True, note=why)
 
     @staticmethod
     def force_options(a: dict) -> list[str]:
@@ -512,11 +664,17 @@ class AlgoEngine:
             if not opts:
                 self._square_off(a, "square off", include_left=True)
             else:
+                if a.get("_busy"):  # the rules would act twice: once in that step, once here
+                    raise AlgoError(BUSY)
                 if which is None and len(opts) == 1:
                     which = opts[0]
                 if which not in opts:
                     raise AlgoError("choose which rules to set TRUE: " + " or ".join(opts))
-                self._force(a, which)
+                a["_stale"] = False
+                try:
+                    self._force(a, which)
+                except _Abandon:
+                    self._abandoned(a)
             return self.view(a)
 
     def _force(self, a: dict, which: str) -> None:
@@ -525,8 +683,7 @@ class AlgoEngine:
             self._log(a, "Square off: entry rules set TRUE", "warn")
             res = self._fire(a, "entry_rules", [True] * len(a["entry_rules"]), force=True)
             if res and res.startswith("stop: "):
-                a["state"] = "stopped"
-                self._log(a, f"{res[6:]}. Open legs are left as they are")
+                self._set_stopped(a, f"{res[6:]}. Open legs are left as they are")
                 return
             self._log(a, "Entry: square off" + ("; placing the legs' orders" if a["legs"] else ""))
             a["state"] = "entering"
@@ -539,14 +696,12 @@ class AlgoEngine:
             a.update(state="running", pnl=pnl, peak=pnl)
         res = self._fire(a, "rules", [True] * len(a["rules"]), force=True)
         if res and res.startswith("stop: "):
-            a["state"] = "stopped"
-            self._log(a, f"{res[6:]}. Open legs are left as they are")
+            self._set_stopped(a, f"{res[6:]}. Open legs are left as they are")
         elif res and res.startswith("exit: "):
-            a["exit_reason"] = res[6:]
             if any(l["status"] == "open" for l in a["legs"]):
-                a.update(state="exiting", _exit_pending=True)
-                self._log(a, f"Exit: {res[6:]}", "warn")
+                self._go_exiting(a, res[6:], f"Exit: {res[6:]}")
             else:
+                a["exit_reason"] = res[6:]
                 self._finish(a, res[6:])
 
     def _square_off(self, a: dict, why: str, include_left: bool = False) -> None:
@@ -556,52 +711,77 @@ class AlgoEngine:
         left = [l for l in a["legs"] if l["status"] == "left"] if include_left and a["mode"] == "enter" else []
         if not entering and not left and not any(l["status"] == "open" for l in a["legs"]):
             raise AlgoError("no open legs to square off")
-        n = self._cancel_pending(a)
-        a["exit_reason"] = why
-        if entering:  # the step loop exits what filled once the cancels land (see "entering")
-            a["_square_off"] = True
-            self._log(a, f"Square off requested: {n} unfilled order(s) cancelled; exiting whatever filled", "warn")
-            return
         for l in left:
             l.update(status="open", note="")
-        a["state"] = "exiting"
-        a["_exit_pending"] = True
-        self._log(a, "Square off requested" + (f"; {n} unfilled order(s) cancelled" if n else ""), "warn")
+        self._halt(a)  # a step sending entry or rule orders right now sends nothing more
+        # while entering: the unfilled entry orders are cancelled; whatever filled (now or before the cancel
+        # lands) is exited by the exiting step
+        self._go_exiting(a, why, "Square off requested" + ("; exiting whatever filled" if entering else ""))
 
-    def _cancel_pending(self, a: dict) -> int:
-        """Cancel this algo's orders that haven't filled: entry orders and rule orders. Returns how many."""
-        ids = [l.get("adjust_order") if l.get("adjusting") else l.get("entry_order")
-               for l in a["legs"] if l["status"] == "entering"]
-        rule = [o for o in a.get("orders") or [] if o["status"] == "sent"]
-        n = 0
-        for oid in [*ids, *(o["id"] for o in rule)]:
-            if not oid:
-                continue
+    def _go_exiting(self, a: dict, why: str, msg: str, notify: Optional[str] = None) -> None:
+        """Exit every open leg at market (next step). Its unfilled entry and rule orders are cancelled first."""
+        self._cancel_pending(a)
+        self._mark_unsent(a, "not sent: the algo exited")
+        a.update(state="exiting", _exit_pending=True, exit_reason=why)
+        self._log(a, msg, "warn", notify=notify)
+
+    def _cancel_pending(self, a: dict, exits: bool = False) -> int:
+        """Cancel this algo's orders that haven't filled: entry orders, rule orders (not those of a rule that
+        stopped the algo: they are its last word) and, with exits, exit orders. Logs them; returns how many."""
+        todo = []
+        for l in a["legs"]:
+            if l["status"] == "entering":
+                adj = l.get("adjusting")
+                todo.append((l.get("adjust_order") if adj else l.get("entry_order"),
+                             f"{'order on held' if adj else 'entry'} {l['symbol']}", None))
+            elif exits and l["status"] == "exiting":
+                todo.append((l.get("exit_order"), f"exit {l['symbol']}", None))
+        for o in a.get("orders") or []:
+            if o["status"] == "sent" and not o.get("keep"):
+                todo.append((o["id"], f"{o['side']} {o['qty']} {o['symbol']} ({o['rule']})", o))
+        done, names = a.setdefault("_cancelled", set()), []
+        for oid, what, o in todo:
+            known = self._orders.get(str(oid))
+            if not oid or str(oid) in done or (known and str(known.get("status", "")).upper() in FILLED + FAILED):
+                continue  # already final at the last read: nothing to cancel (a fill is tracked as usual)
             try:
                 self._get_broker().cancel_order(str(oid))
-                n += 1
-                for o in rule:
-                    if o["id"] == oid:
-                        o["status"] = "cancelled"
+                done.add(str(oid))
+                names.append(f"{what} · order {oid}")
+                if o is not None:
+                    o["status"] = "cancelled"
             except Exception as e:  # filled meanwhile (or the broker refused): the fill is tracked as usual
-                self._log(a, f"Could not cancel order {oid}: {getattr(e, 'detail', None) or e}", "warn")
+                self._log(a, f"Could not cancel order {oid} ({what}): {getattr(e, 'detail', None) or e}", "warn", save=False)
+        if names:
+            self._log(a, f"Cancelled {len(names)} unfilled order(s): {'; '.join(names)}", "warn", save=False)
         self._orders_at = 0
-        return n
+        return len(names)
 
     # ---------------------------------------------------------------- positions and P&L
     def _adopt_positions(self, a: dict, legs: list[dict]) -> None:
         """Held legs: whatever you hold is adopted (its P&L counts), and the leg's side and quantity are sent at
         entry exactly as typed (adjust, signed units). Not held at all -> ordered like a new trade."""
-        pos = self.ev.positions(max_age=0)
+        try:  # never adopt from a stale list
+            pos = self.ev.positions(max_age=0, strict=True)
+        except Exception as e:
+            raise AlgoError(f"could not read your positions, so held legs can't be adopted: {getattr(e, 'detail', None) or e}")
         for l in legs:
-            p = next((p for p in pos if (p.get("token") and int(p["token"]) == l["token"]) or p.get("symbol") == l["symbol"]), None)
-            held = int(p["qty"]) if p else 0
+            rows = [p for p in pos if int(p.get("qty") or 0)
+                    and ((p.get("token") and int(p["token"]) == l["token"]) or p.get("symbol") == l["symbol"])]
             want = l["qty"]
-            if held == 0:
+            if not rows:
                 l["note"] = "not held at Start: ordered at entry like a new trade"
-                continue  # stays pending
-            # adopted: its P&L is the broker's P&L column for the contract (_broker_pnl), live
-            l.update(qty=held, entry_price=float(p["avg_price"]), status="open", adjust=want, adopted=True)
+                continue  # stays pending, in the algo's product
+            # held in several products (MIS and NRML): the algo's product, else the largest
+            p = _pick_row(rows, a["product"])
+            prod = str(p.get("product") or a["product"]).upper()
+            if len(rows) > 1:
+                self._log(a, f"{l['symbol']} is held in " + ", ".join(f"{r.get('product')} {int(r['qty']):+d}" for r in rows)
+                          + f"; adopted the {prod} position", "warn", save=False)
+            # adopted: its P&L is the broker's P&L column for the contract (_broker_pnl), live; its orders and
+            # exit go in the product it is held in
+            l.update(qty=int(p["qty"]), entry_price=float(p["avg_price"]), status="open", adjust=want, adopted=True,
+                     product=prod)
         a["realised"] = 0.0
         a["pnl"] = self._pnl(a)
         a["peak"] = None
@@ -678,10 +858,11 @@ class AlgoEngine:
 
     # ---------------------------------------------------------------- rules
     def _rule_value(self, a: dict, key: str, n: int, r: dict, dry: bool = False) -> Optional[bool]:
-        """A rule's own condition now: True / False, or None while it can't be worked out (reason in r['error'])."""
+        """A rule's own condition now: True / False, or None while it can't be worked out (reason in r['error']).
+        A result that isn't TRUE / FALSE (a number) is an error, never "non-zero is TRUE"."""
         prefix, label, _, _ = RULE_SETS[key]
         try:
-            v = to_bool(self.ev.evaluate(r["when"], f"{a['id']}:{'check' if dry else ''}{prefix}{n}"))
+            v = rule_bool(self.ev.evaluate(r["when"], f"{a['id']}:{'check' if dry else ''}{prefix}{n}"))
             r.update(now=v, error=None)
             return v
         except ExprError as e:
@@ -700,6 +881,17 @@ class AlgoEngine:
             v = None if any(x is None for x in vals) else all(vals)
             vals = [v] * len(vals)
         return vals
+
+    def _exit_hit(self, a: dict) -> Optional[str]:
+        """While entering: why a rule that exits is TRUE now, else None (order / basket rules wait for entry)."""
+        if not any(r["then"] == "exit" for r in a["rules"]):
+            return None
+        vals = self._rule_values(a, "rules")
+        every = a.get("exit_join") == "and" and len(a["rules"]) > 1
+        for n, (r, v) in enumerate(zip(a["rules"], vals)):
+            if v and r["then"] == "exit":
+                return f"all {len(vals)} exit rules are TRUE" if every else f"Exit rule {n + 1} is TRUE: {r['when']}"
+        return None
 
     def _fire(self, a: dict, key: str, vals: list[Optional[bool]], force: bool = False) -> Optional[str]:
         """Act on the rules that are TRUE: send their orders / baskets (armed ones, up to N times). Returns
@@ -736,27 +928,66 @@ class AlgoEngine:
                 continue
             self._log(a, f"{label} set TRUE by square off{times}" if force else f"{label} is TRUE: {r['when']}{times}",
                       "warn", notify="condition")
-            pos = None
-            actions = r["actions"] if r["then"] == "orders" else self._basket_actions(a, r, label)
-            for x in actions:
-                side, qty = x["side"], x["qty"]
-                if side == "CLOSE":
-                    if pos is None:
-                        pos = self.ev.positions(max_age=0)
-                    held = sum(int(p.get("qty") or 0) for p in pos if p.get("token") and int(p["token"]) == x["token"])
-                    if not held:
-                        self._log(a, f"{label}: no open position in {x['symbol']} to close; skipped", "warn")
-                        continue
-                    side, qty = ("SELL" if held > 0 else "BUY"), abs(held)
-                oid = self._send(a, x, side, qty, label)
-                if oid:
-                    # an order on one of the algo's open legs changes that leg when it fills
-                    leg = next((k for k, l in enumerate(a["legs"]) if l["token"] == x["token"] and l["status"] == "open"), None)
-                    a["orders"] = (a.get("orders") or [])[-199:] + [{"id": oid, "rule": label, "side": side, "qty": qty,
-                                                                     "symbol": x["symbol"], "leg": leg, "status": "sent"}]
+            self._send_rule(a, r, label)
+            self._check(a)
             if r.get("stop"):
                 return f"stop: {label} stops the algo"
         return hit
+
+    def _send_rule(self, a: dict, r: dict, label: str) -> None:
+        """A TRUE rule's orders or basket, buys first. A basket with an item no longer listed sends nothing; a BUY
+        that can't be placed holds back the rule's SELLs (the hedge first, or no short at all).
+        Product: a basket's item its own; an order on one of the legs that leg's; any other order the algo's."""
+        actions = r["actions"] if r["then"] == "orders" else self._basket_actions(a, r, label)
+        if not actions:
+            return
+        todo, pos = [], None
+        for x in actions:
+            leg = self._leg_for(a, x["token"])
+            prod = (self._prod(a, leg) if leg is not None and r["then"] == "orders"
+                    else str(x.get("product") or a["product"]).upper())
+            side, qty = x["side"], x["qty"]
+            if side == "CLOSE":  # whatever is held of it now (in that product)
+                if pos is None:
+                    try:
+                        pos = self.ev.positions(max_age=0, strict=True)
+                    except Exception as e:
+                        self._log(a, f"{label}: could not read positions ({getattr(e, 'detail', None) or e}); "
+                                     "none of its orders sent", "error")
+                        return
+                rows = [p for p in pos if p.get("token") and int(p["token"]) == x["token"] and int(p.get("qty") or 0)]
+                if leg is None and rows:  # not a leg: the row in the algo's product, else the largest
+                    prod = str(_pick_row(rows, a["product"]).get("product") or prod).upper()
+                held = sum(int(p["qty"]) for p in rows if str(p.get("product") or prod).upper() == prod)
+                if not held:
+                    self._log(a, f"{label}: no open {prod} position in {x['symbol']} to close; skipped", "warn")
+                    continue
+                side, qty = ("SELL" if held > 0 else "BUY"), abs(held)
+            # it updates the leg when it fills only if it is in the leg's product (else it isn't that position)
+            link = leg if leg is not None and leg["status"] == "open" and self._prod(a, leg) == prod else None
+            todo.append(({**x, "product": prod}, side, qty, link))
+        failed = None
+        for x, side, qty, link in sorted(todo, key=lambda t: t[1] != "BUY"):
+            if side == "SELL" and failed:
+                self._log(a, f"{label}: SELL {qty} {x['symbol']} not sent: BUY {failed} could not be placed", "error")
+                continue
+            oid = self._send(a, x, side, qty, label)
+            if oid:
+                k = next((k for k, l in enumerate(a["legs"]) if l is link), None)
+                a["orders"] = (a.get("orders") or [])[-199:] + [{
+                    "id": oid, "rule": label, "side": side, "qty": qty, "symbol": x["symbol"], "product": x["product"],
+                    "leg": k, "status": "sent", "keep": bool(r.get("stop"))}]  # a stopping rule's orders aren't cancelled
+            elif side == "BUY":
+                failed = x["symbol"]
+
+    def _leg_for(self, a: dict, token: int) -> Optional[dict]:
+        """The algo's leg on this contract: an open one first."""
+        legs = [l for l in a["legs"] if l["token"] == token]
+        return next((l for l in legs if l["status"] == "open"), legs[0] if legs else None)
+
+    @staticmethod
+    def _prod(a: dict, l: dict) -> str:
+        return str(l.get("product") or a["product"]).upper()
 
     def _would_send(self, r: dict) -> str:
         """What a rule's orders / basket are, in words, for a watch-only alert."""
@@ -779,18 +1010,20 @@ class AlgoEngine:
         return any(o["status"] == "sent" for o in a.get("orders") or [])
 
     def _basket_actions(self, a: dict, r: dict, label: str) -> list[dict]:
-        """The orders of a rule's basket as it is now (buys first), as rule actions with their own order details."""
+        """The orders of a rule's basket as it is now (buys first), as rule actions with their own order details.
+        All or nothing: if any of its instruments is no longer listed, none is sent."""
         b = baskets.get(r.get("basket") or "")
         if not b:
             self._log(a, f"{label}: its basket was deleted; nothing sent", "error")
+            return []
+        gone = [it["key"] for it in b["items"] if not self.data.instruments.by_key.get(it["key"])]
+        if gone:
+            self._log(a, f"{label}: basket {b['name']} not sent: {', '.join(gone)} not listed any more", "error")
             return []
         self._log(a, f"{label}: executing basket {b['name']} ({len(b['items'])} order(s))")
         out = []
         for it in sorted(b["items"], key=lambda x: x["side"] != "BUY"):
             inst = self.data.instruments.by_key.get(it["key"])
-            if not inst:
-                self._log(a, f"{label}: {it['key']} is not listed any more; skipped", "error")
-                continue
             out.append({"token": inst.token, "symbol": inst.symbol, "exchange": inst.exchange, "lot_size": inst.lot_size,
                         "side": it["side"], "qty": it["qty"], "order_type": it["order_type"], "price": it["price"],
                         "trigger_price": it["trigger_price"], "product": it["product"]})
@@ -803,8 +1036,7 @@ class AlgoEngine:
         for o in a["orders"]:
             if o["status"] != "sent":
                 continue
-            b = self._orders.get(str(o["id"]))
-            st = str(b.get("status", "")).upper() if b else ""
+            st, b = self._order(o["id"])
             if st in FILLED:
                 o.update(status="filled", price=float(b.get("avg_price") or 0))
                 l = a["legs"][o["leg"]] if o.get("leg") is not None and o["leg"] < len(a["legs"]) else None
@@ -812,22 +1044,55 @@ class AlgoEngine:
                     self._apply_delta(a, l, o["price"], o["qty"] if o["side"] == "BUY" else -o["qty"])
                 else:
                     self._log(a, f"Filled: {o['side']} {o['qty']} {o['symbol']} @ {o['price']:.2f} ({o['rule']})", notify="fill")
-            elif st in FAILED:
+            elif st in FAILED or st == MISSING:
                 o["status"] = st.lower()
                 self._log(a, f"Order {st} for {o['side']} {o['qty']} {o['symbol']} ({o['rule']}): {b.get('message', '')}", "error")
 
     # ---------------------------------------------------------------- orders
-    def _refresh_orders(self) -> None:
-        if _now() - self._orders_at < 1.5:
+    def _refresh_orders(self, force: bool = False) -> None:
+        if not force and _now() - self._orders_at < 1.5:
             return
         try:
-            self._orders = {str(o["id"]): o for o in self._get_broker().orders()}
+            book = {str(o["id"]): o for o in self._get_broker().orders()}
         except Exception as e:
             log.warning("order refresh: %s", e)
+        else:
+            self._orders = book
+            for oid in list(self._misses):  # a read that worked: found, or missing once more
+                if oid in book or self._misses[oid] > 100:
+                    del self._misses[oid]
+                else:
+                    self._misses[oid] += 1
         self._orders_at = _now()
 
+    def _order(self, oid) -> tuple[str, dict]:
+        """An order's status (upper case) and row in the last order book read. MISSING once it was absent from
+        MISS_READS reads in a row (an id from another day, or lost): the caller treats it as failed."""
+        oid = str(oid)
+        o = self._orders.get(oid)
+        if o:
+            self._misses.pop(oid, None)
+            return str(o.get("status", "")).upper(), o
+        if self._misses.setdefault(oid, 1) >= MISS_READS:
+            del self._misses[oid]
+            return MISSING, {"message": "order not found at broker"}
+        return "", {}
+
+    def _open_at_broker(self, oid) -> bool:
+        """Whether an order may still fill, from the last read (no side effects): unknown counts as open."""
+        o = self._orders.get(str(oid))
+        if o:
+            st = str(o.get("status", "")).upper()
+            return st not in FILLED and st not in FAILED
+        return self._misses.get(str(oid), 0) < MISS_READS
+
     def _send(self, a: dict, l: dict, side: str, qty: int, what: str) -> Optional[str]:
-        msg = ""
+        """One order, placed without holding the engine lock. If Stop / Square off came in meanwhile (a new
+        generation), the order that was in flight is still returned for the caller to record, and the algo is
+        marked stale: the next _send or _check raises _Abandon, so nothing more goes out."""
+        self._check(a)
+        gen, msg = a.get("_gen", 0), ""
+        a["_busy"] = True  # Edit / Delete / Start / rule Square off are refused until it is back
         self.lock.release()  # don't block the API while the broker call is in flight
         try:
             # a leg's entry and a basket's order keep their own type and price; everything else is a market order
@@ -838,29 +1103,69 @@ class AlgoEngine:
             oid = None
         finally:
             self.lock.acquire()
+            a["_busy"] = False
+        if a.get("_gen", 0) != gen:
+            a["_stale"] = True
         if oid:
-            self._log(a, f"{what}: {side} {qty} {l['symbol']}{_type_text(l)} · order {oid}", notify="order")
+            self._log(a, f"{what}: {side} {qty} {l['symbol']}{_type_text(l)} · {l.get('product') or a['product']} · order {oid}",
+                      notify="order")
         else:
             self._log(a, f"{what} FAILED for {l['symbol']}: {msg}", "error")
         return oid
 
+    @staticmethod
+    def _check(a: dict) -> None:
+        if a.get("_stale"):
+            raise _Abandon()
+
+    def _abandoned(self, a: dict) -> None:
+        """Stop or Square off came in while this algo's step was sending: what went out meanwhile is cancelled
+        if unfilled (as Stop / Square off did for the rest), and nothing more was sent."""
+        a["_stale"] = False
+        self._cancel_pending(a, exits=a["state"] == "stopped")
+        self._mark_unsent(a, "not sent: stopped or squared off meanwhile")
+        if a["state"] == "stopped" and any(l["status"] in ("entering", "exiting") for l in a["legs"]):
+            self._orders_at = 0  # stopped: no step tracks it any more, so one last read
+            self._track(a)
+        self._log(a, f"{'Stop' if a['state'] == 'stopped' else 'Square off'} came in while orders were going out: "
+                     "nothing more was sent", "warn")
+
     def _do_entry(self, a: dict) -> None:
-        # buys first, so hedges are in place before short legs; held positions are already in place
+        # buys first, so hedges are in place before short legs; held positions are already in place.
+        # A BUY that can't be placed holds back every SELL: no short goes out without its hedge.
         todo = [x for x in a["legs"] if x["status"] == "pending" or (x["status"] == "open" and x.get("adjust"))]
         side_of = lambda x: ("BUY" if x["adjust"] > 0 else "SELL") if x["status"] == "open" else x["side"]
+        failed, unsent = None, []
         for l in sorted(todo, key=lambda x: side_of(x) != "BUY"):
+            side = side_of(l)
+            if side == "SELL" and failed:
+                unsent.append(l)
+                continue
             if l["status"] == "open":  # held position: the order as typed
-                oid = self._send(a, l, side_of(l), abs(l["adjust"]), "Order on held position")
+                oid = self._send(a, l, side, abs(l["adjust"]), "Order on held position")
                 if oid:
                     l.update(adjust_order=oid, adjusting=True, status="entering")
                 else:
                     l.update(adjust_failed=True, note="order on held position failed")
-                continue
-            oid = self._send(a, l, l["side"], abs(l["qty"]), "Entry")
-            if oid:
-                l.update(entry_order=oid, status="entering")
             else:
-                l.update(status="error", note="entry order failed")
+                oid = self._send(a, l, l["side"], abs(l["qty"]), "Entry")
+                if oid:
+                    l.update(entry_order=oid, status="entering")
+                else:
+                    l.update(status="error", note="entry order failed")
+            if not oid and side == "BUY":
+                failed = l["symbol"]
+        self._check(a)
+        if unsent:
+            why = f"not sent: BUY {failed} could not be placed"
+            for l in unsent:
+                if l["status"] == "pending":
+                    l.update(status="unsent", note=why)
+                else:  # a held leg: still adopted, its order not sent
+                    l.update(unsent=True, note=why)
+            self._set_stopped(a, f"BUY {failed} could not be placed, so the SELL leg(s) were not sent: "
+                                 f"{', '.join(l['symbol'] for l in unsent)}. Algo stopped; legs that filled are left as they are.",
+                              "error")
 
     def _apply_delta(self, a: dict, l: dict, fill: float, d: int) -> None:
         """An order of d units (signed) filled on an open leg: work out the new position, its price, and any P&L booked."""
@@ -882,14 +1187,37 @@ class AlgoEngine:
         self._log(a, f"Order filled: {'BUY' if d > 0 else 'SELL'} {abs(d)} {l['symbol']} @ {fill:.2f}. "
                      f"Position now {q1:+d}" + (f" @ {p1:.2f}" if q1 else " (closed)"), notify="fill")
 
-    def _do_exit(self, a: dict, legs: list[dict], why: Optional[str] = None) -> None:
+    def _do_exit(self, a: dict, legs: list[dict], why: Optional[str] = None) -> bool:
+        """Exit these legs at market, each in its own product, never more than is still held there. False
+        (nothing sent, no try used) while positions can't be read: the exiting step calls again."""
         if a.get("mode") == "watch":
             self._watch_close(a, legs, why or a.get("exit_reason"))
-            return
-        held = {}
-        for p in self.ev.positions(max_age=0):
+            return True
+        try:  # a stale list could say "already flat" and send nothing
+            pos = self.ev.positions(max_age=0, strict=True)
+        except Exception as e:
+            if not a.get("_pos_failed"):
+                self._log(a, f"Could not read positions ({getattr(e, 'detail', None) or e}); exit not sent yet, "
+                             "retrying every step", "warn")
+            a["_pos_failed"] = True
+            return False
+        if a.pop("_pos_failed", False):
+            self._log(a, "Positions read again; exiting")
+        self._refresh_orders(force=True)
+        held: dict[tuple, int] = {}
+        for p in pos:
             if p.get("token"):
-                held[int(p["token"])] = held.get(int(p["token"]), 0) + int(p.get("qty") or 0)
+                k = (int(p["token"]), str(p.get("product") or "").upper())
+                held[k] = held.get(k, 0) + int(p.get("qty") or 0)
+        # exits still open at the broker on the same contracts (other algos', or this one's earlier tries): what
+        # they take is not out of the positions yet
+        others: dict[tuple, int] = {}
+        for b in self.algos:
+            for x in b["legs"]:
+                if (x["status"] == "exiting" and x.get("exit_order") and not any(x is l for l in legs)
+                        and self._open_at_broker(x["exit_order"])):
+                    k = (x["token"], self._prod(b, x))
+                    others[k] = others.get(k, 0) + x.get("exit_qty", x["qty"])
         # what ALGOPNL() stood at, leg by leg, so the fills can be checked against it
         parts = [f"{l['symbol']} {l['qty']:+d} @ {l['entry_price']:.2f}, LTP {self._ltp(l['token']) or 0:.2f}"
                  for l in legs if l["entry_price"] is not None]
@@ -897,23 +1225,37 @@ class AlgoEngine:
                      + (f"; {'; '.join(parts)}" if parts else "") + ")")
         # buy back shorts before selling longs
         for l in sorted(legs, key=lambda x: x["qty"] > 0):
-            h = held.get(l["token"], 0)
+            k = (l["token"], self._prod(a, l))
+            h, pend = held.get(k, 0), others.get(k, 0)
             if h == 0 or (h > 0) != (l["qty"] > 0):
                 ltp = self._ltp(l["token"])
-                l.update(status="closed", exit_price=ltp, note="already flat at the broker; nothing sent")
+                l.update(status="closed", exit_price=ltp, exit_wait=False, note=f"already flat in {k[1]} at the broker; nothing sent")
                 if ltp is not None and l["entry_price"] is not None:
                     self._book(a, l, (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1))
-                self._log(a, f"{l['symbol']} is already flat at the broker; skipped", "warn")
+                self._log(a, f"{l['symbol']} is already flat in {k[1]} at the broker; skipped", "warn")
                 continue
-            qty = min(abs(l["qty"]), abs(h))
+            want, free = abs(l["qty"]), h - pend  # free: what is left once the other exits fill
+            if pend and ((free > 0) != (l["qty"] > 0) or abs(free) < want):
+                # can't tell yet how much is ours to close: wait for those exits (no try used)
+                if not l.get("exit_wait"):
+                    self._log(a, f"{l['symbol']}: another exit on this {k[1]} position is still open; "
+                                 "exiting once it is done", "warn")
+                l.update(exit_wait=True, note="waiting for another exit on this contract")
+                continue
+            qty = min(want, abs(h))
             side = "SELL" if l["qty"] > 0 else "BUY"
-            mkt = {**l, "order_type": "MARKET", "price": 0, "trigger_price": 0}  # exits are always at market
+            l["exit_wait"] = False
+            mkt = {**l, "order_type": "MARKET", "price": 0, "trigger_price": 0, "product": k[1]}  # exits are always at market
             oid = self._send(a, mkt, side, qty, "Exit")
             l["exit_tries"] += 1
             if oid:
-                l.update(exit_order=oid, status="exiting", exit_qty=qty if l["qty"] > 0 else -qty)
+                signed = qty if l["qty"] > 0 else -qty
+                l.update(exit_order=oid, status="exiting", exit_qty=signed)
+                held[k] = h - signed  # the next leg on this contract only sees what is left
             else:
                 l["note"] = "exit order failed"
+        self._check(a)
+        return True
 
     def _watch_close(self, a: dict, legs: list[dict], why: Optional[str]) -> None:
         """Watch mode: no orders. Alert, and mark the legs closed at their last price."""
@@ -928,31 +1270,31 @@ class AlgoEngine:
                      + (f" You would now: {', '.join(names)}" if names else ""), "alert", notify="condition")
 
     def _track(self, a: dict) -> None:
-        """Move legs along as their orders fill or fail."""
+        """Move legs along as their orders fill or fail (or go missing from the order book)."""
         self._refresh_orders()
+        # cancelled by Stop / Square off: expected, so not an error
+        lvl = lambda st: "warn" if st == "CANCELLED" and a["state"] in ("exiting", "stopped") else "error"
+        why = lambda st, o: "order not found at broker" if st == MISSING else f"{st.lower()}: {o.get('message', '')}"
         for l in a["legs"]:
             if l["status"] == "entering" and l.get("adjusting"):
-                o = self._orders.get(str(l["adjust_order"]))
-                st = str(o.get("status", "")).upper() if o else ""
+                st, o = self._order(l["adjust_order"])
                 if st in FILLED:
                     l.update(adjusting=False, adjusted=True)
                     self._apply_delta(a, l, float(o.get("avg_price") or self._ltp(l["token"]) or 0), l["adjust"])
-                elif st in FAILED:
-                    l.update(status="open", adjusting=False, adjust_failed=True, note=f"order {st.lower()}: {o.get('message', '')}")
-                    self._log(a, f"Order on held position {st} for {l['symbol']}: {o.get('message', '')}", "error")
+                elif st in FAILED or st == MISSING:
+                    l.update(status="open", adjusting=False, adjust_failed=True, note=f"order {why(st, o)}")
+                    self._log(a, f"Order on held position {st} for {l['symbol']}: {o.get('message', '')}", lvl(st))
             elif l["status"] == "entering":
-                o = self._orders.get(str(l["entry_order"]))
-                st = str(o.get("status", "")).upper() if o else ""
+                st, o = self._order(l["entry_order"])
                 if st in FILLED:
                     l["entry_price"] = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l["status"] = "open"
                     self._log(a, f"Entry filled: {l['symbol']} @ {l['entry_price']:.2f}", notify="fill")
-                elif st in FAILED:
-                    l.update(status="error", note=f"entry {st.lower()}: {o.get('message', '')}")
-                    self._log(a, f"Entry {st} for {l['symbol']}: {o.get('message', '')}", "error")
+                elif st in FAILED or st == MISSING:
+                    l.update(status="error", note=f"entry {why(st, o)}")
+                    self._log(a, f"Entry {st} for {l['symbol']}: {o.get('message', '')}", lvl(st))
             elif l["status"] == "exiting":
-                o = self._orders.get(str(l["exit_order"]))
-                st = str(o.get("status", "")).upper() if o else ""
+                st, o = self._order(l["exit_order"])
                 if st in FILLED:
                     px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
                     l.update(exit_price=px, status="closed")
@@ -961,13 +1303,14 @@ class AlgoEngine:
                     self._log(a, f"Exit filled: {l['symbol']} {l.get('exit_qty', l['qty']):+d} @ {px:.2f}"
                                  + ("" if l.get("adopted") else f" (entry {l['entry_price']:.2f}): ₹{got + l.get('booked', 0.0):,.2f}"),
                               notify="fill")
-                elif st in FAILED:
+                elif st in FAILED or st == MISSING:
                     l["status"] = "open"
-                    l["note"] = f"exit {st.lower()}: {o.get('message', '')}"
-                    self._log(a, f"Exit {st} for {l['symbol']}: {o.get('message', '')}", "error")
+                    l["note"] = f"exit {why(st, o)}"
+                    self._log(a, f"Exit {st} for {l['symbol']}: {o.get('message', '')}", lvl(st))
 
     def _finish(self, a: dict, why: str) -> None:
         """Done; any open legs are still your positions, just no longer managed (and the algo can be edited)."""
+        self._cancel_pending(a)
         for l in a["legs"]:
             if l["status"] == "open" and a["mode"] == "watch":
                 ltp = self._ltp(l["token"])
@@ -984,9 +1327,14 @@ class AlgoEngine:
         with self.lock:
             work = [a for a in self.algos if a["state"] in ACTIVE]
         for a in work:
-            with self.lock:  # API actions (stop / exit / edit) wait for this algo's step
+            with self.lock:  # API actions (stop / exit / edit) wait for this algo's step, except while it sends
+                if a["state"] not in ACTIVE or a.get("_busy") or not any(x is a for x in self.algos):
+                    continue  # stopped or deleted since the list was taken, or Square off is sending for it
+                a["_stale"] = False
                 try:
                     self._step_algo(a)
+                except _Abandon:
+                    self._abandoned(a)
                 except Exception:
                     log.exception("algo %s step failed", a.get("name"))
         self.hub.event({"type": "algos", "desk": self.desk, "algos": self.list()})
@@ -1003,8 +1351,7 @@ class AlgoEngine:
             ers = a["entry_rules"]
             res = self._fire(a, "entry_rules", self._rule_values(a, "entry_rules")) if ers else None
             if res and res.startswith("stop: "):
-                a["state"] = "stopped"
-                self._log(a, f"{res[6:]}. Open legs are left as they are")
+                self._set_stopped(a, f"{res[6:]}. Open legs are left as they are")
                 return
             why = res[7:] if res and res.startswith("enter: ") else None
             if not why and not any(r["then"] == "enter" for r in ers) and not self._sends_left(ers) and not self._orders_pending(a):
@@ -1018,22 +1365,18 @@ class AlgoEngine:
 
         if st == "entering":
             self._track(a)
+            self._track_rule_orders(a)
             legs = a["legs"]
             if any(l["status"] == "entering" for l in legs):
+                # an unfilled LIMIT / SL entry doesn't hold up the exit rules: they act on the legs that are open
+                why = self._exit_hit(a)
+                if why:
+                    self._go_exiting(a, why, f"Exit while entering: {why}", notify="condition")
                 return
-            if a.pop("_square_off", False):  # square off while entering: the unfilled orders are cancelled
-                if any(l["status"] == "open" for l in legs):
-                    a.update(state="exiting", _exit_pending=True)
-                    self._log(a, "Square off: exiting the legs that filled", "warn")
-                else:
-                    a.update(state="done", ended=_now(), pnl=self._final_pnl(a))
-                    self._log(a, "Square off: no entry filled; nothing to exit")
-                return
-            bad = [l for l in legs if l["status"] == "error" or l.get("adjust_failed")]
+            bad = [l for l in legs if l["status"] in ("error", "unsent") or l.get("adjust_failed") or l.get("unsent")]
             if bad:
-                a["state"] = "stopped"
-                self._log(a, f"{len(bad)} leg(s) failed to enter. Algo stopped; filled legs are still open. "
-                             "Exit them or restart the algo to monitor them.", "error")
+                self._set_stopped(a, f"{len(bad)} leg(s) failed to enter. Algo stopped; filled legs are still open. "
+                                     "Exit them or restart the algo to monitor them.", "error")
             elif not a["rules"]:
                 if self._orders_pending(a):  # an entry rule's orders: their fills are logged first
                     return
@@ -1055,16 +1398,13 @@ class AlgoEngine:
                 a["peak"] = pnl if a.get("peak") is None else max(a["peak"], pnl)
             res = self._fire(a, "rules", self._rule_values(a, "rules"))
             if res and res.startswith("stop: "):
-                a["state"] = "stopped"
-                self._log(a, f"{res[6:]}. Open legs are left as they are")
+                self._set_stopped(a, f"{res[6:]}. Open legs are left as they are")
                 return
             if res and res.startswith("exit: "):
-                a["exit_reason"] = res[6:]
                 if any(l["status"] == "open" for l in a["legs"]):
-                    a["state"] = "exiting"
-                    a["_exit_pending"] = True
-                    self._log(a, f"Exit: {res[6:]}", "warn", notify=None if a["mode"] == "watch" else "condition")
+                    self._go_exiting(a, res[6:], f"Exit: {res[6:]}", notify=None if a["mode"] == "watch" else "condition")
                 else:
+                    a["exit_reason"] = res[6:]
                     if a["mode"] == "watch":
                         self._watch_close(a, [], res[6:])
                     self._finish(a, res[6:])
@@ -1082,25 +1422,32 @@ class AlgoEngine:
 
         if a["state"] == "exiting":
             if a.pop("_exit_pending", False):
-                self._do_exit(a, [l for l in a["legs"] if l["status"] == "open"])
+                if not self._do_exit(a, [l for l in a["legs"] if l["status"] == "open"]):
+                    a["_exit_pending"] = True  # positions couldn't be read: again next step, no try used
                 self._orders_at = 0
                 return
             self._track(a)
             open_legs = [l for l in a["legs"] if l["status"] == "open"]
             retry = [l for l in open_legs if l["exit_tries"] < MAX_EXIT_RETRIES]
             if retry:
-                self._log(a, f"Retrying exit for {len(retry)} leg(s)", "warn")
+                again = [l["symbol"] for l in retry if l["exit_tries"] and not l.get("exit_wait")]
+                late = [l["symbol"] for l in retry if not l["exit_tries"] and not l.get("exit_wait")]
+                if not a.get("_pos_failed"):
+                    if again:
+                        self._log(a, f"Retrying exit for {len(again)} leg(s): {', '.join(again)}", "warn")
+                    if late:  # an entry that filled after the exit began
+                        self._log(a, f"Exiting {', '.join(late)}: filled after the exit began", "warn")
                 self._do_exit(a, retry)
                 self._orders_at = 0
                 return
-            if any(l["status"] == "exiting" for l in a["legs"]):
+            if any(l["status"] in ("exiting", "entering") for l in a["legs"]):
                 return
             a["pnl"] = self._pnl(a)
             if open_legs:
-                a["state"] = "stopped"
-                self._log(a, f"EXIT FAILED for {len(open_legs)} leg(s) after {MAX_EXIT_RETRIES} tries. "
-                             "Close them manually.", "error")
+                self._set_stopped(a, f"EXIT FAILED for {len(open_legs)} leg(s) after {MAX_EXIT_RETRIES} tries. "
+                                     "Close them manually.", "error")
             else:
+                self._cancel_pending(a)
                 a.update(state="done", ended=_now(), pnl=self._final_pnl(a))
                 self._log(a, f"Exited ({a['exit_reason']}). Realised ₹{a['pnl']:,.2f}")
 

@@ -76,6 +76,11 @@ function notify(ev) {
 const current = () => A.list.find((a) => a.id === A.sel);
 const legKey = (l) => `${l.token}:${l.held ? "h" : "n"}`;
 const legsEditable = (a) => !a || (["draft", "done", "stopped"].includes(a.state) && !a.legs.some((l) => l.status === "open"));
+// type and product: fixed while it runs or holds legs (its exits go by them)
+const typeLocked = (a) => !!a && (ACTIVE.includes(a.state) || a.legs.some((l) => ["open", "entering", "exiting"].includes(l.status)));
+// of a contract's position rows (one per product): the one in this product, else the largest (as the server adopts)
+const pickRow = (rows, product) => rows.find((p) => String(p.product || "").toUpperCase() === product)
+  || rows.reduce((m, p) => (Math.abs(p.qty) > Math.abs(m.qty) ? p : m));
 
 function renderEmpty() {
   document.getElementById("al-detail").replaceChildren(el("div", { class: "empty", style: "padding:60px" },
@@ -255,11 +260,14 @@ async function action(kind) {
       if (!confirm(`Start watching "${f.name}"?\n\nTracks ${f.legs.length} leg(s) from their prices now. No orders are sent: rules only alert.${join}${rulesText}`)) return;
     } else {
       // spell out every order it will send, so nothing comes as a surprise
+      if (f.legs.some((l) => l.held)) { A.posAt = 0; await loadPositionAverages(); }
+      // a held leg's order goes in the product of the position it adopts
+      const heldProd = (l) => { const rs = A.posRows?.get(Number(l.token)); return rs?.length ? String(pickRow(rs, f.product).product || f.product).toUpperCase() : f.product; };
       const orders = [];
       for (const l of f.legs) {
-        if (!l.held) { orders.push(`${l.side} ${int(l.lots * (l.lot_size || 1))} ${l.symbol} ${typeText(l)}${vsLtp(l, l.side)} (new trade)`); continue; }
+        if (!l.held) { orders.push(`${l.side} ${int(l.lots * (l.lot_size || 1))} ${l.symbol} ${typeText(l)} ${f.product}${vsLtp(l, l.side)} (new trade)`); continue; }
         const p = heldPlan(l);
-        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} ${typeText(l)}${vsLtp(l, p.order > 0 ? "BUY" : "SELL")} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"})`);
+        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} ${typeText(l)} ${heldProd(l)}${vsLtp(l, p.order > 0 ? "BUY" : "SELL")} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"})`);
       }
       const lines = [
         `Entry: ${f.entry_rules.length ? `when ${f.entry_rules.length > 1 ? (f.entry_join === "and" ? "ALL entry rules are" : "ANY entry rule is") : "the entry rule is"} TRUE` : "now, at Start"}`,
@@ -338,7 +346,8 @@ function renderDetail() {
   btns.push(el("button", { class: "btn small", id: "al-save", disabled: !A.dirty || busy, onclick: () => save() }, "Save"));
   if (!a || ["draft", "done", "stopped"].includes(state))
     btns.push(el("button", { class: "btn small primary", onclick: () => action("start") }, state === "stopped" && hasOpen ? "Resume" : "Start"));
-  if (["waiting", "running"].includes(state)) btns.push(el("button", { class: "btn small", onclick: () => action("stop") }, state === "running" ? "Stop monitoring" : "Stop"));
+  if (ACTIVE.includes(state)) btns.push(el("button", { class: "btn small", title: busy ? "Cancel its unfilled orders and stop; legs are left as they are" : "",
+    onclick: () => action("stop") }, state === "running" ? "Stop monitoring" : "Stop"));
   if (a && a.mode === "watch" && hasOpen && !busy) btns.push(el("button", { class: "btn small sell", onclick: () => action("exit") }, "Close now"));
   if (canSquare(a)) btns.push(el("button", { class: "btn small sell", onclick: () => squareOff(a),
     title: forceOptions(a).length ? "Set its entry or exit rules TRUE" : "Cancel its unfilled orders and exit its open legs at market" }, "Square off"));
@@ -367,13 +376,14 @@ function seg(options, value, onpick, disabled = false) {
 }
 
 function secMode(f, a) {
-  const locked = !legsEditable(a);
+  const locked = typeLocked(a);
   return el("div", { class: "ad-sec" },
     el("h3", {}, "Type"),
     el("div", { style: "display:flex; gap:14px; align-items:center; flex-wrap:wrap" },
       seg([["enter", "Enter new trades"], ["watch", "Watch only (no orders)"]], f.mode, (v) => { f.mode = v; touch(); renderDetail(); }, locked),
       el("label", { class: "muted", style: "font-size:12px" }, "Product ",
-        el("select", { onchange: (e) => { f.product = e.target.value; touch(); } }, ...["NRML", "MIS", "CNC"].map((p) => el("option", { selected: p === f.product }, p))))),
+        el("select", { disabled: locked, title: locked ? "Fixed while it runs or holds legs" : "", onchange: (e) => { f.product = e.target.value; touch(); } },
+          ...["NRML", "MIS", "CNC"].map((p) => el("option", { selected: p === f.product }, p))))),
     el("div", { class: "help", style: "margin:8px 0 0" }, f.mode === "watch"
       ? "No orders: a TRUE rule only alerts. Legs are optional; P&L counts from their prices at Start."
       : "Sends the legs' orders at entry, then exits by the exit rules. Every leg's order is sent exactly as typed. Held legs (+ From my positions) also count what you hold."));
@@ -513,6 +523,7 @@ function positionsPicker(f) {
     const picked = [...list.querySelectorAll("input:checked")].map((c) => rows[Number(c.dataset.i)]);
     if (!picked.length) { toast("Tick the positions to add", "err"); return; }
     for (const p of picked) {
+      if (f.legs.some((l) => l.held && Number(l.token) === Number(p.token))) continue;  // another product's row of it: one held leg per contract
       (A.posAvg ||= new Map()).set(Number(p.token), Number(p.avg_price));
       (A.posQty ||= new Map()).set(Number(p.token), Number(p.qty));
       try {
@@ -596,7 +607,7 @@ const INSERT_FNS = [
 const ALGO_FNS = [
   ["ALGOPNL()", "This algo's combined P&L"],
   ["ALGOPEAK()", "Highest ALGOPNL() since entry"],
-  ["TIME()", "IST time as \"HH:MM:SS\"; compare with text"],
+  ["TIME()", "IST time as \"HH:MM:SS\"; compared with \"H:MM\" text as a time"],
 ];
 // a formula test in the algo being edited: ALGOPNL() / ALGOPEAK() of this algo, or (not started) from these legs
 const testBody = (expr) => {
@@ -849,9 +860,12 @@ async function loadPositionAverages() {
   A.posAt = Date.now();
   try {
     const pos = await api("/api/positions");
-    A.posAvg = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), Number(p.avg_price)]));
-    A.posQty = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), Number(p.qty)]));
-    A.posRow = new Map(pos.filter((p) => p.qty && p.token).map((p) => [Number(p.token), p]));
+    A.posRows = new Map();
+    for (const p of pos.filter((p) => p.qty && p.token)) A.posRows.set(Number(p.token), [...(A.posRows.get(Number(p.token)) || []), p]);
+    const picked = [...A.posRows].map(([t, rows]) => [t, pickRow(rows, A.form?.product || "NRML")]);
+    A.posAvg = new Map(picked.map(([t, p]) => [t, Number(p.avg_price)]));
+    A.posQty = new Map(picked.map(([t, p]) => [t, Number(p.qty)]));
+    A.posRow = new Map(picked);
   } catch { A.posAvg = A.posAvg || new Map(); }
   paintDraftLegs();
 }
@@ -917,6 +931,7 @@ const LEG_STATUS = {
   closed: ["closed", "Exited", "muted"],
   left: ["left open", "Algo done; position left as is", "muted"],
   error: ["error", "Order failed; see the log", "down"],
+  unsent: ["not sent", "Order not sent; see the log", "muted"],
 };
 function legStatus(status, mode) {
   if (mode === "watch" && status === "open") return ["watching", "Being tracked from its price at Start; no orders are ever sent", "up"];

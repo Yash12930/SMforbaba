@@ -285,8 +285,31 @@ def to_str(v: Any) -> str:
     return str(v)
 
 
+CLOCK_RE = re.compile(r"^\s*(\d{1,2}):([0-5]\d)(?::([0-5]\d))?\s*$")
+
+
+def clock_seconds(v: Any):
+    """Seconds since midnight for text like H:MM or H:MM:SS (hour 0-23), else None."""
+    m = CLOCK_RE.match(v) if isinstance(v, str) else None
+    if not m or int(m.group(1)) > 23:
+        return None
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3) or 0)
+
+
+def rule_bool(v: Any) -> bool:
+    """A rule's result: TRUE / FALSE only (also as text). A number is an error, not "non-zero is TRUE"."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.strip().upper() in ("TRUE", "FALSE"):
+        return v.strip().upper() == "TRUE"
+    raise SheetError("#VALUE!", "rule must be TRUE or FALSE")
+
+
 def compare(op: str, a: Any, b: Any) -> bool:
-    if isinstance(a, str) or isinstance(b, str):
+    ta, tb = clock_seconds(a), clock_seconds(b)
+    if ta is not None and tb is not None:  # two clock times (TIME() and "9:20"): compared as times, not as text
+        x, y = ta, tb
+    elif isinstance(a, str) or isinstance(b, str):
         x, y = to_str(a).upper(), to_str(b).upper()
     else:
         x, y = to_num(a), to_num(b)
