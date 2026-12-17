@@ -141,15 +141,8 @@ function panelsShown(now) {
   window.dispatchEvent(new Event("resize"));  // canvases size themselves when they come into view
 }
 
-function clock() {
-  const now = new Date();
-  document.getElementById("hdr-clock").textContent = now.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false }) + " IST";
-}
-
 initLayout(panelsShown);
 initSplitters();
-clock();
-setInterval(clock, 1000);
 Feed.onEvent((ev) => { if (ev.type === "feed" && status) renderStatus(status); });
 poll();
 setInterval(poll, 4000);

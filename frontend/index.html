@@ -32,7 +32,6 @@
     <span class="badge" id="hdr-mode">-</span>
     <a class="badge hidden" id="hdr-desk" target="_blank" rel="noopener"></a>
     <div class="seg theme-pick" id="theme-pick" title="Theme"><button data-t="dark">Dark</button><button data-t="light">Light</button></div>
-    <span class="num muted" id="hdr-clock"></span>
   </header>
 
   <div class="layout">
@@ -54,11 +53,13 @@
         <section class="view" id="view-positions">
           <div class="wl-tools" id="pos-tools"></div>
           <div class="wl-body" id="pos-body"></div>
+          <div class="holdings book-wide hidden" id="pos-wide"></div>
         </section>
 
         <section class="view" id="view-orders">
           <div class="wl-tools" id="ord-tools"></div>
           <div class="wl-body" id="ord-body"></div>
+          <div class="holdings book-wide hidden" id="ord-wide"></div>
         </section>
       </div>
     </aside>
@@ -230,7 +231,9 @@
       </section>
 
       <section class="view" id="view-holdings">
-        <div class="holdings">
+        <div class="wl-tools hidden" id="hold-tools"></div>
+        <div class="wl-body hidden" id="hold-body"></div>
+        <div class="holdings" id="hold-wide">
           <div class="hold-sum" id="hold-sum"></div>
           <div class="panel-head" style="border-top:0">
             <h3>Holdings</h3>

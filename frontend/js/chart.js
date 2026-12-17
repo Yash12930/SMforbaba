@@ -49,7 +49,7 @@ export function initChart(niftyInst, sensexInst = null) {
   const box = document.getElementById("chart");
   chart = LightweightCharts.createChart(box, {
     autoSize: true,
-    layout: { fontFamily: "Segoe UI, system-ui" },
+    layout: { fontFamily: "Segoe UI, system-ui", attributionLogo: false },
     timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 6 },
     crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
   });

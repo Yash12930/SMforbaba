@@ -110,6 +110,7 @@ function render() {
       box.append(empty);
     } else if (L[s].length && empty) empty.remove();
   }
+  window.dispatchEvent(new Event("tablayout"));  // views that look different per side re-render
   onChange(visiblePanels());
 }
 

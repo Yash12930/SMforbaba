@@ -306,6 +306,20 @@ table.grid tr:hover td { background: var(--row-hover); }
 .hold-sum .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
 .hold-sum .v { font-family: var(--mono); font-size: 18px; margin-top: 3px; }
 .hold-sum .v small { font-size: 12px; margin-left: 6px; }
+.hold-sum .v.warn { color: var(--warn); }
+
+/* Positions / Orders as full tables (right side) */
+.book-wide .scroll { overflow: auto; min-height: 0; }
+.book-sub { padding: 9px 14px 7px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); background: var(--panel); border-bottom: 1px solid var(--border); }
+.book-table + .book-sub { border-top: 1px solid var(--border); margin-top: 14px; }
+.book-table td, .book-table th { padding-left: 12px; padding-right: 12px; }
+.book-table td { height: 32px; }
+.book-table .exch { margin-left: 6px; font-size: 11px; }
+.book-table tr.closed td:not(.row-acts) { opacity: .5; }
+.book-table tr.total td { font-weight: 600; background: var(--panel); border-bottom: 0; border-top: 1px solid var(--border); }
+.tag { display: inline-block; font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 3px; background: var(--panel-3); color: var(--muted); letter-spacing: .03em; }
+.tag.buy { background: color-mix(in srgb, var(--buy) 18%, transparent); color: var(--side-buy); font-weight: 600; }
+.tag.sell { background: color-mix(in srgb, var(--sell) 18%, transparent); color: var(--down); font-weight: 600; }
 table.grid td.l, table.grid th.l { text-align: left; }
 .status { font-size: 11px; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border); }
 .status.COMPLETE { color: var(--up); border-color: var(--up-line); }

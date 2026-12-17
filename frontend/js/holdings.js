@@ -1,10 +1,16 @@
 // Holdings: delivery (demat) stocks with live value and P&L. Read-only in paper mode.
+// A full table on the right side; compact rows (like Positions) in the left sidebar.
 import { api, Feed } from "./api.js";
-import { px, int, cls, signed, el, toast } from "./fmt.js";
-import { tradeButtons } from "./orders.js";
+import { px, int, cls, signed, el, flash } from "./fmt.js";
+import { tradeButtons, rowButtons, sideRow } from "./orders.js";
 
 let rows = [];
 let cells = new Map();
+let source = "";   // where the holdings come from (shown as a note)
+let error = "";
+let loaded = false;  // fetched at least once
+
+const isWide = () => document.getElementById("view-holdings").closest(".pane-views")?.dataset.pane === "right";
 
 const pctText = (v) => (v == null || !Number.isFinite(v) ? "-" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
 
@@ -18,29 +24,85 @@ function calc(h) {
 }
 
 export async function refreshHoldings() {
-  const tbl = document.getElementById("hold-table");
-  const src = document.getElementById("hold-src");
   let res;
   try { res = await api("/api/holdings"); } catch (e) {
-    rows = []; cells = new Map(); paintSummary();
-    src.textContent = "";
-    tbl.replaceChildren(el("tr", {}, el("td", { class: "l muted", style: "padding:24px" }, e.message)));
+    rows = []; source = ""; error = e.message; loaded = true;
+    paint();
     return;
   }
+  error = ""; loaded = true;
   rows = res.rows.filter((h) => h.qty);
-  src.textContent = res.source === "mock" ? "simulated holdings (mock feed)"
+  rows.forEach(calc);
+  source = res.source === "mock" ? "simulated holdings (mock feed)"
     : res.can_sell ? `from ${res.source}` : `your ${res.source} demat account · read-only while paper trading`;
+  paint();
+}
+
+function paint() {
+  const wide = isWide();
+  for (const id of ["hold-tools", "hold-body"]) document.getElementById(id).classList.toggle("hidden", wide);
+  document.getElementById("hold-wide").classList.toggle("hidden", !wide);
+  cells = new Map();
+  if (wide) {
+    document.getElementById("hold-tools").replaceChildren();
+    document.getElementById("hold-body").replaceChildren();
+    paintWide();
+  } else {
+    document.getElementById("hold-table").replaceChildren();
+    paintNarrow();
+  }
+  Feed.subscribe([...cells.keys()]);
+}
+
+// ---- left sidebar: one row per stock, like Positions ----
+function paintNarrow() {
+  const tools = document.getElementById("hold-tools"), body = document.getElementById("hold-body");
+  const total = el("span", { class: "num", id: "hold-pnl" });
+  tools.replaceChildren(el("span", { title: source }, `${rows.length} stocks`), total, el("span", { class: "spacer" }),
+    el("button", { class: "btn small", onclick: refreshHoldings }, "Refresh"));
+  if (error || !rows.length) { body.replaceChildren(el("div", { class: "empty" }, error || (loaded ? "No holdings" : "Loading…"))); paintTotal(); return; }
+  body.replaceChildren(...rows.map((h) => {
+    const tok = Number(h.token) || 0;
+    const ltp = el("div", { class: "ltp num" });
+    const pnl = el("div", { class: "chg num" });
+    const c = { kind: "narrow", ltp, pnl };
+    if (tok) cells.set(tok, { h, c });
+    paintRow(h, c);
+    const sub = el("span", { title: h.t1_qty ? `${h.t1_qty} still in T1 settlement` : "" },
+      `${int(h.qty)}${h.t1_qty ? ` (T1 ${int(h.t1_qty)})` : ""} @ ${px(h.avg_price)} · ${h.exchange}`);
+    return sideRow(tok, h.symbol, sub, ltp, pnl, tok ? rowButtons(tok, { product: "CNC" }) : []);
+  }));
+  paintTotal();
+}
+
+function paintTotal() {
+  const n = document.getElementById("hold-pnl");
+  if (!n) return;
+  const inv = rows.reduce((a, h) => a + h.invested, 0);
+  const pnl = rows.reduce((a, h) => a + h.pnl, 0);
+  n.textContent = rows.length ? `P&L ${signed(pnl)} (${pctText(inv ? (pnl / inv) * 100 : null)})` : "";
+  n.className = `num ${cls(pnl)}`;
+}
+
+// ---- right side: full table with a summary ----
+function paintWide() {
+  const tbl = document.getElementById("hold-table");
+  document.getElementById("hold-src").textContent = source;
+  if (error) {
+    paintSummary();
+    tbl.replaceChildren(el("tr", {}, el("td", { class: "l muted", style: "padding:24px" }, error)));
+    return;
+  }
   const cols = ["Instrument", "Qty", "Avg cost", "LTP", "Invested", "Cur. value", "P&L", "Net chg", "Day chg", ""];
   const head = el("tr", {}, ...cols.map((h, i) => el("th", { class: i === 0 ? "l" : "" }, h)));
-  cells = new Map();
   if (!rows.length) {
-    tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: cols.length }, "No holdings")));
+    tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: cols.length }, loaded ? "No holdings" : "Loading…")));
     paintSummary();
     return;
   }
   tbl.replaceChildren(head, ...rows.map((h) => {
-    calc(h);
     const c = {
+      kind: "wide",
       ltp: el("td", { class: "num" }), current: el("td", { class: "num" }), pnl: el("td", { class: "num" }),
       pnl_pct: el("td", { class: "num" }), day_pct: el("td", { class: "num" }),
     };
@@ -53,11 +115,18 @@ export async function refreshHoldings() {
       c.ltp, el("td", { class: "num" }, px(h.invested)), c.current, c.pnl, c.pnl_pct, c.day_pct,
       el("td", { class: "row-acts" }, ...(h.token ? tradeButtons(h.token, { product: "CNC" }) : [])));
   }));
-  Feed.subscribe([...cells.keys()]);
   paintSummary();
 }
 
 function paintRow(h, c) {
+  if (c.kind === "narrow") {
+    c.ltp.textContent = px(h.ltp);
+    c.ltp.className = `ltp num ${cls(h.day_pct)}`;
+    c.pnl.textContent = signed(h.pnl);
+    c.pnl.className = `chg num ${cls(h.pnl)}`;
+    c.pnl.title = `${pctText(h.pnl_pct)} overall · day ${pctText(h.day_pct)}`;
+    return;
+  }
   c.ltp.textContent = px(h.ltp);
   c.current.textContent = px(h.current);
   c.pnl.textContent = signed(h.pnl);
@@ -87,16 +156,21 @@ function paintSummary() {
 
 export function initHoldings() {
   document.getElementById("hold-refresh").addEventListener("click", refreshHoldings);
+  // moved to the other side: redraw in that side's style
+  let wide = null;
+  window.addEventListener("tablayout", () => { if (isWide() !== wide) { wide = isWide(); paint(); } });
   Feed.onTicks((batch) => {
     let touched = false;
     for (const t of batch) {
       const x = cells.get(t.token);
       if (!x || t.ltp == null) continue;
+      const last = x.h.ltp;
       x.h.ltp = t.ltp;
       calc(x.h);
+      if (x.c.kind === "narrow" && last != null) flash(x.c.ltp, t.ltp - last);
       paintRow(x.h, x.c);
       touched = true;
     }
-    if (touched) paintSummary();
+    if (touched) { if (isWide()) paintSummary(); else paintTotal(); }
   });
 }

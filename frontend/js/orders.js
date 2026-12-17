@@ -6,6 +6,7 @@ import { addToBasket } from "./baskets.js";
 
 let mode = { order_mode: "paper", broker: "paper" };
 let posCells = new Map();
+let ordCells = new Map();  // token -> LTP cells of open orders (right-side table)
 let positions = [];
 let orders = [];
 
@@ -118,7 +119,7 @@ const withInst = (token, fn) => async (e) => {
 };
 
 // The buttons shown on hover: B / S open the order ticket, Algo adds it as a leg of the algo being edited.
-function rowButtons(token, { product, algo } = {}) {
+export function rowButtons(token, { product, algo } = {}) {
   const opts = product ? { product } : {};
   return [
     el("button", { class: "act b", title: "Buy", onclick: withInst(token, (i) => openTicket(i, "BUY", opts)) }, "B"),
@@ -133,20 +134,60 @@ export const basketItem = (i, side = "BUY", qty = 0, extra = {}) => ({ token: i.
 export const chartButton = (inst) => el("button", { class: "act ico-btn", title: "Open chart", onclick: (e) => { e.stopPropagation(); showChart(inst); } }, icon("chart"));
 export const algoButton = (onclick) => el("button", { class: "act w", title: "Add to algo", onclick: (e) => { e.stopPropagation(); onclick(e); } }, "Algo");
 
-function sideRow(token, label, sub, a, b, actions) {
+export function sideRow(token, label, sub, a, b, actions) {
   return el("div", { class: "wl-row", onclick: token ? withInst(token, (i) => emit("chart", i)) : null },
     el("div", { style: "min-width:0" }, el("div", { class: "sym" }, label), el("div", { class: "sub" }, sub)),
     a, b, el("div", { class: "actions" }, ...actions));
 }
 
+// Positions and Orders are compact rows in the left sidebar and full tables (like Holdings) on the right.
+const isWide = (prefix) => document.getElementById(prefix === "pos" ? "view-positions" : "view-orders")
+  .closest(".pane-views")?.dataset.pane === "right";
+function showWide(prefix, wide) {
+  const tools = document.getElementById(`${prefix}-tools`), body = document.getElementById(`${prefix}-body`);
+  const box = document.getElementById(`${prefix}-wide`);
+  tools.classList.toggle("hidden", wide);
+  body.classList.toggle("hidden", wide);
+  box.classList.toggle("hidden", !wide);
+  if (wide) { tools.replaceChildren(); body.replaceChildren(); } else box.replaceChildren();
+  return wide;
+}
+function bookError(prefix, msg) {
+  const wide = showWide(prefix, isWide(prefix));
+  document.getElementById(`${prefix}-${wide ? "wide" : "body"}`).replaceChildren(el("div", { class: "empty" }, msg));
+}
+const stat = (k, v, c = "", sub = null) => el("div", {}, el("div", { class: "k" }, k), el("div", { class: `v ${c}` }, v, sub ? el("small", {}, sub) : null));
+const tag = (text, kind = "") => el("span", { class: `tag ${kind}` }, text);
+const tableOf = (cols, rows, empty, extra = []) => el("table", { class: "grid book-table" },
+  el("tr", {}, ...cols.map(([h, left]) => el("th", { class: left ? "l" : "" }, h))),
+  ...(rows.length ? [...rows, ...extra] : [el("tr", {}, el("td", { class: "l muted", colspan: cols.length, style: "padding:18px 14px" }, empty))]));
+const actsCell = (btns) => el("td", { class: "row-acts" }, el("span", { class: "hover-acts" }, ...btns.filter(Boolean)));
+const bookHead = (title, ...buttons) => el("div", { class: "panel-head" }, el("h3", {}, title),
+  el("span", { class: "muted", style: "font-size:12px" }, mode.order_mode === "paper" ? "paper trading" : `from ${mode.broker}`),
+  el("div", { class: "spacer" }), ...buttons);
+const pctOf = (v) => (v == null || !Number.isFinite(v) ? "-" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
+const isOpen = (o) => ["OPEN", "TRIGGER PENDING", "PENDING"].includes(String(o.status).toUpperCase());
+
 export async function refreshOrders() {
-  try { orders = await api("/api/orders"); } catch (e) { document.getElementById("ord-body").replaceChildren(el("div", { class: "empty" }, e.message)); return; }
+  try { orders = await api("/api/orders"); } catch (e) { bookError("ord", e.message); return; }
   paintOrders();
 }
 
+function orderActions(o, tok) {
+  return [
+    ...(tok ? rowButtons(tok, { product: o.product }) : []),
+    isOpen(o) ? el("button", { class: "act w", title: "Cancel order", onclick: (e) => { e.stopPropagation(); cancel(o.id); } }, "Cancel") : null,
+    tok ? algoButton(withInst(tok, (i) => addToAlgo(i, { side: o.side, qty: o.qty }))) : null,
+    tok ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, o.side, o.qty, { product: o.product, order_type: o.order_type,
+      price: o.price || 0, trigger_price: o.trigger_price || 0 })], `${o.side} ${o.symbol}`))) : null,
+  ];
+}
+
 function paintOrders() {
+  ordCells = new Map();
+  if (showWide("ord", isWide("ord"))) { paintOrdersWide(); return; }
   const tools = document.getElementById("ord-tools"), body = document.getElementById("ord-body");
-  const open = (o) => ["OPEN", "TRIGGER PENDING", "PENDING"].includes(String(o.status).toUpperCase());
+  const open = isOpen;
   const nOpen = orders.filter(open).length;
   tools.replaceChildren(el("span", {}, `${orders.length} orders${nOpen ? ` · ${nOpen} open` : ""}`), el("span", { class: "spacer" }),
     el("button", { class: "btn small", onclick: refreshOrders }, "Refresh"));
@@ -157,14 +198,48 @@ function paintOrders() {
     const sub = el("span", {}, el("span", { class: `side-${o.side}` }, o.side), ` ${int(o.filled_qty)}/${int(o.qty)} · ${time} · ${o.order_type} · ${o.product}`);
     const status = el("div", { class: "chg", title: o.message || "" }, el("span", { class: `status ${String(o.status).split(" ")[0]}` }, o.status));
     const tok = Number(o.token) || 0;
-    return sideRow(tok, o.symbol, sub, el("div", { class: "ltp num", title: o.avg_price ? "Average fill price" : "Order price" }, price), status, [
-      ...(tok ? rowButtons(tok, { product: o.product }) : []),
-      open(o) ? el("button", { class: "act w", title: "Cancel order", onclick: (e) => { e.stopPropagation(); cancel(o.id); } }, "Cancel") : null,
-      tok ? algoButton(withInst(tok, (i) => addToAlgo(i, { side: o.side, qty: o.qty }))) : null,
-      tok ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, o.side, o.qty, { product: o.product, order_type: o.order_type,
-        price: o.price || 0, trigger_price: o.trigger_price || 0 })], `${o.side} ${o.symbol}`))) : null,
-    ]);
+    return sideRow(tok, o.symbol, sub, el("div", { class: "ltp num", title: o.avg_price ? "Average fill price" : "Order price" }, price), status,
+      orderActions(o, tok));
   }));
+}
+
+function paintOrdersWide() {
+  const open = orders.filter(isOpen), done = orders.filter((o) => !isOpen(o));
+  const count = (s) => orders.filter((o) => String(o.status).toUpperCase().startsWith(s)).length;
+  const rejected = count("REJECTED");
+  const time = (o) => el("td", { class: "l muted num" }, String(o.time).slice(11, 19) || o.time);
+  const side = (o) => el("td", { class: "l" }, tag(o.side, o.side === "BUY" ? "buy" : "sell"));
+  const sym = (o) => el("td", { class: "l" }, o.symbol, o.exchange ? el("span", { class: "muted exch" }, o.exchange) : null);
+  const status = (o) => el("td", { class: "l", title: o.message || "" }, el("span", { class: `status ${String(o.status).split(" ")[0]}` }, o.status));
+  const qty = (o) => el("td", { class: "num" }, `${int(o.filled_qty)} / ${int(o.qty)}`);
+  const openRows = open.map((o) => {
+    const tok = Number(o.token) || 0;
+    const ltp = el("td", { class: "num" }, "-");
+    if (tok) { if (!ordCells.has(tok)) ordCells.set(tok, []); ordCells.get(tok).push(ltp); }
+    return el("tr", {}, time(o), side(o), sym(o), el("td", { class: "l" }, tag(o.product)), qty(o),
+      el("td", { class: "num" }, o.price ? px(o.price) : "MKT"), el("td", { class: "num" }, o.trigger_price ? px(o.trigger_price) : "-"), ltp,
+      el("td", { class: "l" }, o.order_type), status(o), actsCell(orderActions(o, Number(o.token) || 0)));
+  });
+  const doneRows = done.map((o) => el("tr", {}, time(o), side(o), sym(o), el("td", { class: "l" }, tag(o.product)), qty(o),
+    el("td", { class: "num" }, o.avg_price ? px(o.avg_price) : o.price ? px(o.price) : "-"), el("td", { class: "l" }, o.order_type), status(o),
+    actsCell(orderActions(o, Number(o.token) || 0))));
+  document.getElementById("ord-wide").replaceChildren(
+    el("div", { class: "hold-sum" },
+      stat("Orders", String(orders.length)),
+      stat("Open", String(open.length), open.length ? "warn" : ""),
+      stat("Completed", String(count("COMPLETE"))),
+      stat("Cancelled", String(count("CANCELLED"))),
+      stat("Rejected", String(rejected), rejected ? "down" : "")),
+    bookHead("Orders", el("button", { class: "btn small", onclick: refreshOrders }, "Refresh")),
+    el("div", { class: "scroll" },
+      el("div", { class: "book-sub" }, `Open orders (${open.length})`),
+      tableOf([["Time", 1], ["Type", 1], ["Instrument", 1], ["Product", 1], ["Qty"], ["Price"], ["Trigger"], ["LTP"], ["Order type", 1], ["Status", 1], [""]],
+        openRows, "No open orders"),
+      el("div", { class: "book-sub" }, `Executed orders (${done.length})`),
+      tableOf([["Time", 1], ["Type", 1], ["Instrument", 1], ["Product", 1], ["Qty"], ["Avg price"], ["Order type", 1], ["Status", 1], [""]],
+        doneRows, "No executed orders")));
+  Feed.subscribe([...ordCells.keys()]);
+  for (const [tok, tds] of ordCells) { const t = Feed.get(tok); if (t) for (const td of tds) td.textContent = px(t.ltp); }
 }
 
 async function cancel(id) {
@@ -172,33 +247,75 @@ async function cancel(id) {
 }
 
 export async function refreshPositions() {
-  try { positions = await api("/api/positions"); } catch (e) { document.getElementById("pos-body").replaceChildren(el("div", { class: "empty" }, e.message)); return; }
+  try { positions = await api("/api/positions"); } catch (e) { bookError("pos", e.message); return; }
   paintPositions();
 }
 
+function positionActions(p, tok) {
+  return [
+    ...(tok ? rowButtons(tok, { product: p.product }) : []),
+    p.qty ? el("button", { class: "act w", title: "Exit at market", onclick: (e) => { e.stopPropagation(); exit(p); } }, "Exit") : null,
+    tok && p.qty ? algoButton(withInst(tok, (i) => addToAlgo(i, { held: true, qty: p.qty, avg_price: p.avg_price }))) : null,
+    tok && p.qty ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, p.qty > 0 ? "BUY" : "SELL", Math.abs(p.qty), { product: p.product })],
+      `${p.qty > 0 ? "BUY" : "SELL"} ${int(Math.abs(p.qty))} ${p.symbol}`))) : null,
+  ];
+}
+
 function paintPositions() {
+  posCells = new Map();
+  if (showWide("pos", isWide("pos"))) { paintPositionsWide(); return; }
   const tools = document.getElementById("pos-tools"), body = document.getElementById("pos-body");
   const total = el("span", { class: "num", id: "pos-pnl" });
   tools.replaceChildren(el("span", {}, `${positions.filter((p) => p.qty).length} open`), total, el("span", { class: "spacer" }),
     mode.order_mode === "paper" ? el("button", { class: "btn small", onclick: resetPaper }, "Reset paper") : null,
     el("button", { class: "btn small", onclick: refreshPositions }, "Refresh"));
-  posCells = new Map();
   if (!positions.length) { body.replaceChildren(el("div", { class: "empty" }, "No positions")); paintTotal(); return; }
   const toks = [];
   body.replaceChildren(...positions.map((p) => {
     const ltp = el("div", { class: "ltp num" }, px(p.ltp));
     const pnl = el("div", { class: `chg num ${cls(p.pnl)}` }, signed(p.pnl));
     const tok = Number(p.token) || 0;
-    if (tok) { posCells.set(tok, { p, ltp, pnl }); toks.push(tok); }
+    if (tok) { posCells.set(tok, { p, ltp, pnl, pnlClass: "chg num" }); toks.push(tok); }
     const sub = el("span", {}, el("span", { class: cls(p.qty) }, p.qty ? `${p.qty > 0 ? "+" : ""}${int(p.qty)}` : "closed"), ` @ ${px(p.avg_price)} · ${p.product}`);
-    return sideRow(tok, p.symbol, sub, ltp, pnl, [
-      ...(tok ? rowButtons(tok, { product: p.product }) : []),
-      p.qty ? el("button", { class: "act w", title: "Exit at market", onclick: (e) => { e.stopPropagation(); exit(p); } }, "Exit") : null,
-      tok && p.qty ? algoButton(withInst(tok, (i) => addToAlgo(i, { held: true, qty: p.qty, avg_price: p.avg_price }))) : null,
-      tok && p.qty ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, p.qty > 0 ? "BUY" : "SELL", Math.abs(p.qty), { product: p.product })],
-        `${p.qty > 0 ? "BUY" : "SELL"} ${int(Math.abs(p.qty))} ${p.symbol}`))) : null,
-    ]);
+    return sideRow(tok, p.symbol, sub, ltp, pnl, positionActions(p, tok));
   }));
+  Feed.subscribe(toks);
+  paintTotal();
+}
+
+// change of the LTP against the average price (open positions)
+function paintChg(c) {
+  const p = c.p;
+  const v = p.qty && p.avg_price ? ((p.ltp - p.avg_price) / p.avg_price) * 100 : null;
+  c.chg.textContent = pctOf(v);
+  c.chg.className = `num ${v == null ? "muted" : cls(v)}`;
+}
+
+function paintPositionsWide() {
+  const toks = [];
+  const sorted = [...positions].sort((a, b) => (b.qty ? 1 : 0) - (a.qty ? 1 : 0));  // open first
+  const rows = sorted.map((p) => {
+    const tok = Number(p.token) || 0;
+    const ltp = el("td", { class: "num" }, px(p.ltp));
+    const pnl = el("td", { class: `num ${cls(p.pnl)}` }, signed(p.pnl));
+    const c = { p, ltp, pnl, chg: el("td"), pnlClass: "num" };
+    paintChg(c);
+    if (tok) { posCells.set(tok, c); toks.push(tok); }
+    return el("tr", { class: p.qty ? "" : "closed" },
+      el("td", { class: "l" }, p.symbol, p.exchange ? el("span", { class: "muted exch" }, p.exchange) : null),
+      el("td", { class: "l" }, tag(p.product)),
+      el("td", { class: `num ${cls(p.qty)}` }, p.qty ? `${p.qty > 0 ? "+" : ""}${int(p.qty)}` : "0"),
+      el("td", { class: "num" }, p.qty ? px(p.avg_price) : "-"), ltp, pnl, c.chg,
+      actsCell(positionActions(p, tok)));
+  });
+  const totalRow = el("tr", { class: "total" }, el("td", { class: "l", colspan: 5 }, "Total"), el("td", { class: "num", id: "pos-total" }), el("td", { colspan: 2 }));
+  document.getElementById("pos-wide").replaceChildren(
+    el("div", { class: "hold-sum", id: "pos-sum" }),
+    bookHead("Positions",
+      mode.order_mode === "paper" ? el("button", { class: "btn small", onclick: resetPaper }, "Reset paper") : null,
+      el("button", { class: "btn small", onclick: refreshPositions }, "Refresh")),
+    el("div", { class: "scroll" }, tableOf([["Instrument", 1], ["Product", 1], ["Qty"], ["Avg price"], ["LTP"], ["P&L"], ["Chg"], [""]],
+      rows, "No positions", [totalRow])));
   Feed.subscribe(toks);
   paintTotal();
 }
@@ -221,11 +338,26 @@ export function tradeButtons(token, opts = {}) {
 }
 
 function paintTotal() {
-  const n = document.getElementById("pos-pnl");
-  if (!n) return;
   const total = positions.reduce((a, p) => a + (p.pnl || 0), 0);
-  n.textContent = positions.length ? `P&L ${signed(total)}` : "";
-  n.className = `num ${cls(total)}`;
+  const n = document.getElementById("pos-pnl");  // left: in the tools line
+  if (n) {
+    n.textContent = positions.length ? `P&L ${signed(total)}` : "";
+    n.className = `num ${cls(total)}`;
+  }
+  const t = document.getElementById("pos-total");  // right: total row and summary
+  if (t) { t.textContent = signed(total); t.className = `num ${cls(total)}`; }
+  const box = document.getElementById("pos-sum");
+  if (!box) return;
+  if (!positions.length) { box.replaceChildren(); box.style.display = "none"; return; }
+  box.style.display = "";
+  const open = positions.filter((p) => p.qty).length;
+  const paper = positions.some((p) => p.realised !== undefined);
+  const realised = positions.reduce((a, p) => a + (p.realised || 0), 0);
+  box.replaceChildren(
+    stat("Total P&L", signed(total), cls(total)),
+    ...(paper ? [stat("Realised", signed(realised), cls(realised)), stat("Unrealised", signed(total - realised), cls(total - realised))] : []),
+    stat("Open positions", String(open)),
+    stat("Closed", String(positions.length - open)));
 }
 
 async function exit(p) {
@@ -241,9 +373,17 @@ export function refreshAll() { refreshOrders(); refreshPositions(); }
 
 export function initOrders() {
   Feed.onEvent((ev) => { if (ev.type === "orders") refreshAll(); });
+  // moved to the other side: re-render in that side's style
+  let wide = { pos: null, ord: null };
+  window.addEventListener("tablayout", () => {
+    if (isWide("pos") !== wide.pos) { wide.pos = isWide("pos"); paintPositions(); }
+    if (isWide("ord") !== wide.ord) { wide.ord = isWide("ord"); paintOrders(); }
+  });
   Feed.onTicks((batch) => {
     let touched = false;
     for (const t of batch) {
+      const oc = ordCells.get(t.token);
+      if (oc && t.ltp != null) for (const td of oc) td.textContent = px(t.ltp);
       const c = posCells.get(t.token);
       if (!c) continue;
       // live P&L only for paper (we know realised separately); broker P&L refreshes on order events
@@ -259,7 +399,8 @@ export function initOrders() {
       if (last != null && c.ltp.isConnected) flash(c.ltp, p.ltp - last);
       c.ltp.textContent = px(p.ltp);
       c.pnl.textContent = signed(p.pnl);
-      c.pnl.className = `chg num ${cls(p.pnl)}`;
+      c.pnl.className = `${c.pnlClass} ${cls(p.pnl)}`;
+      if (c.chg) paintChg(c);
       touched = true;
     }
     if (touched) paintTotal();
