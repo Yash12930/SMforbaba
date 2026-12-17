@@ -54,6 +54,7 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `ALLOW_LIVE_ORDERS` | `false` / `true` | Real orders are refused unless this is `true` |
 | `MARKET_PROTECTION` | `quote` / `auto` | Kite turns MARKET orders into LIMIT orders at LTP ± a protection %. `quote` sets it from the live quote to reach the best offer / bid plus 2 ticks; `auto` uses Kite's band |
 | `MARKET_PROTECTION_MAX` | % (default `20`) | With `quote`: the most the protection reaches past LTP (at least 5 ticks, never below Kite's band). A wider spread is not chased: the order may rest as a limit, and the log warns |
+| `FREEZE_QTY` | `NAME=units,...` | Exchange freeze quantity per underlying, over the built-in defaults (NSE / BSE index limits as of Dec 2026, in `backend/config.py`). `0` turns slicing off for one. Unlisted underlyings are never sliced |
 | `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
 | `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices |
 | `SCAN_MAX_MINUTES` | minutes (default `60`) | Longest look-back the Movers tab can use |
@@ -169,6 +170,7 @@ Instruments can be written as `"NIFTY"`, `"SENSEX"`, `"RELIANCE"` (NSE), `"BSE:R
 Safety model:
 - **Start refuses** if there is nothing to do (no orders to send and no rules), if a formula has an error, if a rule's basket was deleted, or, with no entry rules, if an exit rule is already TRUE. The **Can't start yet** box says why before you press Start, and the Start confirmation marks rules that are TRUE now.
 - Before exiting, the algo re-reads your positions and skips any leg you already closed by hand, so it never reverses a position. Each leg exits in its own product, never for more than is still held there: two legs on one contract share what is held, and an exit another algo has open on it is waited for. If positions can't be read, nothing is sent; it retries every second without using up a try. Shorts are bought back before longs are sold.
+- An order above the freeze quantity goes out in slices (see Safety). It counts as filled once every slice is. If a slice fails, the leg's other open slices are cancelled and what filled stays the leg's (an exit then retries the rest); a leg that entered short of its quantity stops the algo like a failed entry. The Start confirmation says when a leg's order will be sliced.
 - A failed exit order is retried up to 3 times. After that the algo stops and the log says **EXIT FAILED**: close those legs yourself.
 - An order the algo tracks that is missing from the broker's order book for 5 reads in a row (about 8 seconds) counts as failed: *order not found at broker*.
 - Stop or Square off pressed while an order is going out: that order is cancelled if unfilled, and nothing more is sent. Edit, Delete and setting rules TRUE wait until it is back.
@@ -234,6 +236,7 @@ frontend/          plain HTML/CSS/ES modules, no build step
 - The default broker is `paper`. With a real broker, orders (and cancels) are still refused until `ALLOW_LIVE_ORDERS=true`, and the header shows a red **LIVE ORDERS** badge when they're on. Starting an algo asks for confirmation and says whether its orders will be paper or real.
 - Prices are never rounded: a LIMIT / SL price or a trigger that isn't a multiple of the instrument's tick is refused, as is any price that isn't a finite number.
 - Quantity must be a multiple of the lot size, except for an order that only reduces an open position of the same product (one left off a lot multiple after a lot-size revision).
+- Freeze quantity: an F&O order above its underlying's limit (`FREEZE_QTY`) is sent as several orders of at most that many units, in whole lots, the rest last. The paper broker refuses an unsliced one, as the exchange does. If a slice fails, the ones already sent stand and no more go out: the order is reported as `only N of M sent`, and a basket row as *partly sent*. `POST /api/orders`, basket results and `POST /api/positions/exit` return `order_ids` (one per slice) and `order_id` (the first).
 - Every Kite order carries a unique tag. If placing it errors without a clear refusal (a timeout), the order book is searched for the tag: found means placed; otherwise the order is reported as *status unknown: check Orders before retrying*, never resent.
 - `POST /api/positions/exit` `{token, product}` squares off one position at MARKET with the quantity read fresh from the broker (`400 already flat`; `409` while a MARKET order closing it is still open).
 - This is a personal tool, not investment advice. Test with paper trading first.

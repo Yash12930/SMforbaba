@@ -73,7 +73,8 @@ export function showBasketResult(res, what) {
   if (res.placed === n) { toast(`${what}: ${n} order(s) placed`, "ok"); return; }
   const head = `${what}: ${res.placed} placed, ${res.failed} failed, ${res.not_sent} not sent`;
   const lines = res.results.map((r) => `${r.status.toUpperCase()}  ${r.side} ${int(r.qty)} ${r.symbol}` +
-    (r.order_id ? ` · order ${r.order_id}` : "") + (r.error ? ` · ${r.error}` : ""));
+    (r.order_ids?.length > 1 ? ` · orders ${r.order_ids.join(", ")}` : r.order_id ? ` · order ${r.order_id}` : "") +
+    (r.error ? ` · ${r.error}` : ""));
   toast(head, "err");
   alert(`${head}\n\n${lines.join("\n")}`);
 }

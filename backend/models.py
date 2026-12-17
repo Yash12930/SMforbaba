@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Optional
 
+from .config import FREEZE_QTY
+
 
 @dataclass
 class Instrument:
@@ -63,3 +65,23 @@ def price_error(inst: Instrument, order_type: str, price, trigger_price) -> Opti
         if abs(f - round(f / tick) * tick) > 1e-6:
             return f"{what} must be a multiple of {tick:g}"
     return None
+
+
+def max_order_qty(inst: Instrument) -> Optional[int]:
+    """The most units one order on this contract may carry (its underlying's freeze quantity, down to whole
+    lots), or None when there is no known limit."""
+    limit = FREEZE_QTY.get(str(getattr(inst, "name", "")).upper()) if inst.kind in ("FUT", "CE", "PE") else None
+    if not limit:
+        return None
+    lot = max(int(inst.lot_size or 1), 1)
+    return max(limit // lot, 1) * lot
+
+
+def order_slices(inst: Instrument, qty: int) -> list[int]:
+    """qty as the orders it goes out in: one, or slices of max_order_qty each and the rest last (so a quantity
+    off a lot multiple, allowed only to reduce a position, is off by the same in its last slice only)."""
+    cap = max_order_qty(inst)
+    if not cap or qty <= cap:
+        return [qty]
+    out = [cap] * (qty // cap)
+    return out + [qty % cap] if qty % cap else out

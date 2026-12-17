@@ -56,6 +56,31 @@ MARKET_PROTECTION = _env("MARKET_PROTECTION", "quote").lower()
 # the order may then rest as a limit
 MARKET_PROTECTION_MAX = float(_env("MARKET_PROTECTION_MAX", "20"))
 
+# Exchange freeze quantity: the most units one F&O order may carry, per underlying. A bigger order is sent as
+# several orders (slices) of at most this many units, each a whole number of lots.
+# Defaults: NSE index limits from Dec 01, 2026 (Zerodha bulletin of Nov 30, 2026, citing NSE circular
+# FAOP77683); BSE SENSEX / BANKEX from Zerodha's Nov 03, 2025 bulletin, SENSEX50 from share.market's support
+# page. They are revised often: FREEZE_QTY in .env overrides these per underlying (NAME=units, comma
+# separated; 0 turns slicing off for it). Underlyings not listed are never sliced.
+FREEZE_QTY_DEFAULT = {"NIFTY": 1755, "BANKNIFTY": 600, "FINNIFTY": 1200, "MIDCPNIFTY": 2760, "NIFTYNXT50": 600,
+                      "SENSEX": 1000, "BANKEX": 900, "SENSEX50": 1800}
+
+
+def _freeze() -> dict[str, int]:
+    out = dict(FREEZE_QTY_DEFAULT)
+    for part in _env("FREEZE_QTY").split(","):
+        name, _, n = part.partition("=")
+        if not part.strip():
+            continue
+        try:
+            out[name.strip().upper()] = int(n)
+        except ValueError:
+            raise SystemExit(f"FREEZE_QTY: '{part.strip()}' is not NAME=units")
+    return {k: v for k, v in out.items() if v > 0}
+
+
+FREEZE_QTY = _freeze()
+
 # Greeks
 RISK_FREE_RATE = float(_env("RISK_FREE_RATE", "0.055"))  # discounting only: options are priced off the market forward
 OPTION_CHAIN_STRIKES = int(_env("OPTION_CHAIN_STRIKES", "20"))  # strikes each side of ATM

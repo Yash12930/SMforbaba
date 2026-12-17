@@ -10,7 +10,7 @@ from datetime import datetime
 from .config import DATA_DIR
 from .greeks import IST
 from .hub import TickHub
-from .models import Instrument
+from .models import Instrument, max_order_qty
 from .providers.base import ProviderError
 
 STATE_FILE = DATA_DIR / "paper_state.json"
@@ -55,6 +55,9 @@ class PaperBroker:
     # -- orders -----------------------------------------------------------
     def place_order(self, inst: Instrument, side: str, qty: int, order_type: str,
                     price: float, trigger_price: float, product: str, tag: str | None = None) -> str:
+        cap = max_order_qty(inst)
+        if cap and qty > cap:  # as the exchange does: the caller slices bigger orders
+            raise ProviderError(f"quantity {qty} is above the freeze limit ({cap} per order) for {inst.symbol}")
         oid = uuid.uuid4().hex[:10].upper()
         order = {
             "id": oid, "time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), "symbol": inst.symbol,

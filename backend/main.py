@@ -24,7 +24,7 @@ from .analytics import Analytics
 from .forward import current_rate, forward, parity_tokens
 from .greeks import expiry_close, greeks, implied_vol, years_to_expiry
 from .hub import Client, TickHub
-from .models import price_error
+from .models import order_slices, price_error
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
 from .algos import AlgoEngine, AlgoError
@@ -67,9 +67,9 @@ class Desk:
         return self.broker is paper
 
     def _algo_place(self, token: int, side: str, qty: int, order_type: str, price: float, product: str,
-                    trigger_price: float = 0) -> str:
+                    trigger_price: float = 0, go=None) -> list[str]:
         return _place(OrderIn(token=token, side=side, qty=qty, order_type=order_type, price=price,
-                              trigger_price=trigger_price, product=product), self)
+                              trigger_price=trigger_price, product=product), self, go)
 
 
 desks = {"main": Desk("main", broker, config.DATA_DIR / "algos.json")}
@@ -581,8 +581,47 @@ def _by_tag(broker, tag: str) -> Optional[str]:
     return None
 
 
-def _send(v: dict, desk: Desk) -> str:
-    """Send one validated order. Each order carries a unique tag, so an error that leaves its fate unclear
+class PartlySent(HTTPException):
+    """A sliced order stopped part way: order_ids (sent_qty units) went out, the rest was not sent."""
+
+    def __init__(self, status: int, detail: str, order_ids: list[str], sent_qty: int) -> None:
+        super().__init__(status, detail)
+        self.order_ids, self.sent_qty = order_ids, sent_qty
+
+
+SLICE_GAP = 0.12  # seconds between a sliced order's slices on a live desk: Kite takes at most 10 orders a second
+
+
+def _send(v: dict, desk: Desk, go=None) -> list[str]:
+    """Send one validated order; its order ids. Above the freeze quantity it goes out as several orders (slices)
+    one after another. A slice that fails stops the rest: PartlySent if earlier slices went out (they stand).
+    go(): checked before each further slice; False (the algo was stopped) sends no more."""
+    qtys = order_slices(v["inst"], v["qty"])
+    ids: list[str] = []
+    for n, q in enumerate(qtys):
+        try:
+            if n:
+                if go is not None and not go():
+                    raise HTTPException(409, "stopped meanwhile")
+                if not desk.paper:
+                    time.sleep(SLICE_GAP)
+            ids.append(_send_one({**v, "qty": q}, desk))
+        except HTTPException as e:
+            if not ids:
+                raise
+            sent = sum(qtys[:n])
+            log.error("%s %s %s: slice %d of %d failed after %s went out: %s", v["side"], v["qty"],
+                      v["inst"].symbol, n + 1, len(qtys), ", ".join(ids), e.detail)
+            raise PartlySent(e.status_code, f"only {sent} of {v['qty']} sent (slice {n + 1} of {len(qtys)}: "
+                                            f"{e.detail}); order(s) {', '.join(ids)} stand", ids, sent)
+    if len(ids) > 1:
+        log.info("%s %s %s sent in %d slices (freeze quantity): %s", v["side"], v["qty"], v["inst"].symbol,
+                 len(ids), ", ".join(ids))
+    return ids
+
+
+def _send_one(v: dict, desk: Desk) -> str:
+    """Send one order (one slice). Each order carries a unique tag, so an error that leaves its fate unclear
     (a timeout after the broker accepted it) is settled from the order book, never by sending it again."""
     broker = desk.broker
     tag = "GD" + uuid.uuid4().hex[:18]  # Kite: alphanumeric, at most 20 characters
@@ -601,13 +640,15 @@ def _send(v: dict, desk: Desk) -> str:
     return str(oid)
 
 
-def _place(o: OrderIn, desk: Desk) -> str:
-    return _send(_validate(o, desk), desk)
+def _place(o: OrderIn, desk: Desk, go=None) -> list[str]:
+    return _send(_validate(o, desk), desk, go)
 
 
 @app.post("/api/orders")
 def place_order(o: OrderIn, request: Request):
-    return {"order_id": _place(o, _desk(request))}
+    """order_ids: one per slice (one unless above the freeze quantity); order_id: the first."""
+    ids = _place(o, _desk(request))
+    return {"order_id": ids[0], "order_ids": ids}
 
 
 BUY_SETTLE = 3.0                       # seconds a basket waits for its buys' first status before the sells
@@ -646,7 +687,8 @@ def _dead_buys(broker, ids: dict) -> dict:
 def place_basket(b: BasketIn, request: Request):
     """Every order is checked first; if any can't go, nothing is sent (400 listing each problem). Then buys go
     first, so hedges are in place before short legs. A buy that isn't placed (or is rejected right after) holds
-    back every sell: no short goes out without its hedge. results[].status: placed | failed | rejected | not sent."""
+    back every sell: no short goes out without its hedge. results[].status: placed | failed | rejected | not sent |
+    partly sent (an order above the freeze quantity whose later slices failed). order_ids: one per slice."""
     desk = _desk(request)
     _require_ready()
     if not b.orders:
@@ -669,24 +711,33 @@ def place_basket(b: BasketIn, request: Request):
             dead = _dead_buys(desk.broker, buys)
             if dead:
                 for r in results:
-                    if r.get("order_id") in dead:
-                        r.update(ok=False, status="rejected", error=dead[r["order_id"]])
-                failed = next(r["symbol"] for r in results if r.get("order_id") in dead)
+                    ids = r.get("order_ids") or []
+                    why = next((dead[i] if len(ids) == 1 else f"order {i} (slice {n + 1} of {len(ids)}) {dead[i]}"
+                                for n, i in enumerate(ids) if i in dead), None)
+                    if why:  # a sliced buy: one slice rejected is the hedge not (fully) in place
+                        r.update(ok=False, status="rejected", error=why)
+                failed = next(r["symbol"] for r in results if r["status"] == "rejected")
             buys = {}
         if v["side"] == "SELL" and failed is not None:
             results.append({**row, "ok": False, "status": "not sent", "error": f"BUY {failed} failed"})
             continue
         try:
-            oid = _send(v, desk)
-            results.append({**row, "ok": True, "status": "placed", "order_id": oid})
+            ids = _send(v, desk)
+            results.append({**row, "ok": True, "status": "placed", "order_id": ids[0], "order_ids": ids})
             if v["side"] == "BUY":
-                buys[oid] = True
+                buys.update(dict.fromkeys(ids, True))
+        except PartlySent as e:  # some slices out: not the order as asked, so like a failed one (holds back sells)
+            results.append({**row, "ok": False, "status": "partly sent", "error": e.detail,
+                            "order_id": e.order_ids[0], "order_ids": e.order_ids})
+            if v["side"] == "BUY" and failed is None:
+                failed = row["symbol"]
         except HTTPException as e:
             results.append({**row, "ok": False, "status": "failed", "error": e.detail})
             if v["side"] == "BUY" and failed is None:
                 failed = row["symbol"]
     count = lambda st: sum(r["status"] == st for r in results)
-    return {"results": results, "placed": count("placed"), "failed": count("failed") + count("rejected"),
+    return {"results": results, "placed": count("placed"),
+            "failed": count("failed") + count("rejected") + count("partly sent"),
             "not_sent": count("not sent")}
 
 
@@ -953,8 +1004,8 @@ def exit_position(body: ExitIn, request: Request):
                 and str(r.get("status")).upper() not in DONE_ST]
         if any(r["side"] == side and r["order_type"] == "MARKET" for r in mine):
             raise HTTPException(409, "a MARKET order closing this position is still open; check Orders")
-        oid = _place(OrderIn(token=inst.token, side=side, qty=abs(qty), order_type="MARKET", product=product), desk)
-    return {"order_id": oid, "side": side, "qty": abs(qty), "product": product,
+        ids = _place(OrderIn(token=inst.token, side=side, qty=abs(qty), order_type="MARKET", product=product), desk)
+    return {"order_id": ids[0], "order_ids": ids, "side": side, "qty": abs(qty), "product": product,
             "open_orders": [str(r["id"]) for r in mine]}
 
 

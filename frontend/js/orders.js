@@ -84,7 +84,7 @@ export function openTicket(inst, side = "BUY", opts = {}) {
     try {
       const body = orderBody();
       const r = await api("/api/orders", { method: "POST", body });
-      toast(`${s} ${instLabel(inst)} placed · #${r.order_id}`, "ok");
+      toast(`${s} ${instLabel(inst)} placed · #${(r.order_ids || [r.order_id]).join(", #")}`, "ok");
       close();
       refreshOrders();
     } catch (e) {

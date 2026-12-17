@@ -37,6 +37,9 @@ Safety
 - Orders are sent without holding the engine lock, so a slow broker call doesn't block Stop or Square off.
   Those bump the algo's generation: a step already sending sends nothing more. Edit / Delete wait for it.
 - An order missing from the broker's order book for 5 reads in a row counts as failed.
+- An order above the exchange freeze quantity goes out as several orders (slices): a leg's or a rule's order is
+  then a list of ids. It is filled once every slice is; if one fails, the others still open are cancelled and
+  the slices that filled count (the leg keeps that part open, so an exit closes it).
 """
 from __future__ import annotations
 
@@ -57,6 +60,7 @@ from .config import DATA_DIR
 from .expr.evaluator import Evaluator, ExprError, LOADING
 from .expr.formula import rule_bool
 from .greeks import IST
+from .models import max_order_qty
 
 log = logging.getLogger("algos")
 STATE_FILE = DATA_DIR / "algos.json"
@@ -107,6 +111,19 @@ def _price(v, what: str) -> float:
     if not math.isfinite(f):
         raise AlgoError(f"{what} must be a number")
     return f
+
+
+def _ids(ref) -> list[str]:
+    """An order reference as its ids: one order, or the slices of one above the freeze quantity (state saved
+    before slicing holds a single id)."""
+    if not ref:
+        return []
+    return [str(x) for x in ref] if isinstance(ref, (list, tuple)) else [str(ref)]
+
+
+def _ids_text(ref) -> str:
+    ids = _ids(ref)
+    return f"order {ids[0]}" if len(ids) == 1 else f"{len(ids)} orders (freeze quantity slices) {', '.join(ids)}"
 
 
 def _pick_row(rows: list[dict], product: str) -> dict:
@@ -214,6 +231,7 @@ class AlgoEngine:
         self._orders_at = 0.0
         self._orders: dict[str, dict] = {}
         self._misses: dict[str, int] = {}  # order id -> order book reads in a row it was missing from
+        self._gone: dict[str, tuple] = {}  # slice id -> (MISSING, row) while its order's other slices settle
         self._dirty_at = 0.0
         self._bak = self.state_file.with_name(self.state_file.name + ".bak")
         self._no_save = False  # a corrupt file couldn't be set aside: never write over it
@@ -586,7 +604,7 @@ class AlgoEngine:
                 l.update(status="pending", entry_price=None, exit_price=None, entry_order=None,
                          exit_order=None, exit_tries=0, note="", adjust=0, adjust_order=None,
                          adjusting=False, adjusted=False, adjust_failed=False, booked=0.0, adopted=False,
-                         product=a["product"], unsent=False, exit_wait=False)
+                         product=a["product"], unsent=False, exit_wait=False, part_sent=False)
                 l.pop("exit_qty", None)
             a.update(state="waiting", pnl=0.0, peak=None, realised=0.0, exit_reason=None)
             if held:
@@ -745,18 +763,22 @@ class AlgoEngine:
             if o["status"] == "sent" and not o.get("keep"):
                 todo.append((o["id"], f"{o['side']} {o['qty']} {o['symbol']} ({o['rule']})", o))
         done, names = a.setdefault("_cancelled", set()), []
-        for oid, what, o in todo:
-            known = self._orders.get(str(oid))
-            if not oid or str(oid) in done or (known and str(known.get("status", "")).upper() in FILLED + FAILED):
-                continue  # already final at the last read: nothing to cancel (a fill is tracked as usual)
-            try:
-                self._get_broker().cancel_order(str(oid))
-                done.add(str(oid))
-                names.append(f"{what} · order {oid}")
-                if o is not None:
-                    o["status"] = "cancelled"
-            except Exception as e:  # filled meanwhile (or the broker refused): the fill is tracked as usual
-                self._log(a, f"Could not cancel order {oid} ({what}): {getattr(e, 'detail', None) or e}", "warn", save=False)
+        for ref, what, o in todo:
+            gone = True  # every slice cancelled now: a rule order is then marked cancelled
+            for oid in _ids(ref):  # each slice of an order above the freeze quantity
+                known = self._orders.get(oid)
+                if oid in done or (known and str(known.get("status", "")).upper() in FILLED + FAILED):
+                    gone = gone and oid in done
+                    continue  # already final at the last read: nothing to cancel (a fill is tracked as usual)
+                try:
+                    self._get_broker().cancel_order(oid)
+                    done.add(oid)
+                    names.append(f"{what} · order {oid}")
+                except Exception as e:  # filled meanwhile (or the broker refused): the fill is tracked as usual
+                    gone = False
+                    self._log(a, f"Could not cancel order {oid} ({what}): {getattr(e, 'detail', None) or e}", "warn", save=False)
+            if o is not None and gone and _ids(ref):
+                o["status"] = "cancelled"
         if names:
             self._log(a, f"Cancelled {len(names)} unfilled order(s): {'; '.join(names)}", "warn", save=False)
         self._orders_at = 0
@@ -976,13 +998,13 @@ class AlgoEngine:
             if side == "SELL" and failed:
                 self._log(a, f"{label}: SELL {qty} {x['symbol']} not sent: BUY {failed} could not be placed", "error")
                 continue
-            oid = self._send(a, x, side, qty, label)
-            if oid:
+            ids, sent = self._send(a, x, side, qty, label)
+            if ids:  # qty: what went out (less than asked if a freeze quantity slice failed)
                 k = next((k for k, l in enumerate(a["legs"]) if l is link), None)
                 a["orders"] = (a.get("orders") or [])[-199:] + [{
-                    "id": oid, "rule": label, "side": side, "qty": qty, "symbol": x["symbol"], "product": x["product"],
-                    "leg": k, "status": "sent", "keep": bool(r.get("stop"))}]  # a stopping rule's orders aren't cancelled
-            elif side == "BUY":
+                    "id": ids, "rule": label, "side": side, "qty": sent, "symbol": x["symbol"], "token": x["token"],
+                    "product": x["product"], "leg": k, "status": "sent", "keep": bool(r.get("stop"))}]  # a stopping rule's orders aren't cancelled
+            if sent < qty and side == "BUY":
                 failed = x["symbol"]
 
     def _leg_for(self, a: dict, token: int) -> Optional[dict]:
@@ -1041,13 +1063,22 @@ class AlgoEngine:
         for o in a["orders"]:
             if o["status"] != "sent":
                 continue
-            st, b = self._order(o["id"])
-            if st in FILLED:
-                o.update(status="filled", price=float(b.get("avg_price") or 0))
+            st, b = self._group(a, o["id"], f"{o['side']} {o['qty']} {o['symbol']} ({o['rule']})")
+            # the slices of an order above the freeze quantity that filled, when another failed
+            part = int(b.get("filled_qty") or 0) if st in FAILED or st == MISSING else 0
+            if st in FILLED or part:
+                if part:
+                    o.update(status=st.lower(), filled=part)
+                    self._log(a, f"Order {st} for {o['side']} {o['qty']} {o['symbol']} ({o['rule']}): {b.get('message', '')}; "
+                                 f"{part} of {o['qty']} filled", "error")
+                else:
+                    o["status"] = "filled"
+                o["price"] = float(b.get("avg_price") or self._ltp(o.get("token") or 0) or 0)
+                q = part or o["qty"]
                 l = a["legs"][o["leg"]] if o.get("leg") is not None and o["leg"] < len(a["legs"]) else None
                 if l is not None and l["status"] == "open" and l["entry_price"] is not None:
-                    self._apply_delta(a, l, o["price"], o["qty"] if o["side"] == "BUY" else -o["qty"])
-                else:
+                    self._apply_delta(a, l, o["price"], q if o["side"] == "BUY" else -q)
+                elif not part:
                     self._log(a, f"Filled: {o['side']} {o['qty']} {o['symbol']} @ {o['price']:.2f} ({o['rule']})", notify="fill")
             elif st in FAILED or st == MISSING:
                 o["status"] = st.lower()
@@ -1083,40 +1114,95 @@ class AlgoEngine:
             return MISSING, {"message": "order not found at broker"}
         return "", {}
 
-    def _open_at_broker(self, oid) -> bool:
-        """Whether an order may still fill, from the last read (no side effects): unknown counts as open."""
-        o = self._orders.get(str(oid))
-        if o:
-            st = str(o.get("status", "")).upper()
-            return st not in FILLED and st not in FAILED
-        return self._misses.get(str(oid), 0) < MISS_READS
+    def _open_at_broker(self, ref) -> bool:
+        """Whether an order (any of its slices) may still fill, from the last read (no side effects): unknown
+        counts as open."""
+        for oid in _ids(ref):
+            o = self._orders.get(oid)
+            if o:
+                st = str(o.get("status", "")).upper()
+                if st not in FILLED and st not in FAILED:
+                    return True
+            elif self._misses.get(oid, 0) < MISS_READS and oid not in self._gone:
+                return True
+        return False
 
-    def _send(self, a: dict, l: dict, side: str, qty: int, what: str) -> Optional[str]:
-        """One order, placed without holding the engine lock. If Stop / Square off came in meanwhile (a new
-        generation), the order that was in flight is still returned for the caller to record, and the algo is
-        marked stale: the next _send or _check raises _Abandon, so nothing more goes out."""
+    def _group(self, a: dict, ref, what: str) -> tuple[str, dict]:
+        """Status of an order kept as a list of ids (the slices of one order; a list of one when not sliced), as
+        _order gives for one id. COMPLETE once every slice is, with avg_price weighted by quantity and
+        filled_qty. If a slice failed (or went missing), the slices still open are cancelled (logged) and, once
+        none is open, the failed status is returned with what did fill (filled_qty, avg_price). A single id (state
+        saved before slicing) is just _order, as before (a part fill of a failed order isn't counted)."""
+        if not isinstance(ref, (list, tuple)):
+            st, o = self._order(ref)
+            return st, {k: v for k, v in o.items() if k != "filled_qty"}
+        rows = []
+        for oid in _ids(ref):
+            st, o = self._gone.get(oid) or self._order(oid)
+            if st == MISSING:  # _order says so once; remembered while the other slices settle
+                self._gone[oid] = (st, o)
+            rows.append((oid, st, o))
+        bad = [(oid, st, o) for oid, st, o in rows if st in FAILED or st == MISSING]
+        live = [oid for oid, st, o in rows if st not in FILLED and st not in FAILED and st != MISSING]
+        if bad and live:
+            done = a.setdefault("_cancelled", set())
+            todo = [oid for oid in live if oid not in done]
+            if todo:
+                self._log(a, f"{what}: slice {bad[0][0]} {bad[0][1].lower()}; cancelling the {len(todo)} other "
+                             f"slice(s) still open: {', '.join(todo)}", "error", save=False)
+            for oid in todo:
+                done.add(oid)
+                try:
+                    self._get_broker().cancel_order(oid)
+                except Exception as e:  # filled meanwhile: counted as filled
+                    self._log(a, f"Could not cancel order {oid} ({what}): {getattr(e, 'detail', None) or e}", "warn", save=False)
+            self._orders_at = 0
+        if live:
+            return "", {}
+        fills = [(int(o.get("filled_qty") or o.get("qty") or 0), float(o.get("avg_price") or 0))
+                 for _, st, o in rows if st in FILLED]
+        qty = sum(q for q, _ in fills)
+        avg = sum(q * px for q, px in fills) / qty if qty and all(px for _, px in fills) else None
+        for oid, _, _ in rows:
+            self._gone.pop(oid, None)
+        if not bad:
+            return FILLED[0], {"avg_price": avg, "filled_qty": qty}
+        # the cause: a slice that failed by itself, not one cancelled because of it
+        mine = a.get("_cancelled") or set()
+        oid, st, o = next((b for b in bad if b[0] not in mine), bad[0])
+        msg = o.get("message", "") if len(rows) == 1 else f"slice {oid}: {o.get('message', '')}"
+        return st, {"message": msg, "avg_price": avg, "filled_qty": qty}
+
+    def _send(self, a: dict, l: dict, side: str, qty: int, what: str) -> tuple[Optional[list[str]], int]:
+        """One order, placed without holding the engine lock: (its ids, units sent), (None, 0) if nothing went
+        out. Above the freeze quantity it is several orders (slices); if a slice fails, the ones before it stand
+        and units sent is less than qty. If Stop / Square off came in meanwhile (a new generation), no further
+        slice goes out, what was in flight is still returned for the caller to record, and the algo is marked
+        stale: the next _send or _check raises _Abandon, so nothing more goes out."""
         self._check(a)
         gen, msg = a.get("_gen", 0), ""
         a["_busy"] = True  # Edit / Delete / Start / rule Square off are refused until it is back
         self.lock.release()  # don't block the API while the broker call is in flight
         try:
             # a leg's entry and a basket's order keep their own type and price; everything else is a market order
-            oid = str(self._place(l["token"], side, qty, l.get("order_type") or "MARKET", float(l.get("price") or 0),
-                                  l.get("product") or a["product"], float(l.get("trigger_price") or 0)))
+            ids = _ids(self._place(l["token"], side, qty, l.get("order_type") or "MARKET", float(l.get("price") or 0),
+                                   l.get("product") or a["product"], float(l.get("trigger_price") or 0),
+                                   go=lambda: a.get("_gen", 0) == gen))
+            sent = qty
         except Exception as e:
             msg = getattr(e, "detail", None) or str(e)
-            oid = None
+            ids, sent = _ids(getattr(e, "order_ids", None)) or None, int(getattr(e, "sent_qty", 0) or 0)
         finally:
             self.lock.acquire()
             a["_busy"] = False
         if a.get("_gen", 0) != gen:
             a["_stale"] = True
-        if oid:
-            self._log(a, f"{what}: {side} {qty} {l['symbol']}{_type_text(l)} · {l.get('product') or a['product']} · order {oid}",
-                      notify="order")
-        else:
+        if ids:
+            self._log(a, f"{what}: {side} {sent} {l['symbol']}{_type_text(l)} · {l.get('product') or a['product']} · "
+                         f"{_ids_text(ids)}", notify="order")
+        if sent < qty:
             self._log(a, f"{what} FAILED for {l['symbol']}: {msg}", "error")
-        return oid
+        return ids, sent
 
     @staticmethod
     def _check(a: dict) -> None:
@@ -1146,19 +1232,28 @@ class AlgoEngine:
             if side == "SELL" and failed:
                 unsent.append(l)
                 continue
+            want = abs(l["adjust"]) if l["status"] == "open" else abs(l["qty"])
             if l["status"] == "open":  # held position: the order as typed
-                oid = self._send(a, l, side, abs(l["adjust"]), "Order on held position")
-                if oid:
-                    l.update(adjust_order=oid, adjusting=True, status="entering")
+                ids, sent = self._send(a, l, side, want, "Order on held position")
+                if ids:
+                    l.update(adjust_order=ids, adjusting=True, status="entering")
                 else:
                     l.update(adjust_failed=True, note="order on held position failed")
             else:
-                oid = self._send(a, l, l["side"], abs(l["qty"]), "Entry")
-                if oid:
-                    l.update(entry_order=oid, status="entering")
+                ids, sent = self._send(a, l, l["side"], want, "Entry")
+                if ids:
+                    l.update(entry_order=ids, status="entering")
                 else:
                     l.update(status="error", note="entry order failed")
-            if not oid and side == "BUY":
+            if ids and sent < want:
+                # a freeze quantity slice failed: the leg is what went out, and counts as failed to enter
+                sign = 1 if side == "BUY" else -1
+                l.update(part_sent=True, note=f"only {sent} of {want} sent: a slice failed")
+                if l["status"] == "entering" and l.get("adjusting"):
+                    l["adjust"] = sign * sent
+                else:
+                    l["qty"] = sign * sent
+            if sent < want and side == "BUY":
                 failed = l["symbol"]
         self._check(a)
         if unsent:
@@ -1251,11 +1346,11 @@ class AlgoEngine:
             side = "SELL" if l["qty"] > 0 else "BUY"
             l["exit_wait"] = False
             mkt = {**l, "order_type": "MARKET", "price": 0, "trigger_price": 0, "product": k[1]}  # exits are always at market
-            oid = self._send(a, mkt, side, qty, "Exit")
+            ids, sent = self._send(a, mkt, side, qty, "Exit")
             l["exit_tries"] += 1
-            if oid:
-                signed = qty if l["qty"] > 0 else -qty
-                l.update(exit_order=oid, status="exiting", exit_qty=signed)
+            if ids:  # sent < qty: a freeze quantity slice failed; the rest is exited again once these fill
+                signed = sent if l["qty"] > 0 else -sent
+                l.update(exit_order=ids, status="exiting", exit_qty=signed, exit_short=sent < qty)
                 held[k] = h - signed  # the next leg on this contract only sees what is left
             else:
                 l["note"] = "exit order failed"
@@ -1280,37 +1375,59 @@ class AlgoEngine:
         # cancelled by Stop / Square off: expected, so not an error
         lvl = lambda st: "warn" if st == "CANCELLED" and a["state"] in ("exiting", "stopped") else "error"
         why = lambda st, o: "order not found at broker" if st == MISSING else f"{st.lower()}: {o.get('message', '')}"
+        px_of = lambda o, l: float(o.get("avg_price") or self._ltp(l["token"]) or 0)
+        # a sliced order (above the freeze quantity) with a failed slice: the slices that did fill
+        part = lambda st, o: int(o.get("filled_qty") or 0) if st in FAILED or st == MISSING else 0
         for l in a["legs"]:
             if l["status"] == "entering" and l.get("adjusting"):
-                st, o = self._order(l["adjust_order"])
+                st, o = self._group(a, l["adjust_order"], f"order on held {l['symbol']}")
                 if st in FILLED:
                     l.update(adjusting=False, adjusted=True)
-                    self._apply_delta(a, l, float(o.get("avg_price") or self._ltp(l["token"]) or 0), l["adjust"])
+                    self._apply_delta(a, l, px_of(o, l), l["adjust"])
                 elif st in FAILED or st == MISSING:
                     l.update(status="open", adjusting=False, adjust_failed=True, note=f"order {why(st, o)}")
                     self._log(a, f"Order on held position {st} for {l['symbol']}: {o.get('message', '')}", lvl(st))
+                    if part(st, o):
+                        self._apply_delta(a, l, px_of(o, l), part(st, o) * (1 if l["adjust"] > 0 else -1))
             elif l["status"] == "entering":
-                st, o = self._order(l["entry_order"])
-                if st in FILLED:
-                    l["entry_price"] = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
+                st, o = self._group(a, l["entry_order"], f"entry {l['symbol']}")
+                if st in FILLED or part(st, o):
+                    l["entry_price"] = px_of(o, l)
                     l["status"] = "open"
-                    self._log(a, f"Entry filled: {l['symbol']} @ {l['entry_price']:.2f}", notify="fill")
+                    if part(st, o):  # what filled is an open position: the leg keeps it, so an exit closes it
+                        l.update(qty=part(st, o) * (1 if l["qty"] > 0 else -1), part_sent=True,
+                                 note=f"entry {why(st, o)}; {part(st, o)} filled")
+                        self._log(a, f"Entry {st} for {l['symbol']}: {o.get('message', '')}; {part(st, o)} filled "
+                                     f"@ {l['entry_price']:.2f} and kept as the leg", lvl(st))
+                    else:
+                        self._log(a, f"Entry filled: {l['symbol']} @ {l['entry_price']:.2f}", notify="fill")
                 elif st in FAILED or st == MISSING:
                     l.update(status="error", note=f"entry {why(st, o)}")
                     self._log(a, f"Entry {st} for {l['symbol']}: {o.get('message', '')}", lvl(st))
             elif l["status"] == "exiting":
-                st, o = self._order(l["exit_order"])
-                if st in FILLED:
-                    px = float(o.get("avg_price") or self._ltp(l["token"]) or 0)
+                st, o = self._group(a, l["exit_order"], f"exit {l['symbol']}")
+                xq = l.get("exit_qty", l["qty"])
+                short = st in FILLED and l.get("exit_short")  # a slice wasn't sent: the rest is still held
+                if st in FILLED and not short:
+                    px = px_of(o, l)
                     l.update(exit_price=px, status="closed")
-                    got = (px - l["entry_price"]) * l.get("exit_qty", l["qty"]) * l.get("multiplier", 1)
+                    got = (px - l["entry_price"]) * xq * l.get("multiplier", 1)
                     self._book(a, l, got)
-                    self._log(a, f"Exit filled: {l['symbol']} {l.get('exit_qty', l['qty']):+d} @ {px:.2f}"
+                    self._log(a, f"Exit filled: {l['symbol']} {xq:+d} @ {px:.2f}"
                                  + ("" if l.get("adopted") else f" (entry {l['entry_price']:.2f}): ₹{got + l.get('booked', 0.0):,.2f}"),
                               notify="fill")
+                elif short or part(st, o):
+                    # some of the exit filled: that part is booked, the rest stays open and is exited again
+                    done = int(o.get("filled_qty") or 0)
+                    l.update(status="open", exit_short=False, note=f"exit: {done} filled, the rest not")
+                    l.pop("exit_qty", None)
+                    if not short:
+                        self._log(a, f"Exit {st} for {l['symbol']}: {o.get('message', '')}; {done} filled", lvl(st))
+                    self._apply_delta(a, l, px_of(o, l), done * (-1 if xq > 0 else 1))
                 elif st in FAILED or st == MISSING:
                     l["status"] = "open"
                     l["note"] = f"exit {why(st, o)}"
+                    l.pop("exit_qty", None)  # nothing closed: a later close counts the whole leg
                     self._log(a, f"Exit {st} for {l['symbol']}: {o.get('message', '')}", lvl(st))
 
     def _finish(self, a: dict, why: str) -> None:
@@ -1378,7 +1495,8 @@ class AlgoEngine:
                 if why:
                     self._go_exiting(a, why, f"Exit while entering: {why}", notify="condition")
                 return
-            bad = [l for l in legs if l["status"] in ("error", "unsent") or l.get("adjust_failed") or l.get("unsent")]
+            bad = [l for l in legs if l["status"] in ("error", "unsent") or l.get("adjust_failed") or l.get("unsent")
+                   or l.get("part_sent")]
             if bad:
                 self._set_stopped(a, f"{len(bad)} leg(s) failed to enter. Algo stopped; filled legs are still open. "
                                      "Exit them or restart the algo to monitor them.", "error")
@@ -1473,7 +1591,9 @@ class AlgoEngine:
                     pnl = (ltp - l["entry_price"]) * l["qty"] * l.get("multiplier", 1)
                 if pnl is not None:
                     pnl += l.get("booked", 0.0)  # booked earlier, when an order cut this leg's size
-            legs.append({**l, "ltp": ltp, "pnl": round(pnl, 2) if pnl is not None else None})
+            inst = self.data.instruments.get(l["token"])
+            legs.append({**l, "ltp": ltp, "pnl": round(pnl, 2) if pnl is not None else None,
+                         "max_qty": max_order_qty(inst) if inst else None})  # above it: sent in slices
         v["legs"] = legs
         if a["state"] in ("running", "stopped", "exiting") or (a["state"] == "waiting" and any(l["status"] == "open" for l in a["legs"])):
             v["pnl"] = self._pnl(a)

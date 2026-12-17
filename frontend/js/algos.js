@@ -143,7 +143,7 @@ const ruleForm = (r) => ({ name: r.name, when: r.when, then: r.then, times: r.ti
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
-    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held,
+    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held, max_qty: l.max_qty || null,
       order_type: l.order_type || "MARKET", price: l.price || 0, trigger_price: l.trigger_price || 0 })),
     rules: (a.rules || []).map(ruleForm), entry_rules: (a.entry_rules || []).map(ruleForm),
     entry_join: a.entry_join || "or", exit_join: a.exit_join || "or",
@@ -264,10 +264,13 @@ async function action(kind) {
       // a held leg's order goes in the product of the position it adopts
       const heldProd = (l) => { const rs = A.posRows?.get(Number(l.token)); return rs?.length ? String(pickRow(rs, f.product).product || f.product).toUpperCase() : f.product; };
       const orders = [];
+      // above the exchange freeze quantity an order goes out as several orders
+      const sliced = (l, q) => (l.max_qty && Math.abs(q) > l.max_qty ? `, as ${Math.ceil(Math.abs(q) / l.max_qty)} orders of up to ${int(l.max_qty)}` : "");
       for (const l of f.legs) {
-        if (!l.held) { orders.push(`${l.side} ${int(l.lots * (l.lot_size || 1))} ${l.symbol} ${typeText(l)} ${f.product}${vsLtp(l, l.side)} (new trade)`); continue; }
+        const q = l.lots * (l.lot_size || 1);
+        if (!l.held) { orders.push(`${l.side} ${int(q)} ${l.symbol} ${typeText(l)} ${f.product}${vsLtp(l, l.side)} (new trade${sliced(l, q)})`); continue; }
         const p = heldPlan(l);
-        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} ${typeText(l)} ${heldProd(l)}${vsLtp(l, p.order > 0 ? "BUY" : "SELL")} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"})`);
+        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} ${typeText(l)} ${heldProd(l)}${vsLtp(l, p.order > 0 ? "BUY" : "SELL")} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"}${sliced(l, p.order)})`);
       }
       const lines = [
         `Entry: ${f.entry_rules.length ? `when ${f.entry_rules.length > 1 ? (f.entry_join === "and" ? "ALL entry rules are" : "ANY entry rule is") : "the entry rule is"} TRUE` : "now, at Start"}`,
