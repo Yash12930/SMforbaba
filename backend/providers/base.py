@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from datetime import date, datetime
 from typing import Optional
 
@@ -35,6 +36,8 @@ class Provider:
         self._subscribed: set[int] = set()
         self._sub_lock = threading.Lock()
         self._start_lock = threading.Lock()
+        self._hist_lock = threading.Lock()
+        self._hist_next = 0.0
 
     # -- lifecycle ------------------------------------------------------
     def is_authenticated(self) -> bool:
@@ -106,6 +109,18 @@ class Provider:
     def quotes(self, tokens: list[int]) -> dict[int, dict]:
         """REST snapshot, normalised like hub ticks. Also pushed into the hub."""
         raise NotImplementedError
+
+    def hist_wait(self, weight: float = 1) -> None:
+        """Background history fetchers (Analytics, Movers) take turns at hist_rate between them; the Chart tab's
+        own calls get the rest of the limit. A call of weight 2 takes two turns: that fetcher goes at half the rate."""
+        if not self.hist_rate:
+            return
+        with self._hist_lock:
+            now = time.time()
+            at = max(now, self._hist_next)
+            self._hist_next = at + weight / self.hist_rate
+        if at > now:
+            time.sleep(at - now)
 
     def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
         """Rows of {time (epoch seconds, UTC), open, high, low, close, volume} (+ oi for F&O)."""

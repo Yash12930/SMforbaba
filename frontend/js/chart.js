@@ -1,6 +1,6 @@
 // Live candlestick chart (TradingView lightweight-charts v4).
 import { api, Feed, on } from "./api.js";
-import { px, pct, cls, instLabel, toast } from "./fmt.js";
+import { px, pct, cls, instLabel, toast, el } from "./fmt.js";
 import { openTicket } from "./orders.js";
 
 const IST = 19800; // seconds; lightweight-charts renders UTC, so shift times to show IST
@@ -15,6 +15,12 @@ let lastBar = null;
 let lastCumVol = null;
 let defaultInst = null;
 let loadSeq = 0;
+let loadTimer = null;
+// candles already loaded, per instrument and interval: drawn at once when you come back within the same candle
+// (every earlier candle is final then; the current one follows the ticks), and always replaced by a fresh load
+const cache = new Map();   // "token:interval" -> {at: ms loaded, rows (times shifted to IST)}
+const CACHE_MAX = 40;
+const FETCH_DELAY = 120;   // ms: clicking through intervals / instruments only fetches the one you stop on
 
 export function initChart(niftyInst, sensexInst = null) {
   defaultInst = niftyInst;
@@ -48,12 +54,43 @@ export function initChart(niftyInst, sensexInst = null) {
       load();
     }));
   document.getElementById("chart-nifty").addEventListener("click", () => showInstrument(defaultInst));
+  initSearch();
   document.getElementById("chart-buy").addEventListener("click", () => current && openTicket(current, "BUY"));
   document.getElementById("chart-sell").addEventListener("click", () => current && openTicket(current, "SELL"));
 
   Feed.onTicks(onTicks);
   on("chart", (inst) => showInstrument(inst));
   showInstrument(niftyInst);
+}
+
+// any instrument: type a name, pick from the list (arrow keys and Enter work too)
+function initSearch() {
+  const input = document.getElementById("chart-q"), box = document.getElementById("chart-results");
+  let timer = null, results = [], sel = 0;
+  const close = () => { box.classList.add("hidden"); results = []; };
+  const pick = (i) => { close(); input.value = ""; input.blur(); showInstrument(i); };
+  const draw = () => {
+    box.replaceChildren(...(results.length ? results.map((i, k) => el("div", { class: `res ${k === sel ? "sel" : ""}`, onmousedown: (e) => { e.preventDefault(); pick(i); } },
+      el("span", { class: "kind" }, i.kind), el("span", { class: "sym" }, instLabel(i)), el("span", { class: "muted" }, i.exchange)))
+      : [el("div", { class: "empty" }, "No results")]));
+    box.classList.remove("hidden");
+  };
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    const q = input.value.trim();
+    if (!q) { close(); return; }
+    timer = setTimeout(async () => {
+      try { results = await api(`/api/search?q=${encodeURIComponent(q)}&limit=25&options=true`); sel = 0; draw(); } catch (e) { toast(e.message, "err"); }
+    }, 150);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { close(); input.blur(); return; }
+    if (!results.length) return;
+    if (e.key === "ArrowDown") { sel = Math.min(sel + 1, results.length - 1); draw(); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { sel = Math.max(sel - 1, 0); draw(); e.preventDefault(); }
+    else if (e.key === "Enter") pick(results[sel]);
+  });
+  input.addEventListener("blur", () => setTimeout(close, 150));
 }
 
 export function showInstrument(inst) {
@@ -66,29 +103,59 @@ export function showInstrument(inst) {
   load();
 }
 
-async function load() {
+function load() {
   if (!current) return;
+  const key = `${current.token}:${interval}`, token = current.token, iv = interval;
   const seq = ++loadSeq;
-  try {
-    const res = await api(`/api/candles?token=${current.token}&interval=${interval}`);
-    if (seq !== loadSeq) return; // a newer request superseded this one
-    const rows = res.candles.map((c) => ({ ...c, time: c.time + IST }));
-    candleSeries.setData(rows.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
-    const hasVol = rows.some((r) => r.volume);
-    volSeries.setData(hasVol ? rows.map((r) => ({ time: r.time, value: r.volume, color: r.close >= r.open ? "rgba(31,185,74,.35)" : "rgba(235,98,99,.35)" })) : []);
-    lastBar = rows.length ? { ...rows[rows.length - 1] } : null;
-    lastCumVol = null;
-    chart.timeScale().fitContent();
-    if (rows.length > 150) chart.timeScale().setVisibleLogicalRange({ from: rows.length - 150, to: rows.length + 5 });
-    renderLegend(lastBar);
-    const t = Feed.get(current.token);
-    if (t) onTicks([t]);
-  } catch (e) {
-    candleSeries.setData([]);
-    volSeries.setData([]);
-    lastBar = null;
-    toast(`Chart: ${e.message}`, "err");
+  const c = cache.get(key);
+  // still inside the candle that was the latest when it loaded (a day for 1D)
+  const nowShifted = Math.floor(Date.now() / 1000) + IST;
+  const hit = c && bucketFor(nowShifted) === bucketFor(Math.floor(c.at / 1000) + IST) ? c.rows : null;
+  if (hit) draw(hit, true);
+  clearTimeout(loadTimer);
+  loadTimer = setTimeout(async () => {
+    try {
+      const res = await api(`/api/candles?token=${token}&interval=${iv}`);
+      const rows = res.candles.map((c) => ({ ...c, time: c.time + IST }));
+      cache.delete(key);
+      cache.set(key, { at: Date.now(), rows });
+      if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+      if (seq !== loadSeq) return; // you moved on to another chart meanwhile
+      draw(rows, !hit);            // a quiet refresh keeps where you scrolled / zoomed to
+    } catch (e) {
+      if (seq !== loadSeq) return;
+      if (hit) { cache.delete(key); toast(`Chart: couldn't refresh (${e.message}); showing the candles loaded earlier`, "err"); return; }
+      candleSeries.setData([]);
+      volSeries.setData([]);
+      lastBar = null;
+      toast(`Chart: ${e.message}`, "err");
+    }
+  }, hit ? 0 : FETCH_DELAY);
+}
+
+let shown = 0;  // bars drawn
+function draw(rows, resetView) {
+  const ts = chart.timeScale();
+  // a quiet refresh keeps the view: still following the latest candle if it was, else the same stretch of time
+  const lr = resetView ? null : ts.getVisibleLogicalRange();
+  const atEnd = lr && lr.to >= shown - 1;
+  const keep = lr && !atEnd ? ts.getVisibleRange() : null;
+  const grew = rows.length - shown;
+  candleSeries.setData(rows.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
+  const hasVol = rows.some((r) => r.volume);
+  volSeries.setData(hasVol ? rows.map((r) => ({ time: r.time, value: r.volume, color: r.close >= r.open ? "rgba(31,185,74,.35)" : "rgba(235,98,99,.35)" })) : []);
+  lastBar = rows.length ? { ...rows[rows.length - 1] } : null;
+  lastCumVol = null;
+  shown = rows.length;
+  if (atEnd) ts.setVisibleLogicalRange({ from: lr.from + grew, to: lr.to + grew });
+  else if (keep) ts.setVisibleRange(keep);
+  else {
+    ts.fitContent();
+    if (rows.length > 150) ts.setVisibleLogicalRange({ from: rows.length - 150, to: rows.length + 5 });
   }
+  renderLegend(lastBar);
+  const t = Feed.get(current.token);
+  if (t) onTicks([t]);
 }
 
 function bucketFor(tsShifted) {

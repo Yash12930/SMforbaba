@@ -67,6 +67,7 @@
             <button data-iv="1m">1m</button><button data-iv="5m" class="on">5m</button><button data-iv="15m">15m</button><button data-iv="1h">1h</button><button data-iv="1D">1D</button>
           </div>
           <div class="spacer"></div>
+          <div class="chart-search"><input class="field" id="chart-q" placeholder="Chart: index, stock, future, option" autocomplete="off"><div class="search-results hidden" id="chart-results"></div></div>
           <button class="btn small" id="chart-nifty">NIFTY 50</button>
           <button class="btn small hidden" id="chart-sensex">SENSEX</button>
           <button class="btn small buy hidden" id="chart-buy">Buy</button>
@@ -172,6 +173,7 @@
           </span>
           <div class="spacer"></div>
           <span class="muted" id="an-status" style="font-size:12px"></span>
+          <details class="an-panels" id="an-panels"><summary class="btn small" title="Show or hide panels">Panels</summary><div class="an-menu" id="an-panels-menu"></div></details>
         </div>
         <div class="an-body">
           <div id="an-oi"></div>
@@ -206,8 +208,8 @@
           <input class="field num" id="mv-pct" type="number" min="0" step="0.25" style="width:70px">
           <span class="muted">% or more in the last</span>
           <input class="field num" id="mv-minutes" type="number" min="1" step="1" style="width:64px">
-          <span class="muted">minutes</span>
-          <div class="seg" id="mv-minute-presets"><button data-m="1">1</button><button data-m="3">3</button><button data-m="5">5</button><button data-m="15">15</button><button data-m="30">30</button><button data-m="60">60</button></div>
+          <div class="seg" id="mv-unit" title="Minutes / hours: up to 24 hours back. Days: since the close that many sessions ago."><button data-u="min">minutes</button><button data-u="hours">hours</button><button data-u="days">days</button></div>
+          <div class="seg" id="mv-minute-presets"></div>
           <div class="spacer"></div>
           <label class="muted" style="font-size:12px"><input type="checkbox" id="mv-auto"> auto-refresh</label>
           <button class="btn small" id="mv-refresh">Refresh</button>

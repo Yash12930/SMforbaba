@@ -1,7 +1,7 @@
 // Watchlists (user lists + the F&O universe), your positions and orders, and instrument search.
-import { api, Feed, emit } from "./api.js";
+import { api, Feed, emit, showChart } from "./api.js";
 import { px, pct, cls, el, instLabel, toast, flash, expiryLabel } from "./fmt.js";
-import { openTicket, showBook, algoButton, basketButton, basketItem } from "./orders.js";
+import { openTicket, showBook, algoButton, basketButton, basketItem, chartButton } from "./orders.js";
 import { addToBasket } from "./baskets.js";
 import { addToAlgo } from "./algos.js";
 
@@ -87,6 +87,7 @@ function renderList(w) {
     return row(i, instLabel(i), sub, [
       ...(i.tradable ? [el("button", { class: "act b", title: "Buy", onclick: (e) => { e.stopPropagation(); openTicket(i, "BUY"); } }, "B"),
         el("button", { class: "act s", title: "Sell", onclick: (e) => { e.stopPropagation(); openTicket(i, "SELL"); } }, "S")] : []),
+      chartButton(i),
       algoButton(() => addToAlgo(i)),
       ...(i.tradable ? [basketButton(() => addToBasket([basketItem(i)], instLabel(i)))] : []),
       el("button", { class: "act", title: "Remove", onclick: (e) => { e.stopPropagation(); removeItem(w, it.key); } }, "×"),
@@ -173,13 +174,13 @@ function paintFno() {
     if (fut) tokens.push(fut.token);
     const futCell = el("span", { class: "num", dataset: { fut: fut ? fut.token : "" } }, "-");
     const sub = el("span", { title: fut ? `${fut.symbol} · expiry ${expiryLabel(fut.expiry)}` : "" }, fut ? "FUT " : "", futCell, ` · lot ${r.lot_size ?? "-"}`);
-    const node = row(show, r.name, sub, fut ? [
+    const node = row(show, r.name, sub, [chartButton(show), ...(fut ? [
       el("button", { class: "act b", title: `Buy ${fut.symbol}`, onclick: (e) => { e.stopPropagation(); openTicket(fut, "BUY"); } }, "B"),
       el("button", { class: "act s", title: `Sell ${fut.symbol}`, onclick: (e) => { e.stopPropagation(); openTicket(fut, "SELL"); } }, "S"),
       algoButton(() => addToAlgo(fut)),
       basketButton(() => addToBasket([basketItem(fut)], fut.symbol)),
       el("button", { class: "act", title: "Add to watchlist", onclick: (e) => { e.stopPropagation(); pickListAndAdd(show); } }, "+"),
-    ] : []);
+    ] : [])]);
     if (fut) {
       if (!cells.has(fut.token)) cells.set(fut.token, []);
       cells.get(fut.token).push({ ltp: futCell, chg: null, row: null, last: null });
@@ -240,6 +241,7 @@ function initSearch() {
       onmousedown: (e) => { e.preventDefault(); emit("chart", i); close(); input.value = ""; },
     },
     el("span", { class: "kind" }, i.kind), el("span", { class: "sym" }, instLabel(i)),
+    el("button", { class: "act w", title: "Open chart", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; showChart(i); } }, "Chart"),
     i.tradable ? el("button", { class: "act b", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); openTicket(i, "BUY"); } }, "B") : null,
     i.tradable ? el("button", { class: "act s", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); openTicket(i, "SELL"); } }, "S") : null,
     el("button", { class: "act w", title: "Add to algo", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; addToAlgo(i); } }, "Algo"),

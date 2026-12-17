@@ -78,3 +78,5 @@ export const Feed = new FeedClient();
 const bus = new EventTarget();
 export const emit = (name, detail) => bus.dispatchEvent(new CustomEvent(name, { detail }));
 export const on = (name, fn) => bus.addEventListener(name, (e) => fn(e.detail));
+// open an instrument's chart and switch to the Chart tab
+export const showChart = (inst) => { emit("chart", inst); document.querySelector('#main-tabs [data-view="chart"]')?.click(); };

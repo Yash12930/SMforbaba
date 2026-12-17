@@ -12,6 +12,10 @@ export async function loadBaskets() {
   return B.list;
 }
 export const getBaskets = () => B.list;
+// the Baskets tab has unsaved edits to this basket
+export const basketDirty = (id) => B.dirty && B.form?.id === id;
+// save them before something else (an algo) uses the basket; false if they couldn't be saved
+export const saveBasketEdits = async (id) => (basketDirty(id) ? save(true) : true);
 
 // ---------------------------------------------------------------- margin (from Kite)
 const rupees = (v) => `₹${int(Math.round(v))}`;

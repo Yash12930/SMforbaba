@@ -25,7 +25,7 @@ from .hub import Client, TickHub
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
 from .algos import AlgoEngine, AlgoError
-from .scanner import UNIVERSES, Scanner
+from .scanner import MAX_DAYS, MAX_MINUTES, UNIVERSES, Scanner
 from .expr.evaluator import Evaluator
 from .expr.functions import reference as function_reference
 
@@ -791,17 +791,18 @@ def get_holdings(request: Request):
 
 
 @app.get("/api/scanner")
-def scan(universe: str = "fno", minutes: float = 5, pct: float = 2, direction: str = "up"):
+def scan(universe: str = "fno", minutes: float = 5, pct: float = 2, direction: str = "up", days: int = 0):
+    """Moved pct% in the last `minutes`, or (days > 0) since the close `days` sessions ago."""
     _require_ready()
     try:
-        return scanner.scan(universe, minutes, pct, direction)
+        return scanner.scan_days(universe, days, pct, direction) if days > 0 else scanner.scan(universe, minutes, pct, direction)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
 
 @app.get("/api/scanner/universes")
 def scan_universes():
-    return {"universes": UNIVERSES, "max_minutes": config.SCAN_MAX_MINUTES, "interval": config.SCAN_INTERVAL}
+    return {"universes": UNIVERSES, "max_minutes": MAX_MINUTES, "max_days": MAX_DAYS, "interval": config.SCAN_INTERVAL}
 
 
 @app.post("/api/paper/reset")

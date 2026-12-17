@@ -1,7 +1,7 @@
 // Algos: legs plus entry / exit rules (custom formulas, joined by AND or OR); the server monitors and acts on them.
 import { api, Feed } from "./api.js";
 import { px, int, cls, signed, el, toast, instLabel, expiryLabel, pick } from "./fmt.js";
-import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort } from "./baskets.js";
+import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort, basketDirty, saveBasketEdits } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
 
@@ -199,9 +199,13 @@ function payload() {
 
 async function save(quiet = false) {
   try {
+    const body = payload();
     const a = A.form.id
-      ? await api(`/api/algos/${A.form.id}`, { method: "PUT", body: payload() })
-      : await api("/api/algos", { method: "POST", body: payload() });
+      ? await api(`/api/algos/${A.form.id}`, { method: "PUT", body })
+      : await api("/api/algos", { method: "POST", body });
+    // the order types as the server kept them: a server still running older code drops them
+    const lost = (body.legs || []).flatMap((l, i) => ((a.legs[i]?.order_type || "MARKET") !== l.order_type ? [a.legs[i]?.symbol || `leg ${i + 1}`] : []));
+    if (lost.length) toast(`Saved, but the server didn't keep the order type of ${lost.join(", ")}. Restart the server: it is running older code.`, "err");
     upsert(a);
     A.sel = a.id; A.form = toForm(a); A.dirty = false;
     renderList(); renderDetail();
@@ -451,10 +455,17 @@ function openPicker(kind) {
   renderDetail();
 }
 
+// "2 MKT, 1 LMT": a basket's order types
+const typeCounts = (items) => Object.entries(items.reduce((m, it) => ({ ...m, [it.order_type]: (m[it.order_type] || 0) + 1 }), {}))
+  .map(([t, n]) => `${n} ${typeText({ order_type: t }).split(" ")[0]}`).join(", ");
+
 // a basket's orders as legs (side, quantity and order type; in the algo's product)
 function basketPicker(f) {
   const bks = getBaskets();
-  const add = (b) => {
+  const add = async (b) => {
+    // edits still unsaved in the Baskets tab are saved first, so the legs match what that tab shows
+    if (!(await saveBasketEdits(b.id))) return;
+    b = getBaskets().find((x) => x.id === b.id) || b;
     let n = 0;
     for (const it of b.items) {
       const i = it.instrument;
@@ -472,7 +483,8 @@ function basketPicker(f) {
     el("div", { class: "ph" }, el("b", {}, "Add a basket's orders as legs"), el("span", { class: "spacer" }),
       el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")),
     el("div", { class: "pl" }, ...(bks.length ? bks.map((b) => el("div", { class: "pr", style: "grid-template-columns:1fr auto auto" },
-      el("span", {}, b.name), el("span", { class: "muted" }, `${b.items.length} order(s)`),
+      el("span", {}, b.name, basketDirty(b.id) ? el("span", { class: "muted", title: "Saved when you add it" }, " · unsaved edits") : null),
+      el("span", { class: "muted" }, `${b.items.length} order(s)` + (b.items.length ? ` · ${typeCounts(b.items)}` : "")),
       el("button", { class: "btn small", disabled: !b.items.length, onclick: () => add(b) }, "Add"))) : [el("div", { class: "empty" }, "No baskets yet: make one in the Baskets tab.")])));
 }
 

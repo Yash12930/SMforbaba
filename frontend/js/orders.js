@@ -1,5 +1,5 @@
 // Order ticket, and the Positions / Orders tabs of the sidebar.
-import { api, Feed, emit } from "./api.js";
+import { api, Feed, emit, showChart } from "./api.js";
 import { px, int, cls, signed, el, instLabel, toast, flash } from "./fmt.js";
 import { addToAlgo } from "./algos.js";
 import { addToBasket } from "./baskets.js";
@@ -124,12 +124,14 @@ function rowButtons(token, { product, algo } = {}) {
   return [
     el("button", { class: "act b", title: "Buy", onclick: withInst(token, (i) => openTicket(i, "BUY", opts)) }, "B"),
     el("button", { class: "act s", title: "Sell", onclick: withInst(token, (i) => openTicket(i, "SELL", opts)) }, "S"),
+    el("button", { class: "act w", title: "Open chart", onclick: withInst(token, showChart) }, "Chart"),
   ];
 }
 export const basketButton = (onclick) => el("button", { class: "act w", title: "Add to basket", onclick: (e) => { e.stopPropagation(); onclick(e); } }, "Basket");
 // one order for a basket: 1 lot (1 share) unless given; product by exchange
 export const basketItem = (i, side = "BUY", qty = 0, extra = {}) => ({ token: i.token, side, qty: qty || i.lot_size || 1,
   product: ["NSE", "BSE"].includes(i.exchange) ? "CNC" : "NRML", order_type: "MARKET", ...extra });
+export const chartButton = (inst) => el("button", { class: "act w", title: "Open chart", onclick: (e) => { e.stopPropagation(); showChart(inst); } }, "Chart");
 export const algoButton = (onclick) => el("button", { class: "act w", title: "Add to algo", onclick: (e) => { e.stopPropagation(); onclick(e); } }, "Algo");
 
 function sideRow(token, label, sub, a, b, actions) {

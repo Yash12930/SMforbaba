@@ -6,11 +6,14 @@
 - the IV smile of chosen expiries and the ATM IV term structure
 
 Session history comes from the provider's candles with OI (Kite: the historical API, about 3 calls a second). It is
-fetched in the background, newest request first, paced to that limit, cached, and refetched once a new candle is due.
+fetched in the background, newest request first, paced to that limit, cached (and saved to disk, so a restart starts
+from what is still fresh), and refetched once a new candle is due. The session series end with a live point from
+the tick feed: the current candle so far.
 IVs are priced off each expiry's forward (see forward.py).
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import threading
@@ -19,13 +22,15 @@ from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from typing import Callable, Optional
 
+from .config import DATA_DIR
 from .forward import current_rate, forward, mid
 from .greeks import IST, implied_vol, now_ist, years_to_expiry
 
 log = logging.getLogger("analytics")
 
 INTRADAY = "5m"
-INTRADAY_TTL = 300        # an intraday series is refetched once a new 5-minute candle is due
+INTRADAY_TTL = 300        # an intraday series is refetched once a new 5-minute candle is due; its last point is live
+INTRADAY_STEP = 300       # seconds per intraday candle
 INTRADAY_DAYS = 6         # calendar days of 5-minute candles: the last session and the one before, over a weekend
 DAILY_TTL = 6 * 3600
 DAILY_DAYS = 12
@@ -34,11 +39,20 @@ MAX_CACHED = 4000         # series kept
 MAX_WANTED = 800          # fetches waiting; the oldest requests are dropped first
 TERM_STRIKES = 3          # strikes each side of the forward quoted for the term structure
 
+HISTORY_FILE = DATA_DIR / "analytics_history.json"
+SAVE_EVERY = 60           # seconds between saves of the history cache, while it changes
+RESTORE_WITHIN = {INTRADAY: INTRADAY_TTL, "1D": DAILY_TTL}  # read back at start only if still this fresh (and from today)
+
 BUILDUP = {(1, 1): "Long buildup", (-1, 1): "Short buildup", (1, -1): "Short covering", (-1, -1): "Long unwinding"}
 
 
 def _day(ts: int) -> date:
     return datetime.fromtimestamp(ts, IST).date()
+
+
+def _day_start(d: date) -> float:
+    """Midnight IST of a day, as epoch seconds: [start, start + 86400) is that day (cheaper than _day per row)."""
+    return datetime(d.year, d.month, d.day, tzinfo=IST).timestamp()
 
 
 def _sign(x: Optional[float]) -> int:
@@ -48,12 +62,15 @@ def _sign(x: Optional[float]) -> int:
 class History:
     """Candles with OI for many contracts, fetched by one background thread, newest request first."""
 
-    def __init__(self, data):
+    def __init__(self, data, path=HISTORY_FILE):
         self.data = data
+        self.path = path
         self._cache: "OrderedDict[tuple[int, str], tuple[float, list[tuple]]]" = OrderedDict()
         self._want: "OrderedDict[tuple[int, str], None]" = OrderedDict()
         self._cv = threading.Condition()
         self.error: Optional[str] = None
+        self._saved_at, self._unsaved = time.time(), False
+        self._load()
         threading.Thread(target=self._run, daemon=True, name="analytics-history").start()
 
     def get(self, token: int, interval: str, ttl: float) -> Optional[list[tuple]]:
@@ -73,19 +90,44 @@ class History:
         with self._cv:
             return len(self._want)
 
+    def _load(self) -> None:
+        """The cache as last saved: shown at once after a restart, and refetched as usual once stale."""
+        try:
+            saved = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            return
+        except Exception:
+            log.exception("could not read %s", self.path)
+            return
+        now, today = time.time(), now_ist().date()
+        for token, interval, at, rows in saved:
+            if now - at < RESTORE_WITHIN.get(interval, 0) and datetime.fromtimestamp(at, IST).date() == today:
+                self._cache[(int(token), interval)] = (at, [tuple(r) for r in rows])
+
+    def _save(self) -> None:
+        """Only what a restart would read back (fresh, from today): the file stays small and doesn't build up."""
+        now, today = time.time(), now_ist().date()
+        with self._cv:
+            body = [[t, iv, at, rows] for (t, iv), (at, rows) in self._cache.items()
+                    if now - at < RESTORE_WITHIN.get(iv, 0) and datetime.fromtimestamp(at, IST).date() == today]
+            self._saved_at, self._unsaved = time.time(), False
+        try:
+            self.path.write_text(json.dumps(body, separators=(",", ":")))
+        except Exception:
+            log.exception("could not save %s", self.path)
+
     def _run(self) -> None:
-        last = 0.0
         while True:
             with self._cv:
                 while not self._want:
+                    if self._unsaved:  # the queue ran dry: keep what was fetched
+                        break
                     self._cv.wait()
-                key, _ = self._want.popitem(last=True)
-            rate = getattr(self.data, "hist_rate", None)
-            if rate:
-                wait = last + 1 / rate - time.time()
-                if wait > 0:
-                    time.sleep(wait)
-            last = time.time()
+                key = self._want.popitem(last=True)[0] if self._want else None
+            if key is None:
+                self._save()
+                continue
+            self.data.hist_wait()  # paced with the other background history fetchers
             token, interval = key
             inst = self.data.instruments.get(token)
             if not inst:
@@ -110,6 +152,9 @@ class History:
                 self._cache[key] = (time.time(), slim)
                 while len(self._cache) > MAX_CACHED:
                     self._cache.popitem(last=False)
+                self._unsaved = True
+            if time.time() - self._saved_at > SAVE_EVERY:
+                self._save()
 
 
 class Analytics:
@@ -120,6 +165,27 @@ class Analytics:
         self._qlock = threading.Lock()
 
     # -- helpers ------------------------------------------------------------
+    def _live(self, inst, rows: Optional[list]) -> Optional[list]:
+        """A session series ending with the tick feed's latest price and OI, as the current 5-minute candle so far
+        (only while the instrument trades: weekdays 09:15-15:30, MCX 09:00-23:30)."""
+        if not rows or not inst:
+            return rows
+        q = self.hub.latest.get(inst.token) or {}
+        ts, ltp = q.get("ts"), q.get("ltp")
+        if not ts or not ltp or time.time() - ts > 120:
+            return rows
+        t = datetime.fromtimestamp(ts, IST)
+        hm = (t.hour, t.minute)
+        open_, close = ((9, 0), (23, 30)) if inst.exchange == "MCX" else ((9, 15), (15, 30))
+        if t.weekday() >= 5 or not open_ <= hm < close:
+            return rows
+        b = int(ts) - int(ts) % INTRADAY_STEP
+        last = rows[-1]
+        if b < last[0]:
+            return rows
+        point = (b, ltp, q["oi"] if q.get("oi") is not None else last[2])
+        return rows[:-1] + [point] if b == last[0] else rows + [point]
+
     def _rest_quotes(self, tokens: list[int]) -> dict[int, dict]:
         """REST snapshots (no streaming subscription), cached for a few seconds."""
         now = time.time()
@@ -162,13 +228,14 @@ class Analytics:
         extra = [self.data.instruments.get(t) for t in track if t not in by_token]
         extra = [x for x in extra if x and x.kind in ("CE", "PE", "FUT")]
         self.ensure([x.token for x in insts + extra])
-        series = {x.token: self.hist.get(x.token, INTRADAY, INTRADAY_TTL) for x in insts + extra}
-        spot_rows = self.hist.get(und.token, INTRADAY, INTRADAY_TTL)
+        series = {x.token: self._live(x, self.hist.get(x.token, INTRADAY, INTRADAY_TTL)) for x in insts + extra}
+        spot_rows = self._live(und, self.hist.get(und.token, INTRADAY, INTRADAY_TTL))
         have = [rows for rows in series.values() if rows]
         session = max((_day(rows[-1][0]) for rows in have), default=None)
+        lo = _day_start(session) if session else 0  # the session's rows: lo <= time < lo + 86400
 
         def prev_oi(rows):
-            before = [r[2] for r in rows or [] if r[2] is not None and _day(r[0]) < session] if session else []
+            before = [r[2] for r in rows or [] if r[2] is not None and r[0] < lo] if session else []
             return before[-1] if before else None
 
         def live_oi(x):
@@ -198,7 +265,7 @@ class Analytics:
             rows = series.get(x.token)
             res["track"][x.token] = {
                 "symbol": x.symbol, "kind": x.kind, "strike": x.strike, "prev_oi": prev_oi(rows),
-                "points": [[r[0], r[2]] for r in rows or [] if session and _day(r[0]) == session and r[2] is not None],
+                "points": [[r[0], r[2]] for r in rows or [] if session and lo <= r[0] < lo + 86400 and r[2] is not None],
             }
         if session and not missing:
             res["intraday"] = self._intraday(window, chain, series, spot_rows, session, prev_oi, live_oi)
@@ -206,34 +273,55 @@ class Analytics:
 
     def _intraday(self, window, chain, series, spot_rows, session, prev_oi, live_oi) -> dict:
         """PCR and max pain at every 5-minute candle of the session (+ now, from live OI, while it is today)."""
-        today = [{r[0]: r[2] for r in rows if _day(r[0]) == session and r[2] is not None} for rows in series.values()]
-        times = sorted({t for d in today for t in d})
+        # each contract's OI at each of today's candles, looked up by time (one pass over every series)
+        lo = _day_start(session)
+        hi = lo + 86400
+        today = {tok: {r[0]: r[2] for r in rows if r[2] is not None and lo <= r[0] < hi} for tok, rows in series.items() if rows}
+        times = sorted({t for d in today.values() for t in d})
         contracts = [(k, s, chain[k][s]) for k in window for s in ("CE", "PE") if s in chain[k]]
         cur = {x.token: prev_oi(series[x.token]) for _, _, x in contracts}
         pcr, pain, stamps = [], [], []
 
+        strikes = sorted(window)
+
         def point(values):
-            ce = sum(values[x.token] or 0 for k, s, x in contracts if s == "CE")
-            pe = sum(values[x.token] or 0 for k, s, x in contracts if s == "PE")
+            """PCR, and max pain: the strike where option writers lose least. Calls below a strike lose
+            (at - k) each, puts above it (k - at): running sums over the sorted strikes, one pass."""
+            ce_k = {k: 0.0 for k in strikes}
+            pe_k = {k: 0.0 for k in strikes}
+            for k, s, x in contracts:
+                (ce_k if s == "CE" else pe_k)[k] += values[x.token] or 0
+            ce, pe = sum(ce_k.values()), sum(pe_k.values())
             if not ce and not pe:
                 return None, None
-            loss = {}
-            for at in window:
-                loss[at] = sum((values[x.token] or 0) * (max(at - k, 0) if s == "CE" else max(k - at, 0)) for k, s, x in contracts)
-            return (round(pe / ce, 3) if ce else None), min(loss, key=loss.get)
+            pe_oi = pe_kk = 0.0  # puts at strikes above `at`: OI and OI x strike
+            for k in strikes:
+                pe_oi += pe_k[k]
+                pe_kk += pe_k[k] * k
+            ce_oi = ce_kk = 0.0  # calls at strikes below `at`
+            best = best_loss = None
+            for at in strikes:
+                pe_oi -= pe_k[at]
+                pe_kk -= pe_k[at] * at
+                loss = (at * ce_oi - ce_kk) + (pe_kk - at * pe_oi)
+                if best_loss is None or loss < best_loss:
+                    best, best_loss = at, loss
+                ce_oi += ce_k[at]
+                ce_kk += ce_k[at] * at
+            return (round(pe / ce, 3) if ce else None), best
 
         for t in times:
             for _, _, x in contracts:
-                v = series[x.token] and next((r[2] for r in series[x.token] if r[0] == t and r[2] is not None), None)
+                v = today.get(x.token, {}).get(t)
                 if v is not None:
-                    cur[x.token] = v
+                    cur[x.token] = v  # carried forward until the contract's next candle
             p, m = point(cur)
             stamps.append(t), pcr.append(p), pain.append(m)
         now = now_ist()
         if session == now.date() and times and now.timestamp() > times[-1]:
             p, m = point({x.token: live_oi(x) for _, _, x in contracts})
             stamps.append(int(now.timestamp())), pcr.append(p), pain.append(m)
-        spot = [[r[0], r[1]] for r in spot_rows or [] if _day(r[0]) == session]
+        spot = [[r[0], r[1]] for r in spot_rows or [] if lo <= r[0] < hi]
         return {"times": stamps, "pcr": pcr, "max_pain": pain, "spot": spot}
 
     # -- futures buildup ----------------------------------------------------

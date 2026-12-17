@@ -18,10 +18,41 @@ const $ = (id) => document.getElementById(id);
 const signedPct = (v) => (v == null ? "-" : `${v > 0 ? "+" : ""}${v.toFixed(2)}%`);
 const signedNum = (v) => (v == null ? "-" : `${v > 0 ? "+" : ""}${compactNum(v)}`);
 
-function card(title, ...controls) {
+// the panels of each view, which can be hidden (×) and brought back (Panels menu); remembered
+const PANELS = {
+  oi: [["oiBars", "Open interest by strike"], ["pcr", "PCR through the session"], ["pain", "Max pain and spot"], ["track", "OI through the session"]],
+  vol: [["smile", "IV smile"], ["term", "ATM IV term structure"]],
+};
+const hidden = new Set(JSON.parse(localStorage.getItem("an-hidden") || "[]"));
+const panelTitle = (id) => Object.values(PANELS).flat().find(([k]) => k === id)[1];
+
+function setHidden(id, on) {
+  if (on) hidden.add(id); else hidden.delete(id);
+  localStorage.setItem("an-hidden", JSON.stringify([...hidden]));
+  paintPanels();
+}
+
+// cards shown or hidden as chosen; the Panels menu lists the current view's panels; a note when all are hidden
+function paintPanels() {
+  document.querySelectorAll(".an-card[data-panel]").forEach((c) => c.classList.toggle("hidden", hidden.has(c.dataset.panel)));
+  for (const [mode, list] of Object.entries(PANELS)) {
+    const none = $(`an-${mode}-none`);
+    if (none) none.classList.toggle("hidden", !list.every(([k]) => hidden.has(k)));
+  }
+  const list = PANELS[A.mode] || [];
+  $("an-panels").classList.toggle("hidden", !list.length);
+  $("an-panels-menu").replaceChildren(...list.map(([k, title]) => el("label", {},
+    el("input", { type: "checkbox", checked: !hidden.has(k), onchange: (e) => setHidden(k, !e.target.checked) }), ` ${title}`)));
+}
+
+const noPanels = (mode) => el("div", { class: "empty hidden", id: `an-${mode}-none`, style: "padding:40px" }, "Every panel is hidden. Add them back from Panels.");
+
+function card(id, ...controls) {
   const body = el("div", { class: "an-chart" });
   const tbl = el("button", { class: "btn small", title: "Show the numbers" }, "Table");
-  const c = el("div", { class: "an-card" }, el("div", { class: "an-head" }, el("h3", {}, title), ...controls, el("span", { class: "spacer" }), tbl), body);
+  const close = el("button", { class: "act", title: "Hide this panel", onclick: () => setHidden(id, true) }, "×");
+  const c = el("div", { class: "an-card", dataset: { panel: id } },
+    el("div", { class: "an-head" }, el("h3", {}, panelTitle(id)), ...controls, el("span", { class: "spacer" }), tbl, close), body);
   const chart = new Chart(body);
   tbl.addEventListener("click", () => tbl.classList.toggle("on", chart.toggleTable()));
   return [c, chart];
@@ -55,11 +86,14 @@ export async function initAnalytics() {
     $("an-chain-ctl").classList.toggle("hidden", A.mode === "buildup");
     eSel.classList.toggle("hidden", A.mode !== "oi");
     kSel.classList.toggle("hidden", A.mode === "buildup");
+    paintPanels();
     refresh(true);
   }));
   buildOi();
   buildVol();
   buildBuildup();
+  paintPanels();
+  document.addEventListener("click", (e) => { const d = $("an-panels"); if (d.open && !d.contains(e.target)) d.open = false; });
   setInterval(() => { if (A.active) refresh(false); }, 5000);
 }
 
@@ -116,15 +150,15 @@ function status(d, what) {
 // ---------------------------------------------------------------- OI
 function buildOi() {
   const box = $("an-oi");
-  const [c1, ch1] = card("Open interest by strike", seg([["oi", "OI"], ["chg", "Change in OI"]], A.oiView, (v) => { A.oiView = v; renderOi(); }));
-  const [c2, ch2] = card("PCR through the session");
-  const [c3, ch3] = card("Max pain and spot");
+  const [c1, ch1] = card("oiBars", seg([["oi", "OI"], ["chg", "Change in OI"]], A.oiView, (v) => { A.oiView = v; renderOi(); }));
+  const [c2, ch2] = card("pcr");
+  const [c3, ch3] = card("pain");
   const strikeSel = el("select", { class: "field", id: "an-track-strike" });
   const kindSel = el("select", { class: "field" }, el("option", { value: "CE" }, "CE"), el("option", { value: "PE" }, "PE"));
   const add = el("button", { class: "btn small", onclick: () => addTrack(Number(strikeSel.value), kindSel.value) }, "Add");
-  const [c4, ch4] = card("OI through the session", strikeSel, kindSel, add, el("div", { class: "an-chips", id: "an-track" }));
+  const [c4, ch4] = card("track", strikeSel, kindSel, add, el("div", { class: "an-chips", id: "an-track" }));
   Object.assign(charts, { oiBars: ch1, pcr: ch2, pain: ch3, track: ch4 });
-  box.append(el("div", { class: "an-stats", id: "an-oi-stats" }), el("div", { class: "an-cards" }, c1, c2, c3, c4));
+  box.append(el("div", { class: "an-stats", id: "an-oi-stats" }), el("div", { class: "an-cards" }, c1, c2, c3, c4), noPanels("oi"));
 }
 
 function addTrack(strike, kind) {
@@ -222,10 +256,10 @@ function renderOi() {
 
 // ---------------------------------------------------------------- volatility
 function buildVol() {
-  const [c1, ch1] = card("IV smile", el("div", { class: "an-chips", id: "an-smile-pick" }));
-  const [c2, ch2] = card("ATM IV term structure");
+  const [c1, ch1] = card("smile", el("div", { class: "an-chips", id: "an-smile-pick" }));
+  const [c2, ch2] = card("term");
   Object.assign(charts, { smile: ch1, term: ch2 });
-  $("an-vol").append(el("div", { class: "an-cards" }, c1, c2));
+  $("an-vol").append(el("div", { class: "an-cards" }, c1, c2), noPanels("vol"));
 }
 
 function renderSmilePicker() {

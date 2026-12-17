@@ -3,8 +3,9 @@
 //   order:     an order was sent (two short beeps)
 //   fill:      an order filled (one high ping)
 //   error:     an order failed or was refused (low buzz)
-// Browsers only allow audio after the page has been clicked or typed in once, so the audio engine is
-// unlocked on the first click / key press. The on/off switch is remembered in localStorage.
+// Browsers only allow audio after the page has been clicked or typed in once. The audio engine is opened
+// when the first sound plays (opening it can freeze the page for a moment, so not on a click), and resumed
+// on a click or key press if the browser suspended it. The on/off switch is remembered in localStorage.
 const KEY = "algo-sound";
 let ctx = null;
 const last = {};
@@ -18,14 +19,14 @@ const PATTERNS = {
   error: [[196, 0, 0.28, "square"], [165, 0.32, 0.36, "square"]],
 };
 
-function audio() {
-  if (!ctx) {
+function audio(open = true) {
+  if (!ctx && open) {
     try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return null; }
   }
-  if (ctx.state === "suspended") ctx.resume().catch(() => {});
+  if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
   return ctx;
 }
-for (const ev of ["pointerdown", "keydown"]) window.addEventListener(ev, audio, { passive: true });
+for (const ev of ["pointerdown", "keydown"]) window.addEventListener(ev, () => audio(false), { passive: true });
 
 export const soundOn = () => localStorage.getItem(KEY) !== "off";
 export function setSoundOn(on) { localStorage.setItem(KEY, on ? "on" : "off"); }
