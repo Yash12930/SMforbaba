@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Gamma Desk</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23338ced'/><path d='M3 11l3-4 3 2 4-5' stroke='white' stroke-width='1.6' fill='none'/></svg>">
+  <script>if (localStorage.getItem("theme") === "light") document.documentElement.dataset.theme = "light";</script>
   <link rel="stylesheet" href="/css/app.css">
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 </head>
@@ -30,6 +31,7 @@
     <span class="badge" id="hdr-feed"><span class="dot"></span><span class="txt">connecting</span></span>
     <span class="badge" id="hdr-mode">-</span>
     <a class="badge hidden" id="hdr-desk" target="_blank" rel="noopener"></a>
+    <div class="seg theme-pick" id="theme-pick" title="Theme"><button data-t="dark">Dark</button><button data-t="light">Light</button></div>
     <span class="num muted" id="hdr-clock"></span>
   </header>
 

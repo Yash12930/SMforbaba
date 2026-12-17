@@ -1,6 +1,6 @@
 // Watchlists (user lists + the F&O universe), your positions and orders, and instrument search.
 import { api, Feed, emit, showChart } from "./api.js";
-import { px, pct, cls, el, instLabel, toast, flash, expiryLabel } from "./fmt.js";
+import { px, pct, cls, el, instLabel, toast, flash, expiryLabel, icon } from "./fmt.js";
 import { openTicket, showBook, algoButton, basketButton, basketItem, chartButton } from "./orders.js";
 import { addToBasket } from "./baskets.js";
 import { addToAlgo } from "./algos.js";
@@ -241,7 +241,7 @@ function initSearch() {
       onmousedown: (e) => { e.preventDefault(); emit("chart", i); close(); input.value = ""; },
     },
     el("span", { class: "kind" }, i.kind), el("span", { class: "sym" }, instLabel(i)),
-    el("button", { class: "act w", title: "Open chart", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; showChart(i); } }, "Chart"),
+    el("button", { class: "act ico-btn", title: "Open chart", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; showChart(i); } }, icon("chart")),
     i.tradable ? el("button", { class: "act b", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); openTicket(i, "BUY"); } }, "B") : null,
     i.tradable ? el("button", { class: "act s", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); openTicket(i, "SELL"); } }, "S") : null,
     el("button", { class: "act w", title: "Add to algo", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; addToAlgo(i); } }, "Algo"),

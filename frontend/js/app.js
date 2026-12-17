@@ -1,6 +1,7 @@
 // Bootstrap: status/login banner, header tickers, tabs, and module init once the feed is ready.
 import { api, Feed } from "./api.js";
-import { px, pct, cls, el } from "./fmt.js";
+import { px, pct, cls, el, icon } from "./fmt.js";
+import { getTheme, setTheme, onTheme } from "./theme.js";
 import { initChart } from "./chart.js";
 import { initWatchlists } from "./watchlist.js";
 import { initChain, setChainActive } from "./chain.js";
@@ -12,6 +13,18 @@ import { initHoldings, refreshHoldings } from "./holdings.js";
 import { initMovers, setMoversActive } from "./movers.js";
 import { initBaskets, refreshBaskets } from "./baskets.js";
 import { initSplitters } from "./split.js";
+
+// the Dark / Light picker in the header
+{
+  const pick = document.getElementById("theme-pick");
+  for (const b of pick.querySelectorAll("button")) {
+    b.prepend(icon(b.dataset.t === "light" ? "sun" : "moon"));
+    b.addEventListener("click", () => setTheme(b.dataset.t));
+  }
+  const paint = () => pick.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.t === getTheme()));
+  onTheme(paint);
+  paint();
+}
 
 let started = false;
 let status = null;

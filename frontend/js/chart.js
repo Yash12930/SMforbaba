@@ -2,11 +2,31 @@
 import { api, Feed, on } from "./api.js";
 import { px, pct, cls, instLabel, toast, el } from "./fmt.js";
 import { openTicket } from "./orders.js";
+import { css, onTheme, alpha } from "./theme.js";
 
 const IST = 19800; // seconds; lightweight-charts renders UTC, so shift times to show IST
 const STEP = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1D": 86400 };
 const SESSION_OPEN = 9 * 3600 + 15 * 60;
-const UP = "#1fb94a", DOWN = "#eb6263";
+let UP = "#1fb94a", DOWN = "#eb6263";
+const volColor = (b) => alpha(b.close >= b.open ? UP : DOWN, 0.35);
+
+// the chart's colours from the theme (CSS variables); bars and volume are recoloured too
+function applyTheme() {
+  UP = css("--up"); DOWN = css("--down");
+  chart.applyOptions({
+    layout: { background: { type: "solid", color: css("--bg") }, textColor: css("--muted") },
+    grid: { vertLines: { color: css("--chart-grid") }, horzLines: { color: css("--chart-grid") } },
+    rightPriceScale: { borderColor: css("--border") },
+    timeScale: { borderColor: css("--border") },
+  });
+  candleSeries.applyOptions({ upColor: UP, downColor: DOWN, wickUpColor: UP, wickDownColor: DOWN });
+  const key = current && `${current.token}:${interval}`;
+  const c = key && cache.get(key);
+  if (c && lastBar) {  // volume bars carry their own colour
+    const rows = c.rows.map((r) => (r.time === lastBar.time ? { ...r, ...lastBar } : r));
+    if (rows.some((r) => r.volume)) volSeries.setData(rows.map((r) => ({ time: r.time, value: r.volume, color: volColor(r) })));
+  }
+}
 
 let chart, candleSeries, volSeries;
 let current = null;   // instrument
@@ -29,10 +49,8 @@ export function initChart(niftyInst, sensexInst = null) {
   const box = document.getElementById("chart");
   chart = LightweightCharts.createChart(box, {
     autoSize: true,
-    layout: { background: { type: "solid", color: "#0d0f12" }, textColor: "#8d95a1", fontFamily: "Segoe UI, system-ui" },
-    grid: { vertLines: { color: "#171a20" }, horzLines: { color: "#171a20" } },
-    rightPriceScale: { borderColor: "#262b34" },
-    timeScale: { borderColor: "#262b34", timeVisible: true, secondsVisible: false, rightOffset: 6 },
+    layout: { fontFamily: "Segoe UI, system-ui" },
+    timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 6 },
     crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
   });
   candleSeries = chart.addCandlestickSeries({
@@ -41,6 +59,8 @@ export function initChart(niftyInst, sensexInst = null) {
   candleSeries.priceScale().applyOptions({ scaleMargins: { top: 0.06, bottom: 0.22 } });
   volSeries = chart.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "vol", lastValueVisible: false, priceLineVisible: false });
   chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+  applyTheme();
+  onTheme(applyTheme);
 
   chart.subscribeCrosshairMove((p) => {
     const bar = p && p.seriesData ? p.seriesData.get(candleSeries) : null;
@@ -143,7 +163,7 @@ function draw(rows, resetView) {
   const grew = rows.length - shown;
   candleSeries.setData(rows.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
   const hasVol = rows.some((r) => r.volume);
-  volSeries.setData(hasVol ? rows.map((r) => ({ time: r.time, value: r.volume, color: r.close >= r.open ? "rgba(31,185,74,.35)" : "rgba(235,98,99,.35)" })) : []);
+  volSeries.setData(hasVol ? rows.map((r) => ({ time: r.time, value: r.volume, color: volColor(r) })) : []);
   lastBar = rows.length ? { ...rows[rows.length - 1] } : null;
   lastCumVol = null;
   shown = rows.length;
@@ -191,7 +211,7 @@ function onTicks(batch) {
     lastBar = { time, open: t.ltp, high: t.ltp, low: t.ltp, close: t.ltp, volume: dv };
   }
   candleSeries.update({ time: lastBar.time, open: lastBar.open, high: lastBar.high, low: lastBar.low, close: lastBar.close });
-  if (lastBar.volume) volSeries.update({ time: lastBar.time, value: lastBar.volume, color: lastBar.close >= lastBar.open ? "rgba(31,185,74,.35)" : "rgba(235,98,99,.35)" });
+  if (lastBar.volume) volSeries.update({ time: lastBar.time, value: lastBar.volume, color: volColor(lastBar) });
   renderLegend(lastBar);
 }
 

@@ -5,8 +5,9 @@ import * as BS from "./bs.js";
 import { fetchChain, getChain } from "./chain.js";
 import { addToBasket, marginFor, paintMargin } from "./baskets.js";
 import { Chart, PALETTE } from "./charts.js";
+import { css, onTheme, alpha } from "./theme.js";
 
-const COL_EXPIRY = "#338ced", COL_TARGET = "#e76624", COL_PROFIT = "rgba(31,185,74,.14)", COL_LOSS = "rgba(235,98,99,.14)";
+const COL_EXPIRY = "#338ced", COL_TARGET = "#e76624";
 
 const st = {
   underlying: "NIFTY",
@@ -253,7 +254,7 @@ export async function initStrategy() {
   document.getElementById("st-legend").replaceChildren(
     el("span", {}, el("i", { style: `background:${COL_EXPIRY}` }), "At expiry"),
     el("span", { id: "st-legend-t" }, el("i", { style: `background:${COL_TARGET}` }), "Target date (T+0)"),
-    el("span", {}, el("i", { style: "background:#fbb315" }), "Spot"),
+    el("span", {}, el("i", { style: "background:var(--warn)" }), "Spot"),
   );
 
   on("chain", (c) => {
@@ -277,6 +278,7 @@ export async function initStrategy() {
 
   const canvas = document.getElementById("payoff");
   new ResizeObserver(() => draw()).observe(canvas.parentElement);
+  onTheme(() => draw());
   canvas.addEventListener("mousemove", hover);
   canvas.addEventListener("mouseleave", () => { document.getElementById("payoff-tip").classList.add("hidden"); draw(); });
 
@@ -453,7 +455,7 @@ function draw(hoverX = null) {
   ctx.clearRect(0, 0, W, H);
   ctx.font = "11px Segoe UI, system-ui";
   if (!a) {
-    ctx.fillStyle = "#8d95a1";
+    ctx.fillStyle = css("--muted");
     ctx.textAlign = "center";
     ctx.fillText("No legs", W / 2, H / 2);
     return;
@@ -468,7 +470,7 @@ function draw(hoverX = null) {
   a.X = X; a.Y = Y; a.W = W; a.H = H;
 
   // grid + y ticks
-  ctx.strokeStyle = "#1c2027"; ctx.fillStyle = "#8d95a1"; ctx.lineWidth = 1; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  ctx.strokeStyle = css("--line"); ctx.fillStyle = css("--muted"); ctx.lineWidth = 1; ctx.textAlign = "right"; ctx.textBaseline = "middle";
   for (const v of niceTicks(yMin, yMax, 6)) {
     ctx.beginPath(); ctx.moveTo(PAD.l, Y(v)); ctx.lineTo(W - PAD.r, Y(v)); ctx.stroke();
     ctx.fillText(compactMoney(v), PAD.l - 8, Y(v));
@@ -484,13 +486,13 @@ function draw(hoverX = null) {
   const area = new Path2D();
   a.xs.forEach((x, i) => (i ? area.lineTo(X(x), Y(a.yExp[i])) : area.moveTo(X(x), Y(a.yExp[i]))));
   area.lineTo(X(x1), zero); area.lineTo(X(x0), zero); area.closePath();
-  for (const [top, bottom, color] of [[PAD.t, zero, COL_PROFIT], [zero, H - PAD.b, COL_LOSS]]) {
+  for (const [top, bottom, color] of [[PAD.t, zero, alpha(css("--up"), 0.14)], [zero, H - PAD.b, alpha(css("--down"), 0.14)]]) {
     ctx.save();
     ctx.beginPath(); ctx.rect(PAD.l, top, W - PAD.l - PAD.r, bottom - top); ctx.clip();
     ctx.fillStyle = color; ctx.fill(area);
     ctx.restore();
   }
-  ctx.strokeStyle = "#5d6570"; ctx.beginPath(); ctx.moveTo(PAD.l, zero); ctx.lineTo(W - PAD.r, zero); ctx.stroke();
+  ctx.strokeStyle = css("--faint"); ctx.beginPath(); ctx.moveTo(PAD.l, zero); ctx.lineTo(W - PAD.r, zero); ctx.stroke();
 
   const line = (ysArr, color, dash = []) => {
     ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.setLineDash(dash); ctx.beginPath();
@@ -501,17 +503,17 @@ function draw(hoverX = null) {
   line(a.yExp, COL_EXPIRY);
 
   // spot + breakevens
-  ctx.strokeStyle = "#fbb315"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+  ctx.strokeStyle = css("--warn"); ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(X(a.S0), PAD.t); ctx.lineTo(X(a.S0), H - PAD.b); ctx.stroke(); ctx.setLineDash([]);
-  ctx.fillStyle = "#fbb315"; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+  ctx.fillStyle = css("--warn"); ctx.textAlign = "center"; ctx.textBaseline = "bottom";
   ctx.fillText(`Spot ${Math.round(a.S0)}`, X(a.S0), PAD.t + 12);
-  ctx.fillStyle = "#e6e8eb";
+  ctx.fillStyle = css("--text");
   for (const b of a.bes) if (b >= x0 && b <= x1) {
     ctx.beginPath(); ctx.arc(X(b), zero, 4, 0, Math.PI * 2); ctx.fill();
   }
 
   if (hoverX != null) {
-    ctx.strokeStyle = "#8d95a1"; ctx.lineWidth = 1;
+    ctx.strokeStyle = css("--muted"); ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(hoverX, PAD.t); ctx.lineTo(hoverX, H - PAD.b); ctx.stroke();
   }
 }

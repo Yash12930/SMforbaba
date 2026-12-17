@@ -1,9 +1,19 @@
 // Small canvas charts (Analytics tab, strategy compare): lines over a numeric or time x, and grouped bars per
 // category. One y axis, a legend for two or more series, a hover tooltip, and a table view of the same numbers.
 import { el } from "./fmt.js";
+import { css, onTheme } from "./theme.js";
 
 export const PALETTE = ["#338ced", "#e76624", "#00a888", "#d28e05"]; // fixed order; checked against the dark panel
-const INK = "#e6e8eb", MUTED = "#8d95a1", GRID = "#1c2027", AXIS = "#5d6570", SURFACE = "#14171c";
+let INK, MUTED, GRID, AXIS, SURFACE, HOVER;  // from the theme's CSS variables
+function readTheme() {
+  INK = css("--text"); MUTED = css("--muted"); GRID = css("--line"); AXIS = css("--faint");
+  SURFACE = css("--panel"); HOVER = css("--row-hover");
+}
+readTheme();
+onTheme(() => {  // repaint every chart on the page in the new colours
+  readTheme();
+  for (const c of document.querySelectorAll(".ch-wrap canvas")) c._chart?.draw();
+});
 const PAD = { l: 64, r: 14, t: 12, b: 28 };
 
 export function niceTicks(lo, hi, n) {
@@ -40,6 +50,7 @@ export class Chart {
     this.host = host;
     this.legend = el("div", { class: "ch-legend" });
     this.canvas = el("canvas");
+    this.canvas._chart = this;
     this.tip = el("div", { class: "tooltip hidden" });
     this.wrap = el("div", { class: "ch-wrap" }, this.canvas, this.tip);
     this.tableBox = el("div", { class: "ch-table hidden" });
@@ -192,7 +203,7 @@ export class Chart {
     const bw = Math.max((inner - gap * (n - 1)) / n, 1);
     const hi = hx != null ? Math.floor((hx - PAD.l) / slot) : -1;
     o.categories.forEach((_, i) => {
-      if (i === hi) { ctx.fillStyle = "rgba(255,255,255,.04)"; ctx.fillRect(X(i), PAD.t, slot, L.H - PAD.t - PAD.b); }
+      if (i === hi) { ctx.fillStyle = HOVER; ctx.fillRect(X(i), PAD.t, slot, L.H - PAD.t - PAD.b); }
       o.series.forEach((s, si) => {
         const v = s.values[i];
         if (v == null || v === 0) return;
