@@ -52,6 +52,7 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `DATA_PROVIDER` | `kite` / `mock` | Source of quotes, candles, the option chain and the instrument list |
 | `BROKER` | `paper` / `kite` | Where orders go. `paper` simulates fills against the live Kite feed |
 | `ALLOW_LIVE_ORDERS` | `false` / `true` | Real orders are refused unless this is `true` |
+| `MARKET_PROTECTION` | `quote` / `auto` | Kite turns MARKET orders into LIMIT orders at LTP ± a protection %. `quote` sets it from the live quote to reach the best offer / bid plus 2 ticks; `auto` uses Kite's band |
 | `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
 | `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices |
 | `SCAN_MAX_MINUTES` | minutes (default `60`) | Longest look-back the Movers tab can use |

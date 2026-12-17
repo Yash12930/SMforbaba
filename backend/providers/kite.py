@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from urllib.parse import quote
 from datetime import datetime
@@ -28,6 +29,13 @@ if config.KITE_IPV4_ONLY:
 
 KITE_INTERVAL = {"1m": "minute", "5m": "5minute", "15m": "15minute", "1h": "60minute", "1D": "day"}
 ORDER_TYPE = {"MARKET": "MARKET", "LIMIT": "LIMIT", "SL": "SL", "SL-M": "SL-M"}
+
+
+def _auto_band(kind: str, ltp: float) -> float:
+    """Kite's automatic market protection, % of LTP."""
+    if kind in ("CE", "PE"):
+        return 5 if ltp < 10 else 3 if ltp < 100 else 2 if ltp < 500 else 1
+    return 2 if ltp < 100 else 1 if ltp < 500 else 0.5
 
 
 SNAPSHOT_URL_BUDGET = 8000  # characters of query string per ohlc() call (~14,700 is where 414s start)
@@ -205,11 +213,58 @@ class KiteProvider(Provider):
             params["price"] = price
         if order_type in ("SL", "SL-M"):
             params["trigger_price"] = trigger_price
-        if order_type in ("MARKET", "SL-M"):
+        if order_type == "MARKET":
+            params["market_protection"] = self._protection(inst, side)
+            log.info("MARKET %s %s %s: market_protection %s", side, qty, inst.symbol, params["market_protection"])
+        elif order_type == "SL-M":
             # Since April 2026 Kite rejects API market and SL-M orders without market protection;
             # -1 lets Kite apply its automatic protection band
             params["market_protection"] = -1
         return str(self.kite.place_order(**params))
+
+    PROTECT_TICKS = 2  # ticks past the best offer / bid that a MARKET order's limit reaches
+
+    def _quote(self, inst) -> dict:
+        """LTP, best bid and best offer: from the feed when fresh, else one REST quote."""
+        q = self.hub.latest.get(inst.token) or {}
+        if q.get("ltp") and q.get("bid") and q.get("ask") and time.time() - q.get("ts", 0) <= 5:
+            return q
+        try:
+            r = self.kite.quote([f"{inst.exchange}:{inst.symbol}"]).get(f"{inst.exchange}:{inst.symbol}") or {}
+        except Exception as e:
+            log.warning("quote for market protection failed: %s", e)
+            return {}
+        depth = r.get("depth") or {}
+        buy, sell = depth.get("buy") or [], depth.get("sell") or []
+        return {"ltp": r.get("last_price"),
+                "bid": buy[0]["price"] if buy and buy[0].get("price") else None,
+                "ask": sell[0]["price"] if sell and sell[0].get("price") else None}
+
+    def _protection(self, inst, side) -> int:
+        """Kite turns an API MARKET order into a LIMIT at LTP ± market_protection %. Its automatic band (-1) is
+        5% for options under Rs 10, less than one tick on a Rs 0.40 option, so the order can sit at LTP waiting
+        for the offer to come down. This sets the % from the live quote so the limit reaches the best offer
+        (buy) or bid (sell) plus PROTECT_TICKS ticks, and fills at once. Never below Kite's automatic band.
+        -1 when MARKET_PROTECTION=auto, or there is no usable quote."""
+        if config.MARKET_PROTECTION != "quote":
+            return -1
+        q = self._quote(inst)
+        ltp = q.get("ltp")
+        tick = inst.tick_size or 0.05
+        if not ltp or ltp <= 0:
+            return -1
+        if side == "BUY":
+            if not q.get("ask"):
+                return -1
+            pct, cap = (q["ask"] + self.PROTECT_TICKS * tick) / ltp * 100 - 100, 100
+        else:
+            if not q.get("bid"):
+                return -1
+            target = max(q["bid"] - self.PROTECT_TICKS * tick, tick)
+            pct, cap = 100 - target / ltp * 100, math.floor(100 - tick / ltp * 100)  # keep the limit at least a tick
+            if cap < 1:
+                return -1
+        return int(min(math.ceil(max(pct, _auto_band(inst.kind, ltp)) - 1e-9), cap))
 
     def orders(self) -> list[dict]:
         out = []

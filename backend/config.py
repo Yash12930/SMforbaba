@@ -49,6 +49,9 @@ KITE_API_SECRET = _env("KITE_API_SECRET")
 KITE_ACCESS_TOKEN = _env("KITE_ACCESS_TOKEN")  # optional: paste a token generated elsewhere
 # Talk to Kite over IPv4 only, so orders come from the static IPv4 you whitelisted (see providers/kite.py)
 KITE_IPV4_ONLY = _flag("KITE_IPV4_ONLY", True)
+# API MARKET orders become Kite LIMIT orders at LTP ± a protection %. quote: wide enough to reach the best
+# offer / bid (fills at once) | auto: Kite's own band (can sit unfilled on cheap options)
+MARKET_PROTECTION = _env("MARKET_PROTECTION", "quote").lower()
 
 # Greeks
 RISK_FREE_RATE = float(_env("RISK_FREE_RATE", "0.055"))  # discounting only: options are priced off the market forward
