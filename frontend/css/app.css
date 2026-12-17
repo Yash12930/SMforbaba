@@ -392,3 +392,8 @@ th.sortable { cursor: pointer; user-select: none; }
 .cmp-table { margin-top: 10px; font-size: 12px; }
 .cmp-table th i.sw, .cmp-table i.sw { display: inline-block; width: 12px; height: 2px; vertical-align: middle; margin-right: 6px; }
 .modal label.chip { display: inline-flex; font-size: 11px; color: var(--text); }
+.ad-sec .legs2 .otype { display: inline-flex; gap: 4px; align-items: center; }
+.ad-sec .legs2 input.px-in { width: 72px; }
+.algo-card .sq { padding: 1px 7px; font-size: 11px; }
+.rule-card .act-row .otype { display: inline-flex; gap: 4px; align-items: center; }
+.rule-card .act-row input.px-in { width: 80px; text-align: right; }

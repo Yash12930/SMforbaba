@@ -1,6 +1,6 @@
 // Algos: legs plus entry / exit rules (custom formulas, joined by AND or OR); the server monitors and acts on them.
 import { api, Feed } from "./api.js";
-import { px, int, cls, signed, el, toast, instLabel, expiryLabel } from "./fmt.js";
+import { px, int, cls, signed, el, toast, instLabel, expiryLabel, pick } from "./fmt.js";
 import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
@@ -8,11 +8,26 @@ import { play, soundOn, setSoundOn } from "./sound.js";
 const A = { list: [], sel: null, form: null, dirty: false, picker: null, functions: null, desk: null };
 
 const ACTIVE = ["waiting", "entering", "running", "exiting"];
+const ORDER_TYPES = ["MARKET", "LIMIT", "SL", "SL-M"];
+const needPrice = (t) => t === "LIMIT" || t === "SL", needTrig = (t) => t === "SL" || t === "SL-M";
+// a leg's entry order type as short text: MKT, LMT 120.50, SL 120.50 trg 118, SL-M trg 118
+const typeText = (l) => !l.order_type || l.order_type === "MARKET" ? "MKT" : l.order_type === "LIMIT" ? `LMT ${px(l.price)}`
+  : l.order_type === "SL" ? `SL ${px(l.price)} trg ${px(l.trigger_price)}` : `SL-M trg ${px(l.trigger_price)}`;
+// a leg as the server wants it
+const legBody = (l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, held: !!l.held, order_type: l.order_type || "MARKET",
+  price: Number(l.price) || 0, trigger_price: Number(l.trigger_price) || 0 });
+// Square off sets the entry / exit rules TRUE while an Enter algo checks them (as the server's force_options)
+const forceOptions = (a) => {
+  if (!a || a.mode !== "enter" || !["waiting", "running"].includes(a.state)) return [];
+  return [...(a.state === "waiting" && a.entry_rules?.length ? ["entry"] : []), ...(a.rules?.length ? ["exit"] : [])];
+};
+// ... otherwise it exits at market: entering, or holding open legs (or left some open when it finished)
+const canSquare = (a) => a && a.mode === "enter" && a.state !== "exiting" && (forceOptions(a).length > 0
+  || a.state === "entering" || a.legs.some((l) => l.status === "open" || l.status === "left"));
 const STATE_TEXT = { draft: "draft", waiting: "waiting", entering: "entering", running: "running", exiting: "exiting", stopped: "stopped", done: "done" };
 
 export async function initAlgos() {
   document.getElementById("al-new").addEventListener("click", newAlgo);
-  document.getElementById("al-panic").addEventListener("click", panic);
   try { A.desk = (await api("/api/status")).desk; } catch { /* events then aren't filtered */ }
   Feed.onEvent((ev) => {
     if (ev.desk && A.desk && ev.desk !== A.desk) return;  // the other desk's algos (paper vs live)
@@ -77,10 +92,12 @@ function renderList() {
     const sub = a.state === "waiting" ? entryText(a) : a.state === "done" ? (a.exit_reason || "finished") :
       `${a.mode === "watch" ? "Watching" : "Trading"} ${a.legs.length} leg(s)${open && open !== a.legs.length ? ` · ${open} open` : ""}`;
     const showPnl = !["draft", "waiting"].includes(a.state);
+    const sq = canSquare(a) ? el("button", { class: "btn small sell sq", title: forceOptions(a).length ? "Set its entry or exit rules TRUE" : "Exit its open legs at market",
+      onclick: (e) => { e.stopPropagation(); squareOff(a); } }, "Square off") : null;
     return el("div", { class: `algo-card ${a.id === A.sel ? "sel" : ""}`, onclick: () => select(a.id) },
       el("div", { class: "row" }, el("span", { class: "nm" }, a.name), el("span", { class: `st ${a.state}` }, STATE_TEXT[a.state] || a.state)),
       el("div", { class: "row" }, el("span", { class: "sub", style: "flex:1" }, sub),
-        showPnl ? el("span", { class: `pnl ${cls(a.pnl)}` }, signed(a.pnl, 0)) : null));
+        showPnl ? el("span", { class: `pnl ${cls(a.pnl)}` }, signed(a.pnl, 0)) : null, sq));
   });
   if (A.form && !A.form.id) cards.unshift(el("div", { class: "algo-card sel" }, el("div", { class: "row" }, el("span", { class: "nm" }, A.form.name || "New algo"), el("span", { class: "st" }, "unsaved"))));
   box.replaceChildren(...cards);
@@ -114,7 +131,8 @@ const ruleForm = (r) => ({ name: r.name, when: r.when, then: r.then, times: r.ti
 function toForm(a) {
   return {
     id: a.id, name: a.name, mode: a.mode, product: a.product,
-    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held })),
+    legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held,
+      order_type: l.order_type || "MARKET", price: l.price || 0, trigger_price: l.trigger_price || 0 })),
     rules: (a.rules || []).map(ruleForm), entry_rules: (a.entry_rules || []).map(ruleForm),
     entry_join: a.entry_join || "or", exit_join: a.exit_join || "or",
   };
@@ -169,12 +187,13 @@ function payload() {
   const body = { name: f.name, mode: f.mode, product: f.product };
   if (!ACTIVE.includes(current()?.state)) {
     const out = (r, then) => ({ name: r.name, when: r.when, then, times: Number(r.times) || 1, stop: !!r.stop, basket: then === "basket" ? r.basket : "",
-      actions: then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: Number(x.qty) || 0 })) : [] });
+      actions: then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: Number(x.qty) || 0,
+        order_type: x.order_type || "MARKET", price: Number(x.price) || 0, trigger_price: Number(x.trigger_price) || 0 })) : [] });
     body.rules = f.rules.map((r) => out(r, r.then));
     body.entry_rules = f.mode === "enter" ? f.entry_rules.map((r) => out(r, r.then)) : [];
     body.entry_join = f.entry_join; body.exit_join = f.exit_join;
   }
-  if (legsEditable(current())) body.legs = f.legs.map((l) => ({ token: l.token, side: l.side, lots: Number(l.lots) || 1, held: !!l.held }));
+  if (legsEditable(current())) body.legs = f.legs.map(legBody);
   return body;
 }
 
@@ -227,9 +246,9 @@ async function action(kind) {
       // spell out every order it will send, so nothing comes as a surprise
       const orders = [];
       for (const l of f.legs) {
-        if (!l.held) { orders.push(`${l.side} ${int(l.lots * (l.lot_size || 1))} ${l.symbol} (new trade)`); continue; }
+        if (!l.held) { orders.push(`${l.side} ${int(l.lots * (l.lot_size || 1))} ${l.symbol} ${typeText(l)} (new trade)`); continue; }
         const p = heldPlan(l);
-        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"})`);
+        if (p && p.order) orders.push(`${sideQty(p.order)} ${l.symbol} ${typeText(l)} (you hold ${signedQty(p.held)} → ${p.after ? signedQty(p.after) : "flat"})`);
       }
       const keep = f.legs.filter((l) => l.held && heldPlan(l)?.order === 0).length;
       const lines = [
@@ -243,7 +262,7 @@ async function action(kind) {
     }
   }
   if (kind === "start" && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
-  if (kind === "exit" && !confirm(a.mode === "watch" ? `Stop watching "${a.name}" and mark its legs closed at the last price? No orders are sent.` : `Square off all open legs of "${a.name}" at market now?`)) return;
+  if (kind === "exit") { if (a.mode === "watch") { if (!confirm(`Stop watching "${a.name}" and mark its legs closed at the last price? No orders are sent.`)) return; } else { squareOff(a); return; } }
   if (kind === "delete") {
     if (!confirm(`Delete "${a.name}"?`)) return;
     try { await api(`/api/algos/${a.id}`, { method: "DELETE" }); } catch (e) { toast(e.message, "err"); return; }
@@ -258,11 +277,43 @@ async function action(kind) {
   } catch (e) { toast(e.message, "err"); }
 }
 
-async function panic() {
-  const n = A.list.filter((a) => ACTIVE.includes(a.state)).length;
-  if (!n) { toast("No active algos"); return; }
-  if (!confirm(`Square off the open legs of every algo and stop the waiting ones (${n} active)?`)) return;
-  try { const r = await api("/api/algos/panic", { method: "POST" }); toast(`Exiting ${r.exiting} algo(s)`, "ok"); } catch (e) { toast(e.message, "err"); }
+// one algo: set its entry or exit rules TRUE (asks which when both can be); with no rules being checked,
+// cancel its unfilled orders and exit its open legs at market
+async function squareOff(a) {
+  const opts = forceOptions(a);
+  if (opts.length) {
+    const join = (rules, j) => rules.length > 1 ? `${rules.length} rules, ${j === "and" ? "ALL" : "ANY"}` : "1 rule";
+    const which = opts.length === 1 ? opts[0] : await pick(`Square off "${a.name}": set which rules TRUE?`, [
+      { value: "entry", label: "Entry rules", note: join(a.entry_rules, a.entry_join) },
+      { value: "exit", label: "Exit rules", note: join(a.rules, a.exit_join) }]);
+    if (!which) return;
+    const rules = which === "entry" ? a.entry_rules : a.rules;
+    const does = rules.map((r, n) => `${which === "entry" ? "Entry" : "Exit"} rule ${n + 1}: ${r.then === "enter" ? "enter" : r.then === "exit" ? "exit (square off every leg)"
+      : r.then === "basket" ? `execute basket "${basketName(r.basket)}"` : r.actions.map(actionText).join(", ")}`);
+    if (which === "entry" && !rules.some((r) => r.then === "enter") && a.legs.length) does.push("then enter: place the legs' orders");
+    if (!confirm(`Set the ${which} rules of "${a.name}" TRUE now?\n\n${does.join("\n")}`)) return;
+    try {
+      const r = await api(`/api/algos/${a.id}/exit`, { method: "POST", body: { which } });
+      upsert(r);
+      if (A.sel === r.id && !A.dirty) A.form = toForm(r);
+      renderList(); if (A.sel === r.id && !A.dirty) renderDetail();
+      toast(`"${a.name}": ${which} rules set TRUE`, "ok");
+    } catch (e) { toast(e.message, "err"); }
+    return;
+  }
+  const open = a.legs.filter((l) => l.status === "open" || l.status === "left");
+  const legs = open.map((l) => `${l.qty > 0 ? "SELL" : "BUY"} ${int(Math.abs(l.qty))} ${l.symbol}`).join("\n  ");
+  const msg = a.state === "entering"
+    ? `Square off "${a.name}"?\n\nIts unfilled entry orders are cancelled, and whatever filled is exited at market.`
+    : `Square off "${a.name}" at market now?\n\n  ${legs}` + (a.state === "done" ? "\n\n(Positions it left open when it finished.)" : "");
+  if (!confirm(msg)) return;
+  try {
+    const r = await api(`/api/algos/${a.id}/exit`, { method: "POST" });
+    upsert(r);
+    if (A.sel === r.id && !A.dirty) A.form = toForm(r);
+    renderList(); if (A.sel === r.id && !A.dirty) renderDetail();
+    toast(`Squaring off "${a.name}"`, "ok");
+  } catch (e) { toast(e.message, "err"); }
 }
 
 // ---------------------------------------------------------------- detail
@@ -279,7 +330,9 @@ function renderDetail() {
   if (!a || ["draft", "done", "stopped"].includes(state))
     btns.push(el("button", { class: "btn small primary", onclick: () => action("start") }, state === "stopped" && hasOpen ? "Resume" : "Start"));
   if (["waiting", "running"].includes(state)) btns.push(el("button", { class: "btn small", onclick: () => action("stop") }, state === "running" ? "Stop monitoring" : "Stop"));
-  if (hasOpen && !busy) btns.push(el("button", { class: "btn small sell", onclick: () => action("exit") }, f.mode === "watch" ? "Close now" : "Exit now"));
+  if (a && a.mode === "watch" && hasOpen && !busy) btns.push(el("button", { class: "btn small sell", onclick: () => action("exit") }, "Close now"));
+  if (canSquare(a)) btns.push(el("button", { class: "btn small sell", onclick: () => squareOff(a),
+    title: forceOptions(a).length ? "Set its entry or exit rules TRUE" : "Cancel its unfilled orders and exit its open legs at market" }, "Square off"));
   if (a && !ACTIVE.includes(state)) btns.push(el("button", { class: "btn small", onclick: () => action("delete") }, "Delete"));
 
   const parts = [
@@ -320,8 +373,10 @@ function secMode(f, a) {
 function secLegs(f, a) {
   const editable = legsEditable(a);
   const live = new Map((a ? a.legs : []).map((l) => [legKey(l), l]));
-  const cols = ["Instrument", "Side", "Lots", "Qty", "Entry", "LTP", "P&L", "Status", ""];
-  const head = el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Side", "Status"].includes(h) ? "l" : "" }, h)));
+  const typed = f.mode === "enter";  // a watch-only algo sends no orders: no order type
+  const cols = ["Instrument", "Side", ...(typed ? ["Type"] : []), "Lots", "Qty", "Entry", "LTP", "P&L", "Status", ""];
+  const head = el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Side", "Type", "Status"].includes(h) ? "l" : "",
+    title: h === "Type" ? "Entry order type. Exits are at market." : "" }, h)));
   const rows = f.legs.map((l, i) => {
     const lot = l.lot_size || 1;
     const side = editable
@@ -343,6 +398,7 @@ function secLegs(f, a) {
     }
     const row = el("tr", { dataset: { token: l.token, key: legKey(l) } },
       el("td", { class: "l" }, l.symbol), el("td", { class: "l" }, side),
+      typed ? el("td", { class: "l" }, editable ? typeCell(l) : el("span", { class: "muted" }, typeText(l))) : null,
       el("td", {}, editable ? lotsIn : String(l.lots)),
       el("td", { class: "num q" }, editable ? qtyIn : int(l.lots * lot)),
       el("td", { class: "num", "data-c": "entry" }, "-"),
@@ -368,11 +424,24 @@ function secLegs(f, a) {
   return sec;
 }
 
+// a leg's entry order type, and its price / trigger when the type needs them
+function typeCell(l) {
+  l.order_type ||= "MARKET";
+  const num = (key, title) => el("input", { type: "number", class: "px-in", min: "0", step: "0.05", placeholder: title === "Trigger price" ? "trg" : "price", title,
+    value: l[key] || "", oninput: (e) => { l[key] = Number(e.target.value) || 0; e.target.classList.toggle("bad", !(l[key] > 0)); touch(); } });
+  return el("span", { class: "otype" },
+    el("select", { onchange: (e) => { l.order_type = e.target.value; touch(); renderDetail(); } },
+      ...ORDER_TYPES.map((t) => el("option", { selected: t === l.order_type }, t))),
+    needPrice(l.order_type) ? num("price", "Limit price") : null,
+    needTrig(l.order_type) ? num("trigger_price", "Trigger price") : null);
+}
+
 const basketName = (id) => getBaskets().find((b) => b.id === id)?.name || "?";
 
-// every leg as written (side, lots), held or not, as market orders in a basket
+// every leg as written (side, lots, order type), held or not, as orders in a basket
 async function legsToBasket(f) {
-  const items = f.legs.map((l) => ({ token: Number(l.token), side: l.side, qty: l.lots * (l.lot_size || 1), product: f.product, order_type: "MARKET" }));
+  const items = f.legs.map((l) => ({ token: Number(l.token), side: l.side, qty: l.lots * (l.lot_size || 1), product: f.product,
+    order_type: f.mode === "enter" ? l.order_type || "MARKET" : "MARKET", price: Number(l.price) || 0, trigger_price: Number(l.trigger_price) || 0 }));
   await addToBasket(items, `${items.length} leg(s)`);
 }
 
@@ -382,7 +451,7 @@ function openPicker(kind) {
   renderDetail();
 }
 
-// a basket's orders as legs (side and quantity; each leg's order is at market, in the algo's product)
+// a basket's orders as legs (side, quantity and order type; in the algo's product)
 function basketPicker(f) {
   const bks = getBaskets();
   const add = (b) => {
@@ -392,7 +461,8 @@ function basketPicker(f) {
       if (!i) continue;
       const lot = i.lot_size || 1;
       if (it.qty % lot) { toast(`${i.symbol}: ${it.qty} isn't a whole number of lots; skipped`, "err"); continue; }
-      f.legs.push({ token: i.token, symbol: i.symbol, side: it.side, lots: it.qty / lot, lot_size: lot, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1 });
+      f.legs.push({ token: i.token, symbol: i.symbol, side: it.side, lots: it.qty / lot, lot_size: lot, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1,
+        order_type: it.order_type || "MARKET", price: it.price || 0, trigger_price: it.trigger_price || 0 });
       n++;
     }
     A.picker = null; touch(); renderDetail();
@@ -588,7 +658,8 @@ function exprBox(obj, key, legs = []) {
 }
 
 // ---------------------------------------------------------------- custom rules: when <formula> is TRUE, then <what you choose>
-const actionText = (x) => (x.side === "CLOSE" ? `close ${x.symbol || "?"}` : `${x.side} ${int(x.qty || 0)} ${x.symbol || "?"}`);
+const actionText = (x) => (x.side === "CLOSE" ? `close ${x.symbol || "?"}` : `${x.side} ${int(x.qty || 0)} ${x.symbol || "?"}`)
+  + (x.order_type && x.order_type !== "MARKET" ? ` ${typeText(x)}` : "");
 
 // One rule list as a section: key "entry_rules" (an Enter algo's entry) or "rules" (exit). Joined by OR: each rule
 // acts when it is TRUE; by AND: they act together when every one is TRUE.
@@ -698,7 +769,7 @@ function actionRow(r, x, k, legInsts) {
   const row = el("div", { class: "act-row" }, inst, search,
     el("select", { onchange: (e) => { x.side = e.target.value; check(); touch(); } },
       ...[["BUY", "BUY"], ["SELL", "SELL"], ["CLOSE", "close position"]].map(([v, l]) => el("option", { value: v, selected: x.side === v }, l))),
-    qty, hint,
+    typeCell(x), qty, hint,
     el("button", { class: "act", title: "Remove this order", onclick: () => { r.actions.splice(k, 1); touch(); renderDetail(); } }, "×"));
   check();
   return row;

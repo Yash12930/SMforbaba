@@ -861,13 +861,9 @@ def algos_stop(algo_id: str, request: Request):
 
 
 @app.post("/api/algos/{algo_id}/exit")
-def algos_exit(algo_id: str, request: Request):
-    return _algo_call(_desk(request).algos.exit_now, algo_id)
-
-
-@app.post("/api/algos/panic")
-def algos_panic(request: Request):
-    return {"exiting": _desk(request).algos.panic()}
+def algos_exit(algo_id: str, request: Request, body: Optional[dict] = None):
+    """Square off one algo. body {"which": "entry" | "exit"}: the rules to set TRUE, when it has both."""
+    return _algo_call(_desk(request).algos.exit_now, algo_id, (body or {}).get("which"))
 
 
 @app.post("/api/expr/test")

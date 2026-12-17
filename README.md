@@ -117,7 +117,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a set of l
 | none | none | enters at Start and is done once the orders fill (direct execution) |
 
    A rule that sends orders fires once, or up to the number of times you set. After firing it waits for its condition to go FALSE before it can fire again, so it never repeats every second. Tick *then stop the algo* to stop everything once that rule's orders are sent. With no *enter* rule, the algo enters once every entry rule has fired.
-4. **Start**. The panel shows live combined P&L, the peak, per-leg P&L, each rule's state, and an activity log. **Exit now** squares the algo off by hand. **Square off all algos** exits every active algo at once.
+4. **Start**. The panel shows live combined P&L, the peak, per-leg P&L, each rule's state, and an activity log. **Square off** (on the algo and its card in the list) sets its entry or exit rules TRUE, asking which when both are set; with no rules being checked, it exits its open legs at market.
 
 **Formulas** use the function library. Some exits written as formulas:
 

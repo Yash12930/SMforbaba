@@ -1,6 +1,6 @@
 // Option strategy builder: legs, templates, payoff (expiry + target date), net Greeks, POP, basket orders.
 import { api, Feed, on } from "./api.js";
-import { px, money, signed, el, expiryLabel, toast, fixed } from "./fmt.js";
+import { px, money, signed, el, expiryLabel, toast, fixed, pick } from "./fmt.js";
 import * as BS from "./bs.js";
 import { fetchChain, getChain } from "./chain.js";
 import { addToBasket, marginFor, paintMargin } from "./baskets.js";
@@ -703,20 +703,6 @@ async function fromPositions() {
   if (!name) return;
   if (st.legs.length && !confirm(`Replace the current legs with the ${name} positions?`)) return;
   await useLegs(name, by.get(name));
-}
-
-// a small dialog listing choices; resolves the value picked or null
-function pick(title, items) {
-  return new Promise((resolve) => {
-    const done = (v) => { bg.remove(); resolve(v); };
-    const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) done(null); } },
-      el("div", { class: "modal" },
-        el("div", { class: "mh", style: "background:var(--panel-3)" }, el("span", { class: "sym" }, title)),
-        el("div", { class: "mb" }, el("div", { class: "bk-pick" }, ...items.map((it) => el("button", { class: "btn", onclick: () => done(it.value) },
-          el("span", {}, it.label), el("span", { class: "muted" }, it.note || ""))))),
-        el("div", { class: "mf" }, el("span", { class: "spacer" }), el("button", { class: "btn", onclick: () => done(null) }, "Cancel"))));
-    document.body.append(bg);
-  });
 }
 
 // ---------- compare ----------
