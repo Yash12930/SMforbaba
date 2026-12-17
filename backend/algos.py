@@ -2,8 +2,8 @@
 
 An algo is either
 - enter:  it places orders. Legs are optional: new trades (ordered at entry) and positions you already hold
-          ("held": adopted at Start at your average price; left unchanged they get no order, changed they get
-          that order at entry, as typed). Or
+          ("held": what you hold is adopted at Start for P&L). Every leg's order is sent at entry exactly as
+          typed. Or
 - watch:  no orders at all: an alert. Legs (optional) are any instruments, priced from Start. Its rules only
           alert: an exit rule marks the legs closed at the last price; an order / basket rule names what it
           would send (and may fire up to N times). The same rules send for real if the algo is switched to enter.
@@ -239,11 +239,8 @@ class AlgoEngine:
                 "qty": units if side == "BUY" else -units,
                 "entry_price": None, "exit_price": None, "status": "pending",
                 "entry_order": None, "exit_order": None, "exit_tries": 0, "note": "",
-                # an existing position (picked from your positions): adopted at Start, not ordered unless changed
+                # an existing position (picked from your positions): adopted at Start for P&L; its order is still sent as typed
                 "held": bool(l.get("held")) and mode == "enter",
-                # a held leg: True = its side / quantity is sent at entry, False = kept as it is (no order);
-                # None (saved before this choice existed) = sent only if it differs from what you hold
-                "order": (bool(l["order"]) if l.get("order") is not None else None) if l.get("held") else None,
             })
         return out
 
@@ -593,9 +590,8 @@ class AlgoEngine:
 
     # ---------------------------------------------------------------- positions and P&L
     def _adopt_positions(self, a: dict, legs: list[dict]) -> None:
-        """Held legs: whatever you hold is adopted. A leg set to Keep gets no order; one set to BUY / SELL sends
-        that side and quantity at entry, as typed (adjust, signed units), even if it equals what you hold.
-        Not held at all -> ordered like a new trade."""
+        """Held legs: whatever you hold is adopted (its P&L counts), and the leg's side and quantity are sent at
+        entry exactly as typed (adjust, signed units). Not held at all -> ordered like a new trade."""
         pos = self.ev.positions(max_age=0)
         for l in legs:
             p = next((p for p in pos if (p.get("token") and int(p["token"]) == l["token"]) or p.get("symbol") == l["symbol"]), None)
@@ -605,10 +601,6 @@ class AlgoEngine:
                 l["note"] = "not held at Start: ordered at entry like a new trade"
                 continue  # stays pending
             # adopted: its P&L is the broker's P&L column for the contract (_broker_pnl), live
-            send = l.get("order") if l.get("order") is not None else want != held
-            if not send:  # kept as your position: tracked only
-                l.update(entry_price=float(p["avg_price"]), status="open", adopted=True)
-                continue
             l.update(qty=held, entry_price=float(p["avg_price"]), status="open", adjust=want, adopted=True)
         a["realised"] = 0.0
         a["pnl"] = self._pnl(a)
