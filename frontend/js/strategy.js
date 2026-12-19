@@ -4,7 +4,7 @@ import { px, money, signed, el, expiryLabel, toast, fixed, pick, isWhole, toTick
 import * as BS from "./bs.js";
 import { fetchChain, getChain } from "./chain.js";
 import { addToBasket, marginFor, paintMargin, showBasketError, showBasketResult } from "./baskets.js";
-import { Chart, PALETTE } from "./charts.js";
+import { Chart, PALETTE, istTime } from "./charts.js";
 import { css, onTheme, alpha } from "./theme.js";
 
 const COL_EXPIRY = "#338ced", COL_TARGET = "#e76624";
@@ -13,8 +13,10 @@ const st = {
   underlying: "NIFTY",
   chains: new Map(),  // expiry -> chain payload
   expiry: null,
-  legs: [],           // {id, on, side, kind: CE|PE|FUT, expiry, strike, lots, entry, token, symbol, iv}
+  // {id, on, side, kind: CE|PE|FUT, expiry, strike, lots, entry, token, symbol, iv, ivOver (what-if IV), exit (closed at)}
+  legs: [],
   days: 0, ivShift: 0, range: 6,
+  view: "payoff", legGreeks: false,  // payoff | table | premium; per-leg Greek columns
   curve: null,
   saved: [], savedId: null,  // saved strategies; the one loaded
 };
@@ -109,6 +111,15 @@ function closeOf() {
   return (c && c.expiry_close) || "15:30";
 }
 
+// The market's clock (ms) from the server: now while the session is open, else when it last closed, so a shut market
+// stands still (frozen premiums don't decay in the model)
+function asof() { const c = currentChain(); return (c && c.asof) || Date.now(); }
+const isOpen = (l) => l.exit == null;  // a closed leg (exit price set) is booked P&L, not part of the payoff
+const ivOf = (l) => l.ivOver || l.liveIv || l.iv || 0.15;
+const unitsOf = (l) => l.lots * lotSize() * mult() * (l.side === "BUY" ? 1 : -1);
+const bookedOf = (l) => (l.exit - l.entry) * unitsOf(l);
+const openLegs = () => st.legs.filter((l) => l.on && isOpen(l));
+
 // refresh live prices / IVs of legs from the latest chain snapshots
 function refreshLegQuotes() {
   for (const l of st.legs) {
@@ -133,7 +144,7 @@ const sEffFactor = (expiry, T, r) => Math.exp((carryOf(expiry) - r) * T);
 function legValue(l, S, atMs, ivShift, r) {
   const T = BS.yearsTo(l.expiry, atMs, closeOf());
   if (l.kind === "FUT") return S * Math.exp(carryOf(l.expiry) * T);
-  const iv = Math.max((l.liveIv || l.iv || 0.15) * (1 + ivShift / 100), 0.001);
+  const iv = Math.max(ivOf(l) * (1 + ivShift / 100), 0.001);
   return BS.price(S * sEffFactor(l.expiry, T, r), l.strike, T, r, iv, l.kind === "CE");
 }
 
@@ -146,15 +157,17 @@ function pnlAt(legs, S, atMs, ivShift, r) {
   return total;
 }
 
-// legs: the ticked legs of one strategy. days / ivShift / range: the sliders.
-function analyse(legs = st.legs.filter((l) => l.on), { days = st.days, ivShift = st.ivShift, range = st.range } = {}) {
+// all: the ticked legs of one strategy (closed ones count as booked P&L). days / ivShift / range: the sliders.
+function analyse(all = st.legs.filter((l) => l.on), { days = st.days, ivShift = st.ivShift, range = st.range } = {}) {
+  const legs = all.filter(isOpen);
+  const booked = all.filter((l) => !isOpen(l)).reduce((t, l) => t + bookedOf(l), 0);
   const S0 = spot();
   if (!S0 || !legs.length) return null;
   const c = currentChain();
   const r = rateOf();
   const firstExp = legs.map((l) => l.expiry).sort()[0];
   const expMs = BS.expiryTime(firstExp, closeOf());
-  const nowMs = Date.now();
+  const nowMs = asof();
   const targetMs = Math.min(nowMs + days * 86400000, expMs);
 
   const lo = S0 * (1 - range / 100), hi = S0 * (1 + range / 100);
@@ -162,8 +175,8 @@ function analyse(legs = st.legs.filter((l) => l.on), { days = st.days, ivShift =
   for (let i = 0; i <= N; i++) {
     const S = lo + ((hi - lo) * i) / N;
     xs.push(S);
-    yExp.push(pnlAt(legs, S, expMs, 0, r));
-    yT.push(pnlAt(legs, S, targetMs, ivShift, r));
+    yExp.push(booked + pnlAt(legs, S, expMs, 0, r));
+    yT.push(booked + pnlAt(legs, S, targetMs, ivShift, r));
   }
 
   // max profit / loss on a wide grid (plus every strike, where the expiry payoff bends); the slope at the far right
@@ -172,7 +185,7 @@ function analyse(legs = st.legs.filter((l) => l.on), { days = st.days, ivShift =
   for (let i = 0; i <= 2000; i++) W.push((S0 * 3 * i) / 2000);
   for (const l of legs) if (l.strike) W.push(l.strike);
   W.sort((a, b) => a - b);
-  const wv = W.map((S) => pnlAt(legs, S, expMs, 0, r));
+  const wv = W.map((S) => booked + pnlAt(legs, S, expMs, 0, r));
   const slope = wv[W.length - 1] - wv[W.length - 2];
   let maxP = Math.max(...wv), maxL = Math.min(...wv);
   if (slope > 1e-6) maxP = Infinity;
@@ -196,19 +209,27 @@ function analyse(legs = st.legs.filter((l) => l.on), { days = st.days, ivShift =
   let premium = 0;
   const g = { delta: 0, gamma: 0, theta: 0, vega: 0 };
   for (const l of legs) {
-    const qty = l.lots * lotSize() * mult() * (l.side === "BUY" ? 1 : -1);
-    if (l.kind === "FUT") { g.delta += qty * Math.exp(carryOf(l.expiry) * BS.yearsTo(l.expiry, nowMs, closeOf())); continue; }
+    const qty = unitsOf(l);
+    if (l.kind === "FUT") {
+      const d = qty * Math.exp(carryOf(l.expiry) * BS.yearsTo(l.expiry, nowMs, closeOf()));
+      l.g = { delta: d, gamma: 0, theta: 0, vega: 0 };
+      g.delta += d;
+      continue;
+    }
     premium -= qty * l.entry;
     const Tl = BS.yearsTo(l.expiry, nowMs, closeOf());
     const f = sEffFactor(l.expiry, Tl, r), se = S0 * f;
-    const gg = BS.greeks(se, l.strike, Tl, r, l.liveIv || l.iv || 0.15, l.kind === "CE");
+    const gg = BS.greeks(se, l.strike, Tl, r, ivOf(l), l.kind === "CE");
     // per point of spot: the forward moves with spot, and drifts to spot as time passes
-    g.delta += qty * gg.delta * f;
-    g.gamma += qty * gg.gamma * f * f;
-    g.theta += qty * (gg.theta + (gg.delta * se * (r - carryOf(l.expiry))) / 365);
-    g.vega += qty * gg.vega;
+    l.g = { delta: qty * gg.delta * f, gamma: qty * gg.gamma * f * f,
+      theta: qty * (gg.theta + (gg.delta * se * (r - carryOf(l.expiry))) / 365), vega: qty * gg.vega };
+    for (const k of Object.keys(g)) g[k] += l.g[k];
   }
-  return { S0, xs, yExp, yT, maxP, maxL, bes, pop, premium, g, firstExp, targetMs, nowPnl: pnlAt(legs, S0, nowMs, 0, r) };
+  // P&L now at market prices (LTP; the model only where there is no quote), plus what closed legs booked
+  const nowPnl = booked + legs.reduce((t, l) => t + unitsOf(l) * ((ltpOf(l) ?? legValue(l, S0, nowMs, 0, r)) - l.entry), 0);
+  // one standard deviation of the move to the first expiry, as a log-return (ATM IV)
+  const sd = sigma * Math.sqrt(T);
+  return { S0, xs, yExp, yT, maxP, maxL, bes, pop, premium, g, firstExp, targetMs, nowPnl, booked, sd, legs, r, expMs, ivShift };
 }
 
 // ---------- UI ----------
@@ -236,6 +257,17 @@ export async function initStrategy() {
   document.getElementById("st-save").addEventListener("click", saveStrategy);
   document.getElementById("st-del").addEventListener("click", deleteStrategy);
   document.getElementById("st-compare").addEventListener("click", openCompare);
+  document.getElementById("st-portfolio").addEventListener("click", openPortfolio);
+  document.getElementById("st-shift-dn").addEventListener("click", () => shiftStrikes(-1));
+  document.getElementById("st-shift-up").addEventListener("click", () => shiftStrikes(1));
+  document.getElementById("st-leggreeks").addEventListener("change", (e) => { st.legGreeks = e.target.checked; renderAll(); });
+  for (const b of document.querySelectorAll("#st-views button")) b.addEventListener("click", () => {
+    st.view = b.dataset.v;
+    st.premium = null;
+    document.getElementById("payoff-tip").classList.add("hidden");
+    document.querySelectorAll("#st-views button").forEach((x) => x.classList.toggle("on", x === b));
+    draw();
+  });
   document.getElementById("st-positions").addEventListener("click", fromPositions);
   document.getElementById("st-saved").addEventListener("change", (e) => {
     const s = st.saved.find((x) => x.id === e.target.value);
@@ -248,7 +280,7 @@ export async function initStrategy() {
     const n = document.getElementById(id), v = document.getElementById(`${id}-v`);
     n.addEventListener("input", () => { st[key] = Number(n.value); v.textContent = fmt(st[key]); draw(); });
   };
-  bind("st-days", "days", (d) => `T+${d}`);
+  bind("st-days", "days", () => targetLabel());
   bind("st-ivshift", "ivShift", (d) => `${d >= 0 ? "+" : ""}${d}%`);
   bind("st-range", "range", (d) => `±${d}%`);
 
@@ -256,6 +288,7 @@ export async function initStrategy() {
     el("span", {}, el("i", { style: `background:${COL_EXPIRY}` }), "At expiry"),
     el("span", { id: "st-legend-t" }, el("i", { style: `background:${COL_TARGET}` }), "Target date (T+0)"),
     el("span", {}, el("i", { style: "background:var(--warn)" }), "Spot"),
+    el("span", {}, el("i", { style: "background:var(--muted)" }), "±1σ / ±2σ to expiry"),
   );
 
   on("chain", (c) => {
@@ -304,10 +337,22 @@ export async function initStrategy() {
 function fillExpiries(c) {
   const sel = document.getElementById("st-expiry");
   sel.replaceChildren(...c.expiries.map((e) => el("option", { value: e, selected: e === st.expiry }, expiryLabel(e))));
-  const days = Math.max(0, Math.floor(BS.yearsTo(c.expiries[0], Date.now(), c.expiry_close || "15:30") * 365));
+  updateDaysMax();
+}
+
+// the target date runs from the market's clock to the first expiry among the open legs
+function updateDaysMax() {
+  const c = currentChain();
+  if (!c) return;
+  const open = openLegs();
+  const first = open.length ? open.map((l) => l.expiry).sort()[0] : c.expiries[0];
+  const days = Math.max(0, Math.floor(BS.yearsTo(first, asof(), closeOf()) * 365));
   const d = document.getElementById("st-days");
   d.max = String(days);
+  if (st.days > days) { st.days = days; d.value = String(days); }
+  document.getElementById("st-days-v").textContent = targetLabel();
 }
+const targetLabel = () => `T+${st.days} · ${new Date(asof() + st.days * 86400000).toLocaleDateString("en-IN", { day: "2-digit", month: "short", timeZone: "Asia/Kolkata" })}`;
 
 async function applyTemplate(name) {
   try {
@@ -339,15 +384,17 @@ function renderAll(rebuildLegs = true) {
   const S = spot();
   document.getElementById("st-spot").textContent = px(S);
   document.getElementById("st-lot").textContent = mult() > 1 ? `${lotSize()} (×${mult()})` : lotSize();
+  updateDaysMax();
   if (rebuildLegs) renderLegs(); else updateLegLtps();
   draw();
 }
 
 function renderLegs() {
   const tbl = document.getElementById("st-legs");
-  const head = el("tr", {}, ...["", "Side", "Type", "Expiry", "Strike", "Lots", "Entry", "LTP", "IV", ""].map((h, i) => el("th", { class: i <= 4 ? "l" : "" }, h)));
+  const cols = ["", "Side", "Type", "Expiry", "Strike", "Lots", "Entry", "LTP", "IV", ...(st.legGreeks ? ["Δ", "Γ", "Θ", "V"] : []), "P&L", ""];
+  const head = el("tr", {}, ...cols.map((h, i) => el("th", { class: i <= 4 ? "l" : "", title: h === "IV" ? "Type a what-if IV; empty = the market's" : "" }, h)));
   if (!st.legs.length) {
-    tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: 10, style: "padding:14px" }, "Pick a template, add legs, or use “Add to strategy” on the option chain.")));
+    tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: cols.length, style: "padding:14px" }, "Pick a template, add legs, or use “Add to strategy” on the option chain.")));
     return;
   }
   tbl.replaceChildren(head, ...st.legs.map((l) => {
@@ -370,27 +417,84 @@ function renderLegs() {
       if (ok) l.lots = Number(e.target.value);
       draw(); } });
     const entry = el("input", { class: "n num", type: "number", step: "0.05", value: fixed(l.entry, 2), oninput: (e) => { l.entry = Number(e.target.value) || 0; draw(); } });
-    return el("tr", { class: l.on ? "" : "off", dataset: { id: l.id } },
+    // a what-if IV: typed, the leg is priced at it; cleared, back to the market's
+    const iv = l.kind === "FUT" ? el("span", { class: "muted" }, "-") : el("input", { class: `n num iv-in ${l.ivOver ? "over" : ""}`, type: "number", step: "0.1", min: "0",
+      value: fixed(ivOf(l) * 100, 1), oninput: (e) => {
+        const v = Number(e.target.value);
+        l.ivOver = e.target.value !== "" && v > 0 ? v / 100 : null;
+        e.target.classList.toggle("over", !!l.ivOver);
+        draw(); },
+      onblur: (e) => { if (!l.ivOver) e.target.value = fixed(ivOf(l) * 100, 1); } });
+    const closed = !isOpen(l);
+    const acts = el("div", { class: "act-row" },
+      closed ? null : el("button", { class: "act", title: "Place this leg", onclick: () => placeLeg(l) }, "▶"),
+      el("button", { class: "act", title: closed ? "Reopen" : "Close at an exit price", onclick: () => toggleClosed(l) }, closed ? "↺" : "✓"),
+      el("button", { class: "act", title: "Remove", onclick: () => { st.legs = st.legs.filter((x) => x !== l); renderAll(); } }, "×"));
+    return el("tr", { class: `${l.on ? "" : "off"} ${closed ? "closed" : ""}`, dataset: { id: l.id } },
       el("td", { class: "l" }, el("input", { type: "checkbox", checked: l.on, onchange: (e) => { l.on = e.target.checked; renderAll(); } })),
       el("td", { class: "l" }, el("button", { class: `pill ${l.side}`, onclick: () => { l.side = l.side === "BUY" ? "SELL" : "BUY"; renderAll(); } }, l.side === "BUY" ? "B" : "S")),
       el("td", { class: "l" }, kindSel),
       el("td", { class: "l" }, expSel),
       el("td", { class: "l" }, strikeSel),
       el("td", {}, lots), el("td", {}, entry),
-      el("td", { class: "num ltp" }, px(l.ltp ?? l.entry)),
-      el("td", { class: "num iv" }, l.kind === "FUT" ? "-" : fixed((l.liveIv || l.iv) * 100, 1)),
-      el("td", {}, el("button", { class: "act", title: "Remove", onclick: () => { st.legs = st.legs.filter((x) => x !== l); renderAll(); } }, "×")));
+      el("td", { class: "num ltp" }, "-"),
+      el("td", { class: "num" }, iv),
+      ...(st.legGreeks ? ["delta", "gamma", "theta", "vega"].map((k) => el("td", { class: `num g-${k}` }, "-")) : []),
+      el("td", { class: "num pnl" }, "-"),
+      el("td", {}, acts));
   }));
+  updateLegLtps();
+}
+
+// a leg's P&L now: closed at its exit price, else at LTP (null without a quote)
+function legPnl(l) {
+  if (!isOpen(l)) return bookedOf(l);
+  const p = ltpOf(l);
+  return p == null ? null : unitsOf(l) * (p - l.entry);
 }
 
 function updateLegLtps() {
   for (const l of st.legs) {
     const tr = document.querySelector(`#st-legs tr[data-id="${l.id}"]`);
     if (!tr) continue;
-    const ltp = l.kind === "FUT" ? Feed.get(l.token)?.ltp : l.ltp;
-    tr.querySelector(".ltp").textContent = px(ltp ?? l.entry);
-    if (l.kind !== "FUT") tr.querySelector(".iv").textContent = fixed((l.liveIv || l.iv) * 100, 1);
+    const ltp = ltpOf(l);
+    tr.querySelector(".ltp").textContent = isOpen(l) ? px(ltp ?? l.entry) : `exit ${px(l.exit)}`;
+    const ivIn = tr.querySelector(".iv-in");
+    if (ivIn && !l.ivOver && document.activeElement !== ivIn) ivIn.value = fixed(ivOf(l) * 100, 1);
+    const p = legPnl(l), pc = tr.querySelector(".pnl");
+    pc.textContent = p == null ? "-" : signed(p, 0);
+    pc.className = `num pnl ${p == null ? "" : p >= 0 ? "up" : "down"}`;
+    if (st.legGreeks) for (const k of ["delta", "gamma", "theta", "vega"]) {
+      const c = tr.querySelector(`.g-${k}`);
+      if (c) c.textContent = !isOpen(l) || !l.on || !l.g ? "-" : k === "gamma" ? fixed(l.g[k], 3) : k === "delta" ? fixed(l.g[k], 1) : money(l.g[k]);
+    }
   }
+}
+
+// close a leg at an exit price (booked; it leaves the payoff), or reopen it
+function toggleClosed(l) {
+  if (!isOpen(l)) { l.exit = null; renderAll(); return; }
+  const v = prompt(`Exit price for ${l.side} ${l.symbol}`, fixed(ltpOf(l) ?? l.entry, 2));
+  if (v == null) return;
+  const x = Number(v);
+  if (v.trim() === "" || !Number.isFinite(x) || x < 0) { toast("Exit price must be a number, 0 or more", "err"); return; }
+  l.exit = x;
+  renderAll();
+}
+
+// every open option leg one strike up (dir 1) or down (-1), at the new strikes' prices
+async function shiftStrikes(dir) {
+  const legs = st.legs.filter((l) => l.kind !== "FUT" && isOpen(l));
+  if (!legs.length) { toast("No open option legs to shift", "err"); return; }
+  const to = new Map();
+  for (const l of legs) {
+    let ks = [];
+    try { ks = (await chainFor(l.expiry)).rows.map((r) => r.strike); } catch { /* none */ }
+    const k = ks[ks.indexOf(l.strike) + dir];
+    if (ks.indexOf(l.strike) < 0 || k == null) { toast(`${l.symbol}: no strike ${dir > 0 ? "above" : "below"} in the chain`, "err"); return; }
+    to.set(l, k);
+  }
+  for (const [l, k] of to) await replaceLeg(l, l.kind, l.expiry, k);
 }
 
 async function replaceLeg(l, kind, expiry, strike) {
@@ -419,7 +523,11 @@ function renderSummary(a) {
   const box = document.getElementById("st-summary");
   const gbox = document.getElementById("st-greeks");
   if (!a) {
-    box.replaceChildren(el("div", { class: "muted" }, "Add legs to see the payoff."));
+    const done = st.legs.filter((l) => l.on && !isOpen(l));
+    const booked = done.reduce((t, l) => t + bookedOf(l), 0);
+    box.replaceChildren(done.length && !openLegs().length
+      ? sumCard("Booked (all legs closed)", signed(booked, 0), booked >= 0 ? "up" : "down")
+      : el("div", { class: "muted" }, "Add legs to see the payoff."));
     gbox.replaceChildren();
     return;
   }
@@ -430,7 +538,8 @@ function renderSummary(a) {
     sumCard("Max loss", a.maxL === -Infinity ? "Unlimited" : money(a.maxL), "down"),
     sumCard("Breakeven(s)", be),
     sumCard("Prob. of profit", `${(a.pop * 100).toFixed(1)}%`),
-    sumCard("P&L now (at entry)", signed(a.nowPnl, 0), a.nowPnl >= 0 ? "up" : "down"),
+    el("div", { title: "Open legs at LTP, closed legs at their exit price" }, sumCard("P&L now", signed(a.nowPnl, 0), a.nowPnl >= 0 ? "up" : "down")),
+    ...(a.booked ? [sumCard("Booked (closed legs)", signed(a.booked, 0), a.booked >= 0 ? "up" : "down")] : []),
   );
   gbox.replaceChildren(
     sumCard("Delta", fixed(a.g.delta, 1)),
@@ -438,7 +547,7 @@ function renderSummary(a) {
     sumCard("Theta / day", money(a.g.theta), a.g.theta >= 0 ? "up" : "down"),
     sumCard("Vega / 1%", money(a.g.vega)),
     sumCard("Expiry", expiryLabel(a.firstExp)),
-    sumCard("Target", new Date(a.targetMs).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })),
+    sumCard("Target", new Date(a.targetMs).toLocaleDateString("en-IN", { day: "2-digit", month: "short", timeZone: "Asia/Kolkata" })),
   );
 }
 
@@ -450,7 +559,12 @@ function draw(hoverX = null) {
   const a = analyse();
   st.curve = a;
   renderSummary(a);
-  document.getElementById("st-legend-t").lastChild.textContent = `Target date (T+${st.days})`;
+  document.getElementById("st-legend-t").lastChild.textContent = `Target ${targetLabel()}`;
+  const tableBox = document.getElementById("st-ptable");
+  tableBox.classList.toggle("hidden", st.view !== "table");
+  document.getElementById("st-legend").classList.toggle("hidden", st.view !== "payoff");
+  if (st.view === "table") { renderTable(a, tableBox); return; }
+  if (st.view === "premium") { drawPremium(hoverX); return; }
   const canvas = document.getElementById("payoff");
   const box = canvas.parentElement.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
@@ -514,6 +628,16 @@ function draw(hoverX = null) {
   ctx.beginPath(); ctx.moveTo(X(a.S0), PAD.t); ctx.lineTo(X(a.S0), H - PAD.b); ctx.stroke(); ctx.setLineDash([]);
   ctx.fillStyle = css("--warn"); ctx.textAlign = "center"; ctx.textBaseline = "bottom";
   ctx.fillText(`Spot ${Math.round(a.S0)}`, X(a.S0), PAD.t + 12);
+  // ±1σ / ±2σ moves to the first expiry
+  ctx.font = "10px Segoe UI, system-ui"; ctx.textBaseline = "top";
+  for (const k of [1, 2]) for (const sg of [-1, 1]) {
+    const x = a.S0 * Math.exp(sg * k * a.sd);
+    if (!(x > x0 && x < x1)) continue;
+    ctx.strokeStyle = alpha(css("--muted"), k === 1 ? 0.8 : 0.5); ctx.setLineDash([2, 4]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(X(x), PAD.t + 30); ctx.lineTo(X(x), H - PAD.b); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = css("--muted"); ctx.fillText(`${sg > 0 ? "+" : "−"}${k}σ ${Math.round(x)}`, X(x), PAD.t + 16);
+  }
+  ctx.font = "11px Segoe UI, system-ui";
   ctx.fillStyle = css("--text");
   for (const b of a.bes) if (b >= x0 && b <= x1) {
     ctx.beginPath(); ctx.arc(X(b), zero, 4, 0, Math.PI * 2); ctx.fill();
@@ -526,6 +650,8 @@ function draw(hoverX = null) {
 }
 
 function hover(e) {
+  if (st.view === "premium") { hoverPremium(e); return; }
+  if (st.view !== "payoff") return;
   const a = st.curve;
   const tip = document.getElementById("payoff-tip");
   if (!a || !a.X) return;
@@ -539,7 +665,7 @@ function hover(e) {
   const ex = a.yExp[i], tt = a.yT[i];
   tip.innerHTML = `<div class="num"><b>${Math.round(a.xs[i])}</b> <span class="muted">(${((a.xs[i] / a.S0 - 1) * 100).toFixed(2)}%)</span></div>` +
     `<div class="num"><span style="color:${COL_EXPIRY}">■</span> Expiry <b class="${ex >= 0 ? "up" : "down"}">${signed(ex, 0)}</b></div>` +
-    `<div class="num"><span style="color:${COL_TARGET}">■</span> T+${st.days} <b class="${tt >= 0 ? "up" : "down"}">${signed(tt, 0)}</b></div>`;
+    `<div class="num"><span style="color:${COL_TARGET}">■</span> ${targetLabel()} <b class="${tt >= 0 ? "up" : "down"}">${signed(tt, 0)}</b></div>`;
   tip.classList.remove("hidden");
   const tx = mx + 14 + 170 > a.W ? mx - 180 : mx + 14;
   tip.style.left = `${tx}px`;
@@ -561,6 +687,131 @@ function compactMoney(v) {
   const a = Math.abs(v);
   const s = a >= 1e7 ? `${(v / 1e7).toFixed(1)}Cr` : a >= 1e5 ? `${(v / 1e5).toFixed(1)}L` : a >= 1e3 ? `${(v / 1e3).toFixed(0)}K` : `${Math.round(v)}`;
   return `₹${s}`;
+}
+
+// ---------- payoff table: P&L at spot levels, one strike step apart ----------
+function renderTable(a, box) {
+  if (!a) { box.replaceChildren(el("div", { class: "muted", style: "padding:14px" }, "No legs")); return; }
+  const c = currentChain();
+  const ks = (c?.rows || []).map((r) => r.strike);
+  const step = ks.length > 1 ? Math.min(...ks.slice(1).map((k, i) => k - ks[i]).filter((d) => d > 0)) : Math.round(a.S0 * 0.005);
+  const lo = a.xs[0], hi = a.xs[a.xs.length - 1];
+  const levels = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) levels.push(v);
+  const at = levels.reduce((b, v) => (Math.abs(v - a.S0) < Math.abs(b - a.S0) ? v : b), levels[0]);
+  const tgt = Math.min(a.targetMs, a.expMs);
+  const cell = (v) => el("td", { class: `num ${v >= 0 ? "up" : "down"}` }, signed(v, 0));
+  box.replaceChildren(el("table", { class: "grid" },
+    el("tr", {}, ...["Spot", "Chg", "Chg %", `P&L ${targetLabel()}`, "P&L expiry"].map((h) => el("th", {}, h))),
+    ...levels.slice().reverse().map((S) => el("tr", { class: S === at ? "at" : "" },
+      el("td", { class: "num" }, String(S)),
+      el("td", { class: "num" }, signed(S - a.S0, 0)),
+      el("td", { class: "num" }, `${((S / a.S0 - 1) * 100).toFixed(2)}%`),
+      cell(a.booked + pnlAt(a.legs, S, tgt, a.ivShift, a.r)),
+      cell(a.booked + pnlAt(a.legs, S, a.expMs, 0, a.r))))));
+}
+
+// ---------- combined premium of the open option legs through the last session ----------
+// Each leg's 1-minute closes, carried forward, summed with SELL as + and BUY as − (credit positive), per lot as set
+const premCache = new Map();  // token -> {at, candles}
+let premSeq = 0;
+async function premiumSeries() {
+  const legs = openLegs().filter((l) => l.kind !== "FUT");
+  if (!legs.length) return { error: "No open option legs" };
+  const sets = [];
+  for (const l of legs) {
+    let c = premCache.get(l.token);
+    if (!c || Date.now() - c.at > 60000) {
+      const r = await api(`/api/candles?token=${l.token}&interval=1m`);
+      c = { at: Date.now(), candles: r.candles || [] };
+      premCache.set(l.token, c);
+    }
+    sets.push({ l, candles: c.candles });
+  }
+  // the last IST session that any leg traded in
+  const day = (t) => new Date((t + 19800) * 1000).toISOString().slice(0, 10);
+  const last = sets.flatMap((x) => x.candles.map((k) => day(k.time))).sort().pop();
+  if (!last) return { error: "No candles for these legs" };
+  const times = [...new Set(sets.flatMap((x) => x.candles.filter((k) => day(k.time) === last).map((k) => k.time)))].sort((a, b) => a - b);
+  const pts = [];
+  const lastClose = new Map();
+  const idx = sets.map(() => 0);
+  for (const t of times) {
+    sets.forEach((x, i) => {
+      while (idx[i] < x.candles.length && x.candles[idx[i]].time <= t) { lastClose.set(i, x.candles[idx[i]].close); idx[i]++; }
+    });
+    if (lastClose.size < sets.length) continue;  // every leg needs a price first
+    pts.push([t, sets.reduce((s, x, i) => s + (x.l.side === "SELL" ? 1 : -1) * x.l.lots * lastClose.get(i), 0)]);
+  }
+  return pts.length ? { pts, day: last } : { error: "The legs did not all trade in the same session" };
+}
+
+async function drawPremium(hoverX = null) {
+  const canvas = document.getElementById("payoff");
+  const box = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, box.width * dpr);
+  canvas.height = Math.max(1, box.height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const W = box.width, H = box.height;
+  const seq = ++premSeq;
+  let res = st.premium;
+  if (hoverX == null || !res) {
+    try { res = await premiumSeries(); } catch (e) { res = { error: e.message }; }
+    if (seq !== premSeq || st.view !== "premium") return;  // a newer draw, or another view
+    st.premium = res;
+  }
+  ctx.clearRect(0, 0, W, H);
+  ctx.font = "11px Segoe UI, system-ui";
+  if (res.error) {
+    ctx.fillStyle = css("--muted"); ctx.textAlign = "center"; ctx.fillText(res.error, W / 2, H / 2);
+    return;
+  }
+  const { pts } = res;
+  const t0 = pts[0][0], t1 = pts[pts.length - 1][0] || t0 + 60;
+  const vs = pts.map((p) => p[1]);
+  let yMin = Math.min(...vs), yMax = Math.max(...vs);
+  const pad = (yMax - yMin) * 0.08 || Math.abs(yMax) * 0.05 || 1;
+  yMin -= pad; yMax += pad;
+  const X = (t) => PAD.l + ((t - t0) / Math.max(t1 - t0, 60)) * (W - PAD.l - PAD.r);
+  const Y = (v) => PAD.t + ((yMax - v) / (yMax - yMin)) * (H - PAD.t - PAD.b);
+  res.X = X; res.Y = Y; res.W = W; res.t0 = t0; res.t1 = t1;
+  ctx.strokeStyle = css("--line"); ctx.fillStyle = css("--muted"); ctx.lineWidth = 1; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (const v of niceTicks(yMin, yMax, 6)) {
+    ctx.beginPath(); ctx.moveTo(PAD.l, Y(v)); ctx.lineTo(W - PAD.r, Y(v)); ctx.stroke();
+    ctx.fillText(fixed(v, 2), PAD.l - 8, Y(v));
+  }
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  const step = [900, 1800, 3600].find((s) => (t1 - t0) / s <= 8) || 3600;
+  for (let t = Math.ceil((t0 + 19800) / step) * step - 19800; t <= t1; t += step) {
+    ctx.beginPath(); ctx.moveTo(X(t), PAD.t); ctx.lineTo(X(t), H - PAD.b); ctx.stroke();
+    ctx.fillText(istTime(t), X(t), H - PAD.b + 8);
+  }
+  ctx.strokeStyle = COL_EXPIRY; ctx.lineWidth = 2; ctx.beginPath();
+  pts.forEach(([t, v], i) => (i ? ctx.lineTo(X(t), Y(v)) : ctx.moveTo(X(t), Y(v))));
+  ctx.stroke();
+  ctx.fillStyle = css("--muted"); ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.fillText(`Combined premium (SELL +, BUY −) · ${res.day}`, PAD.l + 6, PAD.t + 2);
+  if (hoverX != null) {
+    ctx.strokeStyle = css("--muted"); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(hoverX, PAD.t); ctx.lineTo(hoverX, H - PAD.b); ctx.stroke();
+  }
+}
+
+function hoverPremium(e) {
+  const res = st.premium, tip = document.getElementById("payoff-tip");
+  if (!res || !res.pts || !res.X) return;
+  const rect = e.target.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  if (mx < PAD.l || mx > res.W - PAD.r) { tip.classList.add("hidden"); return; }
+  const t = res.t0 + ((mx - PAD.l) / (res.W - PAD.l - PAD.r)) * Math.max(res.t1 - res.t0, 60);
+  const p = res.pts.reduce((b, q) => (Math.abs(q[0] - t) < Math.abs(b[0] - t) ? q : b));
+  drawPremium(res.X(p[0]));
+  tip.innerHTML = `<div class="num"><b>${istTime(p[0])}</b></div><div class="num">Premium <b>${fixed(p[1], 2)}</b></div>`;
+  tip.classList.remove("hidden");
+  tip.style.left = `${res.X(p[0]) + 14 + 150 > res.W ? res.X(p[0]) - 160 : res.X(p[0]) + 14}px`;
+  tip.style.top = `${Math.max(PAD.t, res.Y(p[1]) - 30)}px`;
 }
 
 // ---------- orders ----------
@@ -588,7 +839,7 @@ function orderProblems(legs) {
 // the ticked legs as orders in a saved basket (Baskets tab), not placed now
 let busy = false;
 async function saveToBasket() {
-  const legs = st.legs.filter((l) => l.on);
+  const legs = openLegs();
   if (!legs.length) { toast("No legs to save", "err"); return; }
   const bad = orderProblems(legs);
   if (bad.length) { toast(`Not added: ${bad.join("; ")}`, "err"); return; }
@@ -598,7 +849,7 @@ async function saveToBasket() {
 }
 
 async function placeBasket() {
-  const legs = st.legs.filter((l) => l.on);
+  const legs = openLegs();
   if (!legs.length) { toast("No legs to place", "err"); return; }
   const bad = orderProblems(legs);
   if (bad.length) { toast(`Not placed: ${bad.join("; ")}`, "err"); return; }
@@ -618,11 +869,27 @@ async function placeBasket() {
   } catch (e) { showBasketError(e); } finally { busy = false; btn.disabled = false; }
 }
 
+// one leg as an order, in the product and order type chosen below the legs
+async function placeLeg(l) {
+  const bad = orderProblems([l]);
+  if (bad.length) { toast(`Not placed: ${bad[0]}`, "err"); return; }
+  if (busy) return;
+  busy = true;
+  try {
+    const o = basketOrders([l])[0];  // what is confirmed is what is sent
+    const ltp = ltpOf(l);
+    const how = o.order_type === "LIMIT" ? `LMT ${px(o.price)} (LTP ${ltp != null ? px(ltp) : "-"})` : "@ MKT";
+    if (!confirm(`Place ${l.side} ${l.lots} x ${l.symbol} ${how} ${o.product}?`)) return;
+    const r = await api("/api/orders", { method: "POST", body: o });
+    toast(`Placed ${l.side} ${l.symbol}: order ${(r.order_ids || [r.order_id]).join(", ")}`, "ok");
+  } catch (e) { toast(e.message, "err"); } finally { busy = false; }
+}
+
 // ---------- margin (Kite, for the ticked legs as orders) ----------
 let marginTimer = null, marginSeq = 0, marginSig = "";
 function refreshMargin() {
   const box = document.getElementById("st-margin");
-  const legs = st.legs.filter((l) => l.on);
+  const legs = openLegs();
   const orders = legs.length ? basketOrders(legs) : [];
   const sig = JSON.stringify(orders.map((o) => [o.token, o.side, o.qty, o.product, o.order_type, o.price]));
   if (sig === marginSig) return;
@@ -649,7 +916,8 @@ function fillSaved() {
     ...st.saved.map((s) => el("option", { value: s.id, selected: s.id === st.savedId }, `${s.name} · ${s.underlying}`)));
 }
 
-const specOf = (l) => ({ on: l.on, side: l.side, kind: l.kind, expiry: l.expiry, strike: l.strike, lots: l.lots, entry: l.entry });
+const specOf = (l) => ({ on: l.on, side: l.side, kind: l.kind, expiry: l.expiry, strike: l.strike, lots: l.lots, entry: l.entry,
+  exit: l.exit ?? null, iv: l.ivOver ?? null, lot_size: lotSize(), multiplier: mult() });
 
 async function saveStrategy() {
   if (!st.legs.length) { toast("No legs to save", "err"); return; }
@@ -686,7 +954,7 @@ async function deleteStrategy() {
 async function legFromSpec(x) {
   if (!x.token) return null;
   const leg = { id: nextId++, on: x.on !== false, side: x.side, kind: x.kind, expiry: x.expiry, strike: x.kind === "FUT" ? null : x.strike,
-    lots: x.lots, entry: x.entry, token: x.token, symbol: x.symbol, iv: null, tick: 0.05 };
+    lots: x.lots, entry: x.entry, token: x.token, symbol: x.symbol, iv: null, tick: 0.05, exit: x.exit ?? null, ivOver: x.iv ?? null };
   if (x.kind === "FUT") { try { leg.tick = (await api(`/api/instrument/${x.token}`)).tick_size || 0.05; } catch { /* 0.05 */ } }
   if (x.kind !== "FUT") {
     try {
@@ -802,8 +1070,54 @@ async function openCompare() {
       ...lines.map(([k, f]) => el("tr", {}, el("td", { class: "l muted" }, k), ...res.map(({ c, a }) => el("td", { class: "num" }, f(a, c))))));
     for (const { c } of res) if (!margins.has(c)) {
       margins.set(c, null);
-      marginFor(basketOrders(c.legs)).then((m) => { margins.set(c, m); if (document.body.contains(bg)) render(); });
+      const open = c.legs.filter(isOpen);
+      (open.length ? marginFor(basketOrders(open)) : Promise.resolve({ error: "none" }))
+        .then((m) => { margins.set(c, m); if (document.body.contains(bg)) render(); });
     }
   };
   render();
+}
+
+// ---------- portfolio: saved strategies with P&L at market prices ----------
+async function openPortfolio() {
+  await loadSavedList();
+  const table = el("table", { class: "grid" });
+  const note = el("span", { class: "muted", style: "font-size:12px" }, "Open legs at LTP, closed legs at exit");
+  const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) close(); } },
+    el("div", { class: "modal cmp" },
+      el("div", { class: "mh", style: "background:var(--panel-3)" }, el("span", { class: "sym" }, "Portfolio"), note),
+      el("div", { class: "mb" }, table),
+      el("div", { class: "mf" }, el("span", { class: "spacer" }), el("button", { class: "btn", onclick: () => close() }, "Close"))));
+  document.body.append(bg);
+  let timer = null;
+  const close = () => { clearInterval(timer); bg.remove(); };
+  const head = el("tr", {}, ...["Name", "Underlying", "Saved", "Legs", "Booked", "P&L now", ""].map((h, i) => el("th", { class: i < 3 ? "l" : "" }, h)));
+  const paint = (pnl) => {
+    if (!st.saved.length) { table.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: 7 }, "No saved strategies"))); return; }
+    let tb = 0, tp = 0;
+    const rows = st.saved.map((s) => {
+      const p = pnl?.[s.id];
+      const open = s.legs.filter((l) => l.on && l.exit == null).length, closed = s.legs.filter((l) => l.on && l.exit != null).length;
+      if (p) { tb += p.booked; tp += p.pnl; }
+      const val = (v, miss) => el("td", { class: `num ${v == null ? "" : v >= 0 ? "up" : "down"}`, title: miss ? `${miss} leg(s) without a price` : "" },
+        v == null ? "…" : `${signed(v, 0)}${miss ? " *" : ""}`);
+      return el("tr", {},
+        el("td", { class: "l" }, s.name),
+        el("td", { class: "l" }, s.underlying),
+        el("td", { class: "l" }, s.saved ? new Date(s.saved * 1000).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Kolkata" }) : "-"),
+        el("td", { class: "num" }, closed ? `${open} open · ${closed} closed` : `${open}`),
+        val(p?.booked), val(p?.pnl, p?.missing),
+        el("td", {}, el("button", { class: "btn", onclick: async () => { close(); await loadStrategy(s); } }, "Open")));
+    });
+    table.replaceChildren(head, ...rows, el("tr", {},
+      el("td", { class: "l", colspan: 4 }, el("b", {}, "Total")),
+      el("td", { class: `num ${tb >= 0 ? "up" : "down"}` }, signed(tb, 0)),
+      el("td", { class: `num ${tp >= 0 ? "up" : "down"}` }, el("b", {}, signed(tp, 0))), el("td")));
+  };
+  const refresh = async () => {
+    try { paint(await api("/api/strategies/pnl")); } catch (e) { note.textContent = e.message; }
+  };
+  paint(null);
+  await refresh();
+  timer = setInterval(() => { if (document.body.contains(bg)) refresh(); else clearInterval(timer); }, 5000);
 }

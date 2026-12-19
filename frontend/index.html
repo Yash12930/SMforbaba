@@ -127,6 +127,7 @@
                 <button class="btn small" id="st-save" title="Save the legs as a strategy">Save</button>
                 <button class="btn small" id="st-del" title="Delete the selected saved strategy">Delete</button>
                 <button class="btn small" id="st-compare" title="Payoffs and figures of saved strategies side by side">Compare</button>
+                <button class="btn small" id="st-portfolio" title="Saved strategies with their P&amp;L at market prices">Portfolio</button>
                 <div class="spacer"></div>
                 <button class="btn small" id="st-positions" title="Load open F&amp;O positions as legs, at their average price">From positions</button>
               </div>
@@ -137,6 +138,9 @@
                 <button class="btn small" id="st-add-ce">+ CE leg</button>
                 <button class="btn small" id="st-add-pe">+ PE leg</button>
                 <button class="btn small" id="st-add-fut">+ Future</button>
+                <button class="btn small" id="st-shift-dn" title="Every open option leg one strike lower">Strikes −</button>
+                <button class="btn small" id="st-shift-up" title="Every open option leg one strike higher">Strikes +</button>
+                <label class="st-chk" title="Each leg's Greeks (position)"><input type="checkbox" id="st-leggreeks"> Leg Greeks</label>
                 <div class="spacer"></div>
                 <button class="btn small" id="st-clear">Clear</button>
               </div>
@@ -161,12 +165,13 @@
           <div class="splitter" data-split="strategy" data-var="--st-left" data-min="380" data-min-after="320"></div>
           <div class="strat-right">
             <div class="sliders">
+              <div class="seg" id="st-views"><button data-v="payoff" class="on">Payoff</button><button data-v="table">Table</button><button data-v="premium" title="Combined premium of the open legs through the last session">Premium</button></div>
               <label>Target date <input type="range" id="st-days" min="0" max="0" value="0"> <span class="num" id="st-days-v">T+0</span></label>
               <label>IV shift <input type="range" id="st-ivshift" min="-50" max="50" value="0"> <span class="num" id="st-ivshift-v">+0%</span></label>
               <label>Range <input type="range" id="st-range" min="2" max="20" value="6"> <span class="num" id="st-range-v">±6%</span></label>
             </div>
             <div class="legend" id="st-legend"></div>
-            <div class="payoff-wrap"><canvas id="payoff"></canvas><div class="tooltip hidden" id="payoff-tip"></div></div>
+            <div class="payoff-wrap"><canvas id="payoff"></canvas><div class="st-ptable hidden" id="st-ptable"></div><div class="tooltip hidden" id="payoff-tip"></div></div>
           </div>
         </div>
       </section>
