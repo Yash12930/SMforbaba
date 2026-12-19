@@ -39,8 +39,55 @@ def expiry_close(expiry: date, exchange: str = "NFO") -> time:
     return EXPIRY_TIME
 
 
+# The market's clock. While the session is shut (nights, weekends, holidays) prices are frozen at the last close, so
+# time stands there too: otherwise frozen premiums would decay in the model and IVs worked out from them would creep up.
+_exchange_time: dict[str, float] = {}  # "NSE" | "MCX" -> exchange timestamp (epoch s) of the latest tick seen
+SILENT_SECONDS = 600                   # session hours but no tick from the exchange for this long: shut (a holiday)
+
+
+def _group(exchange: str) -> str:
+    return "MCX" if exchange == "MCX" else "NSE"
+
+
+def note_exchange_time(exchange: str, ts: float) -> None:
+    """The exchange's own timestamp of a tick (Kite sends one), so a holiday shows as silence."""
+    g = _group(exchange)
+    if ts > _exchange_time.get(g, 0.0):
+        _exchange_time[g] = ts
+
+
+def _session(group: str, d: date) -> tuple[datetime, datetime]:
+    if group == "MCX":
+        return datetime.combine(d, time(9, 0), tzinfo=IST), datetime.combine(d, expiry_close(d, "MCX"), tzinfo=IST)
+    return datetime.combine(d, time(9, 15), tzinfo=IST), datetime.combine(d, EXPIRY_TIME, tzinfo=IST)
+
+
+def market_now(exchange: str = "NFO") -> datetime:
+    """Now while the session is open; else when it last closed (the last weekday's close, or the exchange's last tick
+    if that was earlier: a holiday)."""
+    now = now_ist()
+    g = _group(exchange)
+    ex = _exchange_time.get(g)
+    if now.weekday() < 5:
+        o, c = _session(g, now.date())
+        if o <= now < c:
+            if ex is None or now.timestamp() - ex < SILENT_SECONDS:
+                return now
+            return datetime.fromtimestamp(ex, IST)  # session hours, but the exchange is silent
+    d = now.date()
+    while True:
+        if d.weekday() < 5:
+            c = _session(g, d)[1]
+            if c <= now:
+                break
+        d -= timedelta(days=1)
+    if ex is not None and ex < c.timestamp():
+        return datetime.fromtimestamp(ex, IST)
+    return c
+
+
 def years_to_expiry(expiry: date, now: datetime | None = None, exchange: str = "NFO") -> float:
-    now = now or now_ist()
+    now = now or market_now(exchange)
     exp = datetime.combine(expiry, expiry_close(expiry, exchange), tzinfo=IST)
     return max((exp - now).total_seconds(), 0.0) / YEAR_SECONDS
 

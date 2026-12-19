@@ -22,7 +22,7 @@ from . import baskets, config, strategies, watchlists
 from . import forward as fwdmod
 from .analytics import Analytics
 from .forward import current_rate, forward, parity_tokens
-from .greeks import expiry_close, greeks, implied_vol, years_to_expiry
+from .greeks import expiry_close, greeks, implied_vol, market_now, years_to_expiry
 from .hub import Client, TickHub
 from .models import order_slices, price_error
 from .paper import PaperBroker
@@ -348,6 +348,8 @@ def option_chain(underlying: str = config.UNDERLYING, expiry: Optional[str] = No
         "future": {"token": fut.token, "symbol": fut.symbol, "expiry": fut.expiry.isoformat() if fut.expiry else None,
                    "ltp": hub.ltp(fut.token), "tick_size": fut.tick_size or 0.05} if fut else None,
         "multiplier": any_leg.multiplier, "expiry_close": expiry_close(exp, any_leg.exchange).strftime("%H:%M"),
+        # the market's clock (ms): now while the session is open, else its last close; the builder values from here
+        "asof": int(market_now(any_leg.exchange).timestamp() * 1000),
         # forward = spot * e^(carry * years): what the Strategy Builder prices with (0 when spot is the future)
         "forward": round(fwd, 2), "forward_source": fwd_src,
         "carry": 0.0 if und_is_fut or t <= 0 else math.log(fwd / spot) / t,
@@ -910,6 +912,37 @@ def _strategy_out(s: dict) -> dict:
 @app.get("/api/strategies")
 def get_strategies():
     return [_strategy_out(s) for s in strategies.all_strategies()]
+
+
+@app.get("/api/strategies/pnl")
+def strategies_pnl():
+    """Each saved strategy's P&L now, at market prices: open legs at LTP, closed legs at their exit price.
+    {id: {pnl, booked, open, missing}}; missing counts open legs with no price (expired, unlisted, no quote)."""
+    _require_ready()
+    saved = [_strategy_out(s) for s in strategies.all_strategies()]
+    _ensure_quotes(list({l["token"] for s in saved for l in s["legs"] if l["token"] and l.get("exit") is None}))
+    out = {}
+    for s in saved:
+        booked = open_pnl = 0.0
+        n_open = missing = 0
+        for l in s["legs"]:
+            if not l["on"]:
+                continue
+            inst = data.instruments.get(l["token"]) if l["token"] else None
+            lot = inst.lot_size if inst else l.get("lot_size", 0)
+            units = l["lots"] * lot * (1 if l["side"] == "BUY" else -1)
+            m = inst.multiplier if inst else l.get("multiplier", 1)
+            if l.get("exit") is not None:
+                booked += (l["exit"] - l["entry"]) * units * m
+                continue
+            ltp = hub.ltp(l["token"]) if inst else None
+            if not ltp:
+                missing += 1
+                continue
+            n_open += 1
+            open_pnl += (ltp - l["entry"]) * units * m
+        out[s["id"]] = {"pnl": round(booked + open_pnl, 2), "booked": round(booked, 2), "open": n_open, "missing": missing}
+    return out
 
 
 @app.post("/api/strategies")

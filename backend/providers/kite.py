@@ -12,6 +12,7 @@ from kiteconnect import KiteConnect, KiteTicker
 from kiteconnect import exceptions as kex
 
 from .. import config
+from ..greeks import IST, note_exchange_time
 from ..hub import normalize_tick
 from ..instruments import BSE_INDICES, canonical_index_name, mcx_multiplier
 from ..models import Instrument
@@ -141,6 +142,11 @@ class KiteProvider(Provider):
                 ohlc = t.get("ohlc") or {}
                 depth = t.get("depth") or {}
                 buy, sell = depth.get("buy") or [], depth.get("sell") or []
+                ex = t.get("exchange_timestamp")
+                if ex is not None:
+                    inst = self.instruments.get(t["instrument_token"])
+                    if inst:  # Kite's datetimes are IST without a zone
+                        note_exchange_time(inst.exchange, (ex if ex.tzinfo else ex.replace(tzinfo=IST)).timestamp())
                 out.append(normalize_tick(
                     t["instrument_token"], t.get("last_price", 0.0), ohlc.get("close"),
                     open=ohlc.get("open"), high=ohlc.get("high"), low=ohlc.get("low"),

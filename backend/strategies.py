@@ -49,11 +49,35 @@ def clean_leg(leg: dict) -> dict:
     strike = leg.get("strike")
     if kind != "FUT" and not isinstance(strike, (int, float)):
         raise StrategyError("an option leg needs a strike")
-    lots = int(leg.get("lots") or 0)
-    if lots < 1:
-        raise StrategyError("lots must be at least 1")
-    return {"on": bool(leg.get("on", True)), "side": side, "kind": kind, "expiry": expiry,
-            "strike": float(strike) if kind != "FUT" else None, "lots": lots, "entry": float(leg.get("entry") or 0)}
+    lots = leg.get("lots")
+    if not isinstance(lots, (int, float)) or lots != int(lots) or lots < 1:
+        raise StrategyError("lots must be a whole number, 1 or more")
+    out = {"on": bool(leg.get("on", True)), "side": side, "kind": kind, "expiry": expiry,
+           "strike": float(strike) if kind != "FUT" else None, "lots": int(lots), "entry": _num(leg.get("entry"), "entry")}
+    # units per lot and rupees per point when saved, so a closed leg's booked P&L survives its contract expiring
+    for k in ("lot_size", "multiplier"):
+        if isinstance(leg.get(k), (int, float)) and leg[k] > 0:
+            out[k] = leg[k]
+    # closed at this price: its P&L is booked and it leaves the payoff
+    if leg.get("exit") is not None:
+        out["exit"] = _num(leg["exit"], "exit price")
+    # a what-if IV (fraction) the builder prices this leg at instead of the market's
+    if leg.get("iv") is not None:
+        iv = _num(leg["iv"], "IV")
+        if not 0 < iv <= 5:
+            raise StrategyError("IV must be between 0 and 500%")
+        out["iv"] = iv
+    return out
+
+
+def _num(v, what: str) -> float:
+    try:
+        x = float(v or 0)
+    except (TypeError, ValueError):
+        raise StrategyError(f"{what} must be a number")
+    if x != x or x in (float("inf"), float("-inf")) or x < 0:
+        raise StrategyError(f"{what} must be a number, 0 or more")
+    return x
 
 
 def clean(name: str, underlying: str, legs: list[dict]) -> dict:
