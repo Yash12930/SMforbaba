@@ -888,9 +888,21 @@ class StrategyIn(BaseModel):
 
 def _strategy_body(body: StrategyIn) -> dict:
     try:
-        return strategies.clean(body.name, body.underlying, body.legs)
+        s = strategies.clean(body.name, body.underlying, body.legs)
     except strategies.StrategyError as e:
         raise HTTPException(400, str(e))
+    # an open leg saved for the first time is marked at its LTP now; a leg that has a mark keeps it
+    if data.ready:
+        legs = _strategy_out(s)["legs"]
+        todo = [(leg, out["token"]) for leg, out in zip(s["legs"], legs)
+                if out["token"] and leg.get("mark") is None and leg.get("exit") is None]
+        if todo:
+            _ensure_quotes([t for _, t in todo])
+            for leg, t in todo:
+                ltp = hub.ltp(t)
+                if ltp:
+                    leg["mark"] = ltp
+    return s
 
 
 def _strategy_out(s: dict) -> dict:
@@ -917,14 +929,16 @@ def get_strategies():
 @app.get("/api/strategies/pnl")
 def strategies_pnl():
     """Each saved strategy's P&L now, at market prices: open legs at LTP, closed legs at their exit price.
-    {id: {pnl, booked, open, missing}}; missing counts open legs with no price (expired, unlisted, no quote)."""
+    pnl: from each leg's Entry price (as if traded there). moved: from each leg's LTP when first saved (legs saved
+    without one don't count; unmarked says how many). missing counts open legs with no price (expired, unlisted, no quote).
+    {id: {pnl, booked, moved, unmarked, open, missing}}"""
     _require_ready()
     saved = [_strategy_out(s) for s in strategies.all_strategies()]
     _ensure_quotes(list({l["token"] for s in saved for l in s["legs"] if l["token"] and l.get("exit") is None}))
     out = {}
     for s in saved:
-        booked = open_pnl = 0.0
-        n_open = missing = 0
+        booked = open_pnl = moved = 0.0
+        n_open = missing = unmarked = 0
         for l in s["legs"]:
             if not l["on"]:
                 continue
@@ -932,8 +946,11 @@ def strategies_pnl():
             lot = inst.lot_size if inst else l.get("lot_size", 0)
             units = l["lots"] * lot * (1 if l["side"] == "BUY" else -1)
             m = inst.multiplier if inst else l.get("multiplier", 1)
+            mark = l.get("mark")
             if l.get("exit") is not None:
                 booked += (l["exit"] - l["entry"]) * units * m
+                if mark is not None:
+                    moved += (l["exit"] - mark) * units * m
                 continue
             ltp = hub.ltp(l["token"]) if inst else None
             if not ltp:
@@ -941,7 +958,12 @@ def strategies_pnl():
                 continue
             n_open += 1
             open_pnl += (ltp - l["entry"]) * units * m
-        out[s["id"]] = {"pnl": round(booked + open_pnl, 2), "booked": round(booked, 2), "open": n_open, "missing": missing}
+            if mark is None:
+                unmarked += 1
+            else:
+                moved += (ltp - mark) * units * m
+        out[s["id"]] = {"pnl": round(booked + open_pnl, 2), "booked": round(booked, 2), "moved": round(moved, 2),
+                        "unmarked": unmarked, "open": n_open, "missing": missing}
     return out
 
 

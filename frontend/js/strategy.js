@@ -227,9 +227,12 @@ function analyse(all = st.legs.filter((l) => l.on), { days = st.days, ivShift = 
   }
   // P&L now at market prices (LTP; the model only where there is no quote), plus what closed legs booked
   const nowPnl = booked + legs.reduce((t, l) => t + unitsOf(l) * ((ltpOf(l) ?? legValue(l, S0, nowMs, 0, r)) - l.entry), 0);
+  // the move since the strategy was saved: from each leg's LTP then (only legs saved with one)
+  const marked = all.filter((l) => l.mark != null);
+  const moved = marked.length ? marked.reduce((t, l) => t + unitsOf(l) * ((isOpen(l) ? ltpOf(l) ?? legValue(l, S0, nowMs, 0, r) : l.exit) - l.mark), 0) : null;
   // one standard deviation of the move to the first expiry, as a log-return (ATM IV)
   const sd = sigma * Math.sqrt(T);
-  return { S0, xs, yExp, yT, maxP, maxL, bes, pop, premium, g, firstExp, targetMs, nowPnl, booked, sd, legs, r, expMs, ivShift };
+  return { S0, xs, yExp, yT, maxP, maxL, bes, pop, premium, g, firstExp, targetMs, nowPnl, booked, moved, sd, legs, r, expMs, ivShift };
 }
 
 // ---------- UI ----------
@@ -538,7 +541,8 @@ function renderSummary(a) {
     sumCard("Max loss", a.maxL === -Infinity ? "Unlimited" : money(a.maxL), "down"),
     sumCard("Breakeven(s)", be),
     sumCard("Prob. of profit", `${(a.pop * 100).toFixed(1)}%`),
-    el("div", { title: "Open legs at LTP, closed legs at their exit price" }, sumCard("P&L now", signed(a.nowPnl, 0), a.nowPnl >= 0 ? "up" : "down")),
+    el("div", { title: "From each leg's Entry price, as if traded there: open legs at LTP, closed legs at exit" }, sumCard("P&L at entry", signed(a.nowPnl, 0), a.nowPnl >= 0 ? "up" : "down")),
+    ...(a.moved != null ? [el("div", { title: "From each leg's LTP when first saved: open legs at LTP, closed legs at exit" }, sumCard("Since saved", signed(a.moved, 0), a.moved >= 0 ? "up" : "down"))] : []),
     ...(a.booked ? [sumCard("Booked (closed legs)", signed(a.booked, 0), a.booked >= 0 ? "up" : "down")] : []),
   );
   gbox.replaceChildren(
@@ -917,7 +921,8 @@ function fillSaved() {
 }
 
 const specOf = (l) => ({ on: l.on, side: l.side, kind: l.kind, expiry: l.expiry, strike: l.strike, lots: l.lots, entry: l.entry,
-  exit: l.exit ?? null, iv: l.ivOver ?? null, lot_size: lotSize(), multiplier: mult() });
+  exit: l.exit ?? null, iv: l.ivOver ?? null, lot_size: lotSize(), multiplier: mult(),
+  mark: l.mark ?? (isOpen(l) ? ltpOf(l) ?? null : null) });  // first saved: at the LTP shown
 
 async function saveStrategy() {
   if (!st.legs.length) { toast("No legs to save", "err"); return; }
@@ -929,8 +934,10 @@ async function saveStrategy() {
     const s = cur && body.name === cur.name
       ? await api(`/api/strategies/${cur.id}`, { method: "PUT", body })
       : await api("/api/strategies", { method: "POST", body });
+    s.legs.forEach((x, j) => { if (st.legs[j]) st.legs[j].mark = x.mark ?? null; });  // marked at LTP by the server
     const i = st.saved.findIndex((x) => x.id === s.id);
     if (i >= 0) st.saved[i] = s; else st.saved.push(s);
+    draw();
     st.savedId = s.id;
     fillSaved();
     toast(`Saved "${s.name}"`, "ok");
@@ -954,7 +961,8 @@ async function deleteStrategy() {
 async function legFromSpec(x) {
   if (!x.token) return null;
   const leg = { id: nextId++, on: x.on !== false, side: x.side, kind: x.kind, expiry: x.expiry, strike: x.kind === "FUT" ? null : x.strike,
-    lots: x.lots, entry: x.entry, token: x.token, symbol: x.symbol, iv: null, tick: 0.05, exit: x.exit ?? null, ivOver: x.iv ?? null };
+    lots: x.lots, entry: x.entry, token: x.token, symbol: x.symbol, iv: null, tick: 0.05, exit: x.exit ?? null, ivOver: x.iv ?? null,
+    mark: x.mark ?? null };
   if (x.kind === "FUT") { try { leg.tick = (await api(`/api/instrument/${x.token}`)).tick_size || 0.05; } catch { /* 0.05 */ } }
   if (x.kind !== "FUT") {
     try {
@@ -1083,6 +1091,8 @@ async function openPortfolio() {
   await loadSavedList();
   const table = el("table", { class: "grid" });
   const note = el("span", { class: "muted", style: "font-size:12px" }, "Open legs at LTP, closed legs at exit");
+  const tipEntry = "From each leg's Entry price, as if traded there";
+  const tipMoved = "From each leg's LTP when first saved";
   const bg = el("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) close(); } },
     el("div", { class: "modal cmp" },
       el("div", { class: "mh", style: "background:var(--panel-3)" }, el("span", { class: "sym" }, "Portfolio"), note),
@@ -1091,28 +1101,34 @@ async function openPortfolio() {
   document.body.append(bg);
   let timer = null;
   const close = () => { clearInterval(timer); bg.remove(); };
-  const head = el("tr", {}, ...["Name", "Underlying", "Saved", "Legs", "Booked", "P&L now", ""].map((h, i) => el("th", { class: i < 3 ? "l" : "" }, h)));
+  const head = el("tr", {}, ...[["Name"], ["Underlying"], ["Saved"], ["Legs"], ["Booked", "Closed legs, from Entry to exit"], ["P&L at entry", tipEntry], ["Since saved", tipMoved], [""]]
+    .map(([h, t], i) => el("th", { class: i < 3 ? "l" : "", title: t || "" }, h)));
   const paint = (pnl) => {
-    if (!st.saved.length) { table.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: 7 }, "No saved strategies"))); return; }
-    let tb = 0, tp = 0;
+    if (!st.saved.length) { table.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: 8 }, "No saved strategies"))); return; }
+    let tb = 0, tp = 0, tm = 0;
     const rows = st.saved.map((s) => {
       const p = pnl?.[s.id];
       const open = s.legs.filter((l) => l.on && l.exit == null).length, closed = s.legs.filter((l) => l.on && l.exit != null).length;
-      if (p) { tb += p.booked; tp += p.pnl; }
-      const val = (v, miss) => el("td", { class: `num ${v == null ? "" : v >= 0 ? "up" : "down"}`, title: miss ? `${miss} leg(s) without a price` : "" },
-        v == null ? "…" : `${signed(v, 0)}${miss ? " *" : ""}`);
+      if (p) { tb += p.booked; tp += p.pnl; tm += p.moved; }
+      const marked = s.legs.some((l) => l.on && l.mark != null);
+      const val = (v, miss, more = "") => el("td", { class: `num ${v == null ? "" : v >= 0 ? "up" : "down"}`,
+        title: [miss ? `${miss} leg(s) without a price` : "", more].filter(Boolean).join("; ") },
+        v == null ? "…" : `${signed(v, 0)}${miss || more ? " *" : ""}`);
       return el("tr", {},
         el("td", { class: "l" }, s.name),
         el("td", { class: "l" }, s.underlying),
         el("td", { class: "l" }, s.saved ? new Date(s.saved * 1000).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Kolkata" }) : "-"),
         el("td", { class: "num" }, closed ? `${open} open · ${closed} closed` : `${open}`),
         val(p?.booked), val(p?.pnl, p?.missing),
+        !p ? val(null) : !marked ? el("td", { class: "num muted", title: "Saved before saved prices were kept: save it again to start" }, "-")
+          : val(p.moved, p.missing, p.unmarked ? `${p.unmarked} leg(s) saved without a price, left out` : ""),
         el("td", {}, el("button", { class: "btn", onclick: async () => { close(); await loadStrategy(s); } }, "Open")));
     });
     table.replaceChildren(head, ...rows, el("tr", {},
       el("td", { class: "l", colspan: 4 }, el("b", {}, "Total")),
       el("td", { class: `num ${tb >= 0 ? "up" : "down"}` }, signed(tb, 0)),
-      el("td", { class: `num ${tp >= 0 ? "up" : "down"}` }, el("b", {}, signed(tp, 0))), el("td")));
+      el("td", { class: `num ${tp >= 0 ? "up" : "down"}` }, el("b", {}, signed(tp, 0))),
+      el("td", { class: `num ${tm >= 0 ? "up" : "down"}` }, el("b", {}, signed(tm, 0))), el("td")));
   };
   const refresh = async () => {
     try { paint(await api("/api/strategies/pnl")); } catch (e) { note.textContent = e.message; }
