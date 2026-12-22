@@ -3,9 +3,11 @@ import { api, Feed, on } from "./api.js";
 import { px, pct, cls, instLabel, toast, el } from "./fmt.js";
 import { openTicket } from "./orders.js";
 import { css, onTheme, alpha } from "./theme.js";
+import { openChain } from "./chain.js";
+import { showPanel } from "./layout.js";
 
 const IST = 19800; // seconds; lightweight-charts renders UTC, so shift times to show IST
-const STEP = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1D": 86400 };
+const STEP = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1D": 86400, "1W": 604800 };
 const SESSION_OPEN = 9 * 3600 + 15 * 60;
 let UP = "#1fb94a", DOWN = "#eb6263";
 const volColor = (b) => alpha(b.close >= b.open ? UP : DOWN, 0.35);
@@ -34,6 +36,7 @@ let interval = "5m";
 let lastBar = null;
 let lastCumVol = null;
 let defaultInst = null;
+let optionNames = new Set();  // underlyings with listed options
 let loadSeq = 0;
 let loadTimer = null;
 // candles already loaded, per instrument and interval: drawn at once when you come back within the same candle
@@ -80,6 +83,13 @@ export function initChart(niftyInst, sensexInst = null) {
   document.getElementById("chart-buy").addEventListener("click", () => current && openTicket(current, "BUY"));
   document.getElementById("chart-sell").addEventListener("click", () => current && openTicket(current, "SELL"));
 
+  document.getElementById("chart-chain").addEventListener("click", () => {
+    if (!current) return;
+    openChain(current.name, ["CE", "PE"].includes(current.kind) ? current.expiry : null);
+    showPanel("chain");
+  });
+  api("/api/underlyings").then((names) => { optionNames = new Set(names); paintChainButton(); }).catch(() => { /* no button */ });
+
   Feed.onTicks(onTicks);
   on("chart", (inst) => showInstrument(inst));
   showInstrument(niftyInst);
@@ -115,12 +125,18 @@ function initSearch() {
   input.addEventListener("blur", () => setTimeout(close, 150));
 }
 
+// only for something with an option chain: an F&O stock or index, or one of its futures / options
+function paintChainButton() {
+  document.getElementById("chart-chain").classList.toggle("hidden", !(current && optionNames.has(current.name)));
+}
+
 export function showInstrument(inst) {
   if (!inst) return;
   current = inst;
   document.getElementById("chart-title").textContent = instLabel(inst);
   document.getElementById("chart-buy").classList.toggle("hidden", !inst.tradable);
   document.getElementById("chart-sell").classList.toggle("hidden", !inst.tradable);
+  paintChainButton();
   Feed.subscribe([inst.token]);
   load();
 }
@@ -130,7 +146,7 @@ function load() {
   const key = `${current.token}:${interval}`, token = current.token, iv = interval;
   const seq = ++loadSeq;
   const c = cache.get(key);
-  // still inside the candle that was the latest when it loaded (a day for 1D)
+  // still inside the candle that was the latest when it loaded (a day for 1D, a week for 1W)
   const nowShifted = Math.floor(Date.now() / 1000) + IST;
   const hit = c && bucketFor(nowShifted) === bucketFor(Math.floor(c.at / 1000) + IST) ? c.rows : null;
   if (hit) draw(hit, true);
@@ -186,10 +202,17 @@ function draw(rows, resetView) {
   if (t) onTicks([t]);
 }
 
+// the day number (since 1970, a Thursday) of the week's Monday
+function mondayOf(tsShifted) {
+  const day = Math.floor(tsShifted / 86400);
+  return day - ((day + 3) % 7);
+}
+
 function bucketFor(tsShifted) {
   const step = STEP[interval];
   const dayStart = Math.floor(tsShifted / 86400) * 86400;
   if (interval === "1D") return dayStart + SESSION_OPEN;
+  if (interval === "1W") return mondayOf(tsShifted) * 86400 + SESSION_OPEN;
   const tod = tsShifted - dayStart;
   return dayStart + SESSION_OPEN + Math.floor((tod - SESSION_OPEN) / step) * step;
 }
@@ -206,7 +229,7 @@ function onTicks(batch) {
   if (interval === "1D") {
     // daily bars from the API sit at the session open; keep their stamp for today's bar
     if (Math.floor(lastBar.time / 86400) === Math.floor(now / 86400)) time = lastBar.time;
-  }
+  } else if (interval === "1W" && mondayOf(lastBar.time) === mondayOf(now)) time = lastBar.time;
   if (time < lastBar.time) return;
   const dv = lastCumVol != null && t.volume != null ? Math.max(t.volume - lastCumVol, 0) : 0;
   if (t.volume != null) lastCumVol = t.volume;

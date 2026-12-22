@@ -33,7 +33,8 @@ export async function initChain() {
   try {
     const names = await api("/api/underlyings");
     uSel.replaceChildren(...names.map((n) => el("option", { value: n }, n)));
-    state.underlying = names[0];
+    state.underlying = state.underlying || names[0];
+    uSel.value = state.underlying;
   } catch (e) { toast(`Option chain: ${e.message}`, "err"); return; }
   uSel.addEventListener("change", () => { state.underlying = uSel.value; state.expiry = null; state.sig = ""; load(true); });
   eSel.addEventListener("change", () => { state.expiry = eSel.value; state.sig = ""; load(true); });
@@ -49,6 +50,16 @@ export async function initChain() {
   }));
   await load(true);
   state.timer = setInterval(() => { if (state.active) load(false); }, 1500);
+}
+
+// show this underlying's chain, at an expiry or (null) the nearest; one already open keeps its expiry
+export function openChain(name, expiry = null) {
+  if (name === state.underlying && (!expiry || expiry === state.expiry)) return;
+  state.underlying = name;
+  state.expiry = expiry;
+  state.sig = "";
+  document.getElementById("oc-underlying").value = name;
+  load(true);
 }
 
 export function setChainActive(on) {

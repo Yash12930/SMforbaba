@@ -2,7 +2,7 @@
 
 A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, stocks, F&O and commodities), built on Zerodha Kite Connect, with a Python (FastAPI) backend.
 
-- **Live NIFTY chart**: candlesticks with volume (1m / 5m / 15m / 1h / 1D) that update from the live feed
+- **Live NIFTY chart**: candlesticks with volume (1m / 5m / 15m / 1h / 1D / 1W) that update from the live feed. **Option chain** (shown when the instrument has listed options) opens its chain in the Option Chain tab
 - **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (priced off the market forward, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain, ATM IV and the forward. ±10 to ±30 strikes, or all. **Columns** picks which columns show (OI, volume, IV, each Greek, change, change %)
 - **Multiple watchlists**: create, rename, delete and search, stored by instrument rather than broker token, so they survive a provider switch
 - **F&O watchlist**: every F&O underlying with spot, near-month future and lot size

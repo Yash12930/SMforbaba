@@ -22,7 +22,7 @@ from . import baskets, config, strategies, watchlists
 from . import forward as fwdmod
 from .analytics import Analytics
 from .forward import current_rate, forward, parity_tokens
-from .greeks import expiry_close, greeks, implied_vol, market_now, years_to_expiry
+from .greeks import IST, expiry_close, greeks, implied_vol, market_now, years_to_expiry
 from .hub import Client, TickHub
 from .models import order_slices, price_error
 from .paper import PaperBroker
@@ -233,7 +233,24 @@ def quotes(tokens: str):
     return {t: hub.latest.get(t) for t in toks}
 
 
-CANDLE_LOOKBACK = {"1m": 4, "5m": 20, "15m": 50, "1h": 150, "1D": 900}
+CANDLE_LOOKBACK = {"1m": 4, "5m": 20, "15m": 50, "1h": 150, "1D": 900, "1W": 1990}  # days; Kite gives at most 2000 of daily
+
+
+def _weekly(rows: list[dict]) -> list[dict]:
+    """Daily candles joined into Monday-to-Sunday weeks (IST), each stamped on its Monday."""
+    out: list[dict] = []
+    for r in rows:
+        monday = r["time"] - datetime.fromtimestamp(r["time"], IST).weekday() * 86400
+        if out and out[-1]["time"] // 86400 == monday // 86400:
+            w = out[-1]
+            w["high"], w["low"] = max(w["high"], r["high"]), min(w["low"], r["low"])
+            w["close"] = r["close"]
+            w["volume"] = (w.get("volume") or 0) + (r.get("volume") or 0)
+            if "oi" in r:
+                w["oi"] = r["oi"]
+        else:
+            out.append({**r, "time": monday})
+    return out
 
 
 @app.get("/api/candles")
@@ -244,7 +261,12 @@ def candles(token: int, interval: str = "5m"):
     inst = _inst(token)
     end = datetime.now().astimezone()
     try:
-        rows = data.candles(inst, interval, end - timedelta(days=CANDLE_LOOKBACK[interval]), end)
+        start = end - timedelta(days=CANDLE_LOOKBACK[interval])
+        if interval == "1W":
+            start -= timedelta(days=start.weekday())  # a whole first week
+            rows = _weekly(data.candles(inst, "1D", start.replace(hour=0, minute=0, second=0, microsecond=0), end))
+        else:
+            rows = data.candles(inst, interval, start, end)
     except Exception as e:
         log.warning("candles failed: %s", e)
         raise HTTPException(502, f"candles unavailable from {data.name}: {e}")
