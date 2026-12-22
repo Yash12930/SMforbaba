@@ -362,8 +362,9 @@ class Scanner:
         if name == "fno":
             return store.fno_stocks()
         if name == "nse":
-            # Kite's NSE list also carries bonds, G-secs, SME and BE-series lines; their symbols have a "-" suffix
-            return [i for i in store.equities("NSE") if "-" not in i.symbol]
+            # Kite's NSE list also carries bonds, G-secs, SME and BE-series lines: "XYZ-BE", "XYZ-SM", "XYZ-N1".
+            # A series is always two characters; BAJAJ-AUTO, NAM-INDIA and KLBRENG-B are plain stocks
+            return [i for i in store.equities("NSE") if len(i.symbol.rpartition("-")[2]) != 2 or "-" not in i.symbol]
         if name == "mcx":
             return store.mcx_near_futures()
         if name == "watchlists":
@@ -591,7 +592,7 @@ class Scanner:
             meta["days"] = days
         else:
             meta["minutes"] = minutes
-        rows, priced = [], 0
+        hits, priced = [], 0
         for inst in known:
             ref = then.get(inst.token)
             if not ref or not ref[0] or ref[0] <= 0:
@@ -603,11 +604,12 @@ class Scanner:
             if (direction == "up" and chg_pct < pct) or (direction == "down" and chg_pct > -pct) \
                     or (direction == "both" and abs(chg_pct) < pct):
                 continue
-            rows.append({
-                "instrument": inst.to_dict(), "ltp": round(p1, 2), "ref_price": round(p0, 2), "ref_date": day,
-                "change": round(p1 - p0, 2), "change_pct": round(chg_pct, 2),
-                "day_change": round(p1 - close, 2) if close else None,
-                "day_change_pct": round((p1 - close) / close * 100, 2) if close else None,
-            })
-        rows.sort(key=lambda r: r["change_pct"] if direction == "down" else -r["change_pct"] if direction == "up" else -abs(r["change_pct"]))
-        return {**meta, "rows": rows[:limit], "matches": len(rows), "priced": priced}
+            hits.append((chg_pct, inst, p0, day, p1, close))
+        hits.sort(key=lambda h: h[0] if direction == "down" else -h[0] if direction == "up" else -abs(h[0]))
+        rows = [{
+            "instrument": inst.to_dict(), "ltp": round(p1, 2), "ref_price": round(p0, 2), "ref_date": day,
+            "change": round(p1 - p0, 2), "change_pct": round(chg_pct, 2),
+            "day_change": round(p1 - close, 2) if close else None,
+            "day_change_pct": round((p1 - close) / close * 100, 2) if close else None,
+        } for chg_pct, inst, p0, day, p1, close in hits[:limit]]   # only the rows shown: all of NSE can match
+        return {**meta, "rows": rows, "matches": len(hits), "priced": priced}
