@@ -91,4 +91,7 @@ ALGO_INTERVAL = float(_env("ALGO_INTERVAL", "1"))
 SCAN_INTERVAL = float(_env("SCAN_INTERVAL", "10"))
 SCAN_MAX_MINUTES = int(_env("SCAN_MAX_MINUTES", "60"))
 
+# Seconds a notification stays on the page (algo alerts and desktop ones too). 0: until it is clicked
+NOTIFY_SECONDS = min(max(0.0, float(_env("NOTIFY_SECONDS") or 7)), 86400.0)
+
 UNDERLYING = "NIFTY"

@@ -154,6 +154,7 @@ def status(request: Request):
         "desk": d.name,
         "desks": {n: (config.PAPER_PORT if n == "paper" else config.PORT) for n in desks},
         "underlying": config.UNDERLYING,
+        "notify_seconds": config.NOTIFY_SECONDS,
     }
 
 

@@ -48,10 +48,23 @@ export function el(tag, attrs = {}, ...children) {
   return n;
 }
 
+// NOTIFY_SECONDS in .env: how long a notification stays; 0 = until it is clicked
+let notifyMs = 7000;
+export const notifyFor = () => notifyMs;
+export function setNotifySeconds(s) { if (Number.isFinite(s) && s >= 0) notifyMs = s * 1000; }
+
 export function toast(msg, kind = "") {
-  const t = el("div", { class: `toast ${kind}` }, msg);
+  const t = el("div", { class: `toast ${kind}`, title: "Click to dismiss", onclick: () => t.remove() }, msg);
   document.getElementById("toasts").append(t);
-  setTimeout(() => t.remove(), kind === "err" ? 7000 : 3500);
+  if (!notifyMs) return;
+  // the time counts from when the page is in view, so nothing goes unseen while another tab is open
+  const start = () => {
+    if (document.hidden) return;
+    document.removeEventListener("visibilitychange", start);
+    setTimeout(() => t.remove(), notifyMs);
+  };
+  document.addEventListener("visibilitychange", start);
+  start();
 }
 
 export function flash(node, dir) {

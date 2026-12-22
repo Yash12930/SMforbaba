@@ -58,6 +58,7 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
 | `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices over REST, behind its live stream |
 | `SCAN_MAX_MINUTES` | minutes (default `60`) | How far back Movers keeps every sample; older ones, up to a day, are kept one a minute |
+| `NOTIFY_SECONDS` | seconds (default `7`) | How long a notification stays, counted from when the page is in view. `0`: until clicked |
 | `PAPER_PORT` | port (default `8001`, `0` = off) | When `BROKER` isn't `paper`, a paper desk on this port (see below) |
 | `DATA_DIR` | folder (default `data`) | Where the Kite login, watchlists, paper orders and algos are saved |
 
@@ -93,6 +94,18 @@ With `BROKER=kite`, the same server also serves a paper desk at http://127.0.0.1
 
 Kite's historical candles need the Historical Data add-on on your Kite Connect subscription. Without it, the chart shows an error and everything else keeps working.
 
+### Several Zerodha accounts
+
+One running copy of the app is one account. For each further account, make a second copy of the project folder with its own `.env`; logins, orders, algos and watchlists then stay apart.
+
+1. At https://developers.kite.trade create an app for the account, with that account's Zerodha client ID and the redirect URL `http://127.0.0.1:8010/api/auth/kite/callback`. A personal app only accepts the client ID it was created with.
+2. `git clone` the project into a new folder. Don't copy `data` or `.env` from the first.
+3. Run `.\run.ps1` there once: it creates `.venv` and `.env`. Stop it with Ctrl+C.
+4. In that `.env` set the account's `KITE_API_KEY` and `KITE_API_SECRET`, `PORT=8010` and `PAPER_PORT=8011` (every copy needs its own two ports).
+5. Run `.\run.ps1` in each folder, each in its own terminal, and log in to each account in its own browser profile: Kite's website remembers one login per profile.
+
+Kite accepts orders only from the static IP registered for the account.
+
 ## Algos
 
 The **Algos** tab is where you automate entries and exits. An algo is a set of legs plus entry and exit rules. The server runs it every second from the live Kite feed. It keeps running when the browser tab is closed, and an active algo resumes after a server restart.
@@ -103,7 +116,7 @@ The **Algos** tab is where you automate entries and exits. An algo is a set of l
      Each leg has its own product: a new leg the algo's, a held leg the product of the position it adopts (held in several: the algo's product, else the largest; the log says which). Its entry order, exit and a rule's order on it go in that product. Product and type can't change while the algo runs or holds legs. Leg orders go out buys first; if a BUY can't be placed, the SELL legs are not sent and the algo stops. The same contract can't be a leg twice (one held leg and one new leg is allowed).
 
      The Status column shows the plan for each leg before you start, and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
-   - **Watch only (no orders)**: an alert. Its rules only alert (a message that stays on screen, a chime, and a desktop notification if the tab is in the background); nothing is ever sent to the broker. A rule set to *alert, and close every leg* marks the legs closed at their last price. A rule set to *alert: these orders* or *alert: a basket* names the orders it would send, and can fire up to N times. Legs are optional: any instruments, including ones you don't hold, with P&L counted from the prices at Start. A watch-only algo has no entry rules. Switch the same algo to **Enter new trades** and those rules send for real.
+   - **Watch only (no orders)**: an alert. Its rules only alert (a message, a chime, and a desktop notification if the tab is in the background); nothing is ever sent to the broker. A rule set to *alert, and close every leg* marks the legs closed at their last price. A rule set to *alert: these orders* or *alert: a basket* names the orders it would send, and can fire up to N times. Legs are optional: any instruments, including ones you don't hold, with P&L counted from the prices at Start. A watch-only algo has no entry rules. Switch the same algo to **Enter new trades** and those rules send for real.
 
    In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then options closest to the money for the expiry picked in the dropdown (nearest by default). Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`). An expiry can also be typed, here and in the sidebar search: `JAN`, `5 JAN`, `05JAN`.
 2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. Boxes are kept as typed, never rounded: lots that aren't a whole number (1.9), a Qty that isn't a whole number of lots, or a LIMIT / SL price or trigger that is empty, 0 or off the instrument's tick turn red and block Save and Start, naming the leg (rule orders and basket items too).
@@ -160,7 +173,7 @@ You don't have to type instrument names. Under the formula box:
 Instruments can be written as `"NIFTY"`, `"SENSEX"`, `"RELIANCE"` (NSE), `"BSE:RELIANCE"`, `"NIFTY FUT"`, `"SENSEX 85000 CE"` (nearest expiry) or an exact Kite symbol such as `"NFO:NIFTY26DEC26000CE"` or `"BFO:SENSEX..."`.
 
 **Sounds.** Every algo event makes a sound, on whichever tab of the page is open:
-- **Rule met:** a rising chime, played twice. The message stays until you click it, and a desktop notification appears if the tab is in the background.
+- **Rule met:** a rising chime, played twice. A message appears, and a desktop notification if the tab is in the background. Both disappear after `NOTIFY_SECONDS`; the algo's log keeps every event.
 - **Order sent:** two short beeps.
 - **Order filled:** one high ping.
 - **Order failed or refused:** a low buzz, with an error message.

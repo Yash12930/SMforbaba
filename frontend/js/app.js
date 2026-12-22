@@ -1,6 +1,6 @@
 // Bootstrap: status/login banner, header tickers, tabs, and module init once the feed is ready.
 import { api, Feed } from "./api.js";
-import { px, pct, cls, el, icon } from "./fmt.js";
+import { px, pct, cls, el, icon, setNotifySeconds } from "./fmt.js";
 import { getTheme, setTheme, onTheme } from "./theme.js";
 import { initChart } from "./chart.js";
 import { initWatchlists } from "./watchlist.js";
@@ -46,6 +46,7 @@ function setBadge(id, text, kind) {
 
 function renderStatus(s) {
   status = s;
+  setNotifySeconds(s.notify_seconds);
   const d = s.data;
   const down = d.feed_down_since && new Date(d.feed_down_since * 1000).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
   setBadge("hdr-feed", `${d.name.toUpperCase()} · ${down ? `PRICES STOPPED ${down}` : d.ready ? (Feed.connected ? "LIVE" : "RECONNECTING") : d.message}`,

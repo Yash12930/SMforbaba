@@ -1,6 +1,6 @@
 // Algos: legs plus entry / exit rules (custom formulas, joined by AND or OR); the server monitors and acts on them.
 import { api, Feed } from "./api.js";
-import { px, int, cls, signed, el, toast, instLabel, expiryLabel, pick, isWhole, isLotQty, pxProblem, orderPxProblem } from "./fmt.js";
+import { px, int, cls, signed, el, toast, notifyFor, instLabel, expiryLabel, pick, isWhole, isLotQty, pxProblem, orderPxProblem } from "./fmt.js";
 import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort, basketDirty, saveBasketEdits } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
@@ -62,19 +62,19 @@ export async function initAlgos() {
 }
 
 // What an algo did, as the server tagged it: a sound for each kind, and a message.
-//   condition: a rule / entry condition was met -> chime, message that stays until clicked, desktop notification
+//   condition: a rule / entry condition was met -> chime, message, desktop notification
 //   order / fill: an order was sent / filled   -> beep or ping, short message
 //   error: an order failed or was refused       -> buzz, error message, desktop notification
 function notify(ev) {
   const kind = ev.notify, msg = ev.entry.msg;
   if (!kind) return;
   play(kind);
-  if (kind === "condition") {
-    const t = el("div", { class: "toast alert", title: "Click to dismiss", onclick: () => t.remove() }, el("b", {}, ev.name), el("div", {}, msg));
-    document.getElementById("toasts").append(t);
-  } else toast(`${ev.name}: ${msg}`, kind === "error" ? "err" : "ok");
-  if ((kind === "condition" || kind === "error") && document.hidden && "Notification" in window && Notification.permission === "granted")
-    new Notification(ev.name, { body: msg });
+  if (kind === "condition") toast([el("b", {}, ev.name), el("div", {}, msg)], "alert");
+  else toast(`${ev.name}: ${msg}`, kind === "error" ? "err" : "ok");
+  if ((kind === "condition" || kind === "error") && document.hidden && "Notification" in window && Notification.permission === "granted") {
+    const ms = notifyFor(), n = new Notification(ev.name, { body: msg, requireInteraction: !ms });
+    if (ms) setTimeout(() => n.close(), ms);
+  }
 }
 
 const current = () => A.list.find((a) => a.id === A.sel);
