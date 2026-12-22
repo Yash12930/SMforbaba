@@ -47,8 +47,9 @@ function setBadge(id, text, kind) {
 function renderStatus(s) {
   status = s;
   const d = s.data;
-  setBadge("hdr-feed", `${d.name.toUpperCase()} · ${d.ready ? (Feed.connected ? "LIVE" : "RECONNECTING") : d.message}`,
-    d.ready && Feed.connected ? "live" : d.ready ? "warn" : "bad");
+  const down = d.feed_down_since && new Date(d.feed_down_since * 1000).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
+  setBadge("hdr-feed", `${d.name.toUpperCase()} · ${down ? `PRICES STOPPED ${down}` : d.ready ? (Feed.connected ? "LIVE" : "RECONNECTING") : d.message}`,
+    down ? "bad" : d.ready && Feed.connected ? "live" : d.ready ? "warn" : "bad");
 
   document.title = s.desk === "paper" ? "PAPER · Gamma Desk" : "Gamma Desk";
   const mode = document.getElementById("hdr-mode");
@@ -68,9 +69,10 @@ function renderStatus(s) {
   // banner: anything that needs the user's attention (login, misconfig)
   const banner = document.getElementById("banner");
   const needs = Object.values(s.providers).filter((p) => !p.ready);
-  if (!needs.length) { banner.classList.add("hidden"); return; }
+  if (!needs.length && !down) { banner.classList.add("hidden"); return; }
   banner.classList.remove("hidden");
-  banner.replaceChildren(...needs.flatMap((p) => {
+  const stopped = down ? [el("span", {}, `Live prices stopped at ${down}; ${d.feed_gave_up ? "restart the server to reconnect" : "reconnecting"}. Prices on this page are from then, and algo rules see them too.`)] : [];
+  banner.replaceChildren(...stopped, ...needs.flatMap((p) => {
     const parts = [el("span", {}, `${p.name.toUpperCase()}: ${p.message}`)];
     if (p.login_url) parts.push(el("a", { class: "btn small primary", href: p.login_url }, `Log in to ${p.name}`));
     return parts;

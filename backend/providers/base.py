@@ -39,6 +39,8 @@ class Provider:
         self._start_lock = threading.Lock()
         self._hist_lock = threading.Lock()
         self._hist_next = 0.0
+        self.feed_down_since: Optional[float] = None   # the live prices stopped then; None while they flow
+        self.feed_gave_up = False   # no more reconnect attempts: only a restart brings the prices back
 
     # -- lifecycle ------------------------------------------------------
     def is_authenticated(self) -> bool:
@@ -80,6 +82,8 @@ class Provider:
             "message": self.message,
             "login_url": None if self.is_authenticated() else f"/api/auth/{self.name}/login",
             "instruments": len(self.instruments),
+            "feed_down_since": self.feed_down_since if self.ready else None,
+            "feed_gave_up": self.feed_gave_up,
         }
 
     # -- data -----------------------------------------------------------

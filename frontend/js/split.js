@@ -1,6 +1,7 @@
 // Drag handles between panels (<div class="splitter" data-split="name" data-var="--x">).
 // Dragging sizes the panel just before the handle by setting a CSS variable on the parent grid; the size is
-// remembered per handle in localStorage. Double-click a handle to go back to the default size.
+// remembered per handle in localStorage as a share of the space ("32.5%"), so it holds at any zoom and on any screen.
+// The CSS caps each panel at data-cap. Double-click a handle to go back to the default size.
 const KEY = (name) => `split-${name}`;
 
 export function initSplitters(root = document) {
@@ -17,8 +18,10 @@ function setup(h) {
   const minAfter = Number(h.dataset.minAfter) || min;
   h.title = "Drag to resize · double-click to reset";
 
-  const saved = Number(localStorage.getItem(KEY(h.dataset.split)));
-  if (saved) box.style.setProperty(cssVar, `${saved}px`);
+  const cap = Number(h.dataset.cap) || 1;
+  const saved = localStorage.getItem(KEY(h.dataset.split));  // a bare number is from before: pixels at some other zoom
+  if (/^[\d.]+%$/.test(saved || "")) box.style.setProperty(cssVar, saved);
+  else localStorage.removeItem(KEY(h.dataset.split));
 
   h.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
@@ -33,7 +36,7 @@ function setup(h) {
     document.body.classList.add(vertical ? "resizing-y" : "resizing-x");
     const move = (ev) => {
       const d = (vertical ? ev.clientY : ev.clientX) - start;
-      size = Math.round(Math.max(min, Math.min(size0 + d, total - minAfter)));
+      size = Math.round(Math.max(min, Math.min(size0 + d, total - minAfter, total * cap)));
       box.style.setProperty(cssVar, `${size}px`);
     };
     const up = () => {
@@ -42,7 +45,9 @@ function setup(h) {
       h.removeEventListener("pointercancel", up);
       h.classList.remove("drag");
       document.body.classList.remove("resizing-x", "resizing-y");
-      localStorage.setItem(KEY(h.dataset.split), String(size));
+      const share = `${((size / total) * 100).toFixed(2)}%`;
+      box.style.setProperty(cssVar, share);
+      localStorage.setItem(KEY(h.dataset.split), share);
       window.dispatchEvent(new Event("resize"));
     };
     h.addEventListener("pointermove", move);

@@ -77,7 +77,9 @@ To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`
 
 The Algos list sits on the left or as a row of tabs on top (**List: Side / Top** in the Algos toolbar; remembered).
 
-Drag the thin lines between panels to resize them: the watchlist sidebar, the Algos list, and the Strategy Builder's two halves. Sizes are remembered in the browser. Double-click a line to reset it.
+Drag the thin lines between panels to resize them: the watchlist sidebar, the Algos list, and the Strategy Builder's two halves. Sizes are remembered in the browser as a share of the window, so they hold at any zoom. Double-click a line to reset it.
+
+If Kite's live prices stop, the header shows **PRICES STOPPED** with the time. Algo rules run on those same prices, so a stop loss can't react until they are back.
 
 ### Paper desk on port 8001
 

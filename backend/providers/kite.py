@@ -169,15 +169,26 @@ class KiteProvider(Provider):
                 ws.subscribe(toks)
                 ws.set_mode(ws.MODE_FULL, toks)
             self.message = "live"
+            self.feed_down_since = None
+            self.feed_gave_up = False
 
         def on_close(ws, code, reason):
+            self.feed_down_since = self.feed_down_since or time.time()
             self.message = f"ticker closed: {reason}"
             log.warning("kite ticker closed %s %s", code, reason)
 
         def on_error(ws, code, reason):
             log.warning("kite ticker error %s %s", code, reason)
 
+        def on_reconnect(ws, attempt):  # also when the very first connection fails, which on_close never hears of
+            self.feed_down_since = self.feed_down_since or time.time()
+
+        def on_noreconnect(ws):
+            self.feed_gave_up = True
+            log.error("kite ticker gave up reconnecting")
+
         kws.on_ticks, kws.on_connect, kws.on_close, kws.on_error = on_ticks, on_connect, on_close, on_error
+        kws.on_reconnect, kws.on_noreconnect = on_reconnect, on_noreconnect
         self.ticker = kws
         kws.connect(threaded=True)
 

@@ -63,7 +63,7 @@
         </section>
       </div>
     </aside>
-    <div class="splitter" data-split="sidebar" data-var="--side-w" data-min="220" data-min-after="480"></div>
+    <div class="splitter" data-split="sidebar" data-var="--side-w" data-cap="0.45" data-min="220" data-min-after="480"></div>
 
     <main class="pane">
       <div class="banner hidden" id="banner"></div>
@@ -134,8 +134,8 @@
               </div>
             </div>
             <div class="section" style="padding:0">
-              <table class="grid legs" id="st-legs"></table>
-              <div style="padding:8px 14px; display:flex; gap:8px">
+              <div class="legs-scroll"><table class="grid legs" id="st-legs"></table></div>
+              <div style="padding:8px 14px; display:flex; flex-wrap:wrap; gap:8px">
                 <button class="btn small" id="st-add-ce">+ CE leg</button>
                 <button class="btn small" id="st-add-pe">+ PE leg</button>
                 <button class="btn small" id="st-add-fut">+ Future</button>
@@ -155,7 +155,7 @@
               <h3>Net Greeks (position)</h3>
               <div class="summary" id="st-greeks"></div>
             </div>
-            <div class="section" style="display:flex; gap:8px; align-items:center">
+            <div class="section" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center">
               <select class="field" id="st-product" style="width:auto"><option>NRML</option><option>MIS</option></select>
               <select class="field" id="st-otype" style="width:auto"><option value="MARKET">Market</option><option value="LIMIT">Limit @ entry price</option></select>
               <div class="spacer"></div>
@@ -163,7 +163,7 @@
               <button class="btn primary" id="st-place">Place basket</button>
             </div>
           </div>
-          <div class="splitter" data-split="strategy" data-var="--st-left" data-min="380" data-min-after="320"></div>
+          <div class="splitter" data-split="strategy" data-var="--st-left" data-cap="0.68" data-min="300" data-min-after="280"></div>
           <div class="strat-right">
             <div class="sliders">
               <div class="seg" id="st-views"><button data-v="payoff" class="on">Payoff</button><button data-v="table">Table</button><button data-v="premium" title="Combined premium of the open legs through the last session">Premium</button></div>
@@ -212,7 +212,7 @@
         </div>
         <div class="algo-split">
           <div class="algo-list" id="al-list"></div>
-          <div class="splitter" data-split="algos" data-var="--al-list-w" data-min="200" data-min-after="420"></div>
+          <div class="splitter" data-split="algos" data-var="--al-list-w" data-cap="0.45" data-min="180" data-min-after="300"></div>
           <div class="algo-detail" id="al-detail"></div>
         </div>
       </section>
@@ -258,7 +258,7 @@
         </div>
         <div class="algo-split bk-split">
           <div class="algo-list" id="bk-list"></div>
-          <div class="splitter" data-split="baskets" data-var="--bk-list-w" data-min="180" data-min-after="420"></div>
+          <div class="splitter" data-split="baskets" data-var="--bk-list-w" data-cap="0.45" data-min="170" data-min-after="300"></div>
           <div class="algo-detail" id="bk-detail"></div>
         </div>
       </section>
