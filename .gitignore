@@ -4,6 +4,8 @@ venv/
 
 # secrets and local state (API keys, access tokens, paper orders, watchlists)
 .env
+.env.*
+!.env.example
 data/
 data-*/
 

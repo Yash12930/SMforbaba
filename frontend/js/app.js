@@ -52,7 +52,10 @@ function renderStatus(s) {
   setBadge("hdr-feed", `${d.name.toUpperCase()} · ${down ? `PRICES STOPPED ${down}` : d.ready ? (Feed.connected ? "LIVE" : "RECONNECTING") : d.message}`,
     down ? "bad" : d.ready && Feed.connected ? "live" : d.ready ? "warn" : "bad");
 
-  document.title = s.desk === "paper" ? "PAPER · Gamma Desk" : "Gamma Desk";
+  document.title = `${s.account ? `${s.account.toUpperCase()} · ` : ""}${s.desk === "paper" ? "PAPER · " : ""}Gamma Desk`;
+  const acct = document.getElementById("hdr-account");
+  acct.textContent = s.account || "";
+  acct.classList.toggle("hidden", !s.account);
   const mode = document.getElementById("hdr-mode");
   if (s.order_mode === "paper") { mode.className = "badge paper"; mode.textContent = "PAPER TRADING"; }
   else if (s.order_mode === "live") { mode.className = "badge real"; mode.textContent = `LIVE ORDERS · ${s.broker.name.toUpperCase()}`; }

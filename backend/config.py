@@ -2,18 +2,29 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT / ".env")
+# One server is one Zerodha account. `python -m backend father` reads .env.father and keeps its state in data-father;
+# without a name: .env and data.
+ACCOUNT = os.getenv("ACCOUNT", "").strip().lower()
+if ACCOUNT and (not re.fullmatch(r"[a-z0-9_-]+", ACCOUNT) or ACCOUNT == "example"):
+    raise SystemExit(f"Account name '{ACCOUNT}': use letters, digits, - and _ (not 'example')")
+ENV_FILE = ROOT / (f".env.{ACCOUNT}" if ACCOUNT else ".env")
+if ACCOUNT and not ENV_FILE.exists():
+    raise SystemExit(f"{ENV_FILE.name} not found: copy .env.example to it and fill it in")
+load_dotenv(ENV_FILE)
 
 # Where state lives (Kite login, watchlists, paper orders, algos). Point it
 # somewhere else, e.g. DATA_DIR=data-test, to run a second (test) server
 # without touching your real files. Relative paths are taken from the project root.
 _data = os.getenv("DATA_DIR", "").strip()
 DATA_DIR = (ROOT / _data) if _data else ROOT / "data"
+if ACCOUNT and DATA_DIR.resolve() == (ROOT / "data").resolve():
+    DATA_DIR = ROOT / f"data-{ACCOUNT}"   # never the first account's login, orders and algos
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 FRONTEND_DIR = ROOT / "frontend"
 
@@ -42,6 +53,23 @@ PUBLIC_URL = _env("PUBLIC_URL", f"http://{HOST}:{PORT}")
 # A paper-trading desk on a second port of the same server: same login, prices and watchlists, but its own
 # simulated orders, positions and algos. Only when BROKER isn't paper already. 0 turns it off.
 PAPER_PORT = int(_env("PAPER_PORT", "8001") or 0)
+
+
+
+def _check_apart() -> None:
+    """A named account's file is usually a copy of another: refuse to start on a port or key left as it was."""
+    mine = {"PORT": str(PORT), "KITE_API_KEY": _env("KITE_API_KEY")}
+    for f in sorted(ROOT.glob(".env*")):
+        if f == ENV_FILE or not (f.name == ".env" or f.name.startswith(".env.")) or f.name == ".env.example":
+            continue
+        other = dotenv_values(f)
+        for k, v in mine.items():
+            if v and v == (other.get(k) or ("8000" if k == "PORT" else "")).strip():
+                raise SystemExit(f"{ENV_FILE.name} has the same {k} as {f.name}: each account needs its own")
+
+
+if ACCOUNT:
+    _check_apart()
 
 # Zerodha Kite Connect
 KITE_API_KEY = _env("KITE_API_KEY")

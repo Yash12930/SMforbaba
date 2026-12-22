@@ -594,3 +594,5 @@ th.sortable { cursor: pointer; user-select: none; }
   .strat-left, .strat-right { overflow: visible; }
   .payoff-wrap { flex: none; height: 340px; }
 }
+header .badge.acct { text-transform: uppercase; font-weight: 700; color: var(--accent); border-color: var(--accent); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header .badge.acct.hidden { display: none; }

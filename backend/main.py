@@ -152,6 +152,7 @@ def status(request: Request):
         "live_orders": not d.paper and config.ALLOW_LIVE_ORDERS,
         "order_mode": "paper" if d.paper else ("live" if config.ALLOW_LIVE_ORDERS else "live-locked"),
         "desk": d.name,
+        "account": config.ACCOUNT,
         "desks": {n: (config.PAPER_PORT if n == "paper" else config.PORT) for n in desks},
         "underlying": config.UNDERLYING,
         "notify_seconds": config.NOTIFY_SECONDS,
