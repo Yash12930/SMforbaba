@@ -11,8 +11,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # One server is one Zerodha account. `python -m backend father` reads .env.father and keeps its state in data-father;
 # without a name: .env and data.
 ACCOUNT = os.getenv("ACCOUNT", "").strip().lower()
-if ACCOUNT and (not re.fullmatch(r"[a-z0-9_-]+", ACCOUNT) or ACCOUNT == "example"):
-    raise SystemExit(f"Account name '{ACCOUNT}': use letters, digits, - and _ (not 'example')")
+if ACCOUNT and (not re.fullmatch(r"[a-z0-9_-]+", ACCOUNT) or ACCOUNT in ("example", "main")):
+    raise SystemExit(f"Account name '{ACCOUNT}': use letters, digits, - and _ (not 'example' or 'main')")
 ENV_FILE = ROOT / (f".env.{ACCOUNT}" if ACCOUNT else ".env")
 if ACCOUNT and not ENV_FILE.exists():
     raise SystemExit(f"{ENV_FILE.name} not found: copy .env.example to it and fill it in")
@@ -46,6 +46,9 @@ DATA_PROVIDER = _env("DATA_PROVIDER", "kite").lower()
 BROKER = _env("BROKER", "paper").lower()
 # Live order placement must be switched on explicitly, even when BROKER is a real broker.
 ALLOW_LIVE_ORDERS = _flag("ALLOW_LIVE_ORDERS", False)
+
+# Shown in the header and the tab title
+ACCOUNT_NAME = _env("ACCOUNT_NAME") or ACCOUNT
 
 HOST = _env("HOST", "127.0.0.1")
 PORT = int(_env("PORT", "8000"))

@@ -29,7 +29,7 @@ if __name__ == "__main__":
     except OSError as e:
         raise SystemExit(f"Not started: port {config.PORT} is busy ({e.strerror}). Is this account already running? "
                          f"Otherwise change PORT in {config.ENV_FILE.name}.")
-    lines = [f"Account: {config.ACCOUNT}"] if config.ACCOUNT else []
+    lines = [f"Account: {config.ACCOUNT_NAME}"] if config.ACCOUNT_NAME else []
     lines += [f"Gamma Desk on    http://{config.HOST}:{config.PORT}  (data={config.DATA_PROVIDER}, broker={config.BROKER})"]
     if "paper" in desks:
         try:
