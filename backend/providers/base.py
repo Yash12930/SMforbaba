@@ -26,6 +26,7 @@ class Provider:
     name = "base"
     max_subscriptions: Optional[int] = None  # the live feed's token limit, if it has one
     hist_rate: Optional[float] = None        # historical-API calls a second, if limited
+    daily_files = False                      # its NSE prices are the real ones, so NSE's daily files apply
     can_trade = False
 
     def __init__(self, hub: TickHub) -> None:
@@ -144,13 +145,21 @@ class Provider:
     def positions(self) -> list[dict]:
         return []
 
+    def stream_prices(self, tokens: list[int], on_price) -> None:
+        """Movers: keep exactly these tokens streaming to on_price(token, ltp, open, close), apart from the hub's
+        feed (which orders are priced from). Called again and again; tokens past the stream's limit are left out."""
+
+    def streaming(self) -> set[int]:
+        """The tokens stream_prices is delivering right now; empty when it isn't connected."""
+        return set()
+
     def snapshot(self, tokens: list[int]) -> dict[int, dict]:
-        """{token: {ltp, close}} for many instruments at once (close = previous day's close). Used by the scanner."""
+        """{token: {ltp, open, close}} for many instruments at once (close = previous day's). Used by the scanner."""
         out = {}
         for t in tokens:
             q = self.hub.latest.get(t)
             if q and q.get("ltp"):
-                out[t] = {"ltp": q["ltp"], "close": q.get("close")}
+                out[t] = {"ltp": q["ltp"], "open": q.get("open"), "close": q.get("close")}
         return out
 
     def holdings(self) -> list[dict]:

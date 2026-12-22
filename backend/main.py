@@ -75,7 +75,7 @@ class Desk:
 desks = {"main": Desk("main", broker, config.DATA_DIR / "algos.json")}
 if broker is not paper and config.PAPER_PORT and config.PAPER_PORT != config.PORT:
     desks["paper"] = Desk("paper", paper, config.DATA_DIR / "algos_paper.json")
-scanner = Scanner(lambda: data, hub, config.SCAN_INTERVAL, config.SCAN_MAX_MINUTES)
+scanner = Scanner(lambda: data, config.SCAN_INTERVAL, config.SCAN_MAX_MINUTES)
 
 
 def _desk(request) -> Desk:
@@ -1102,11 +1102,12 @@ def get_holdings(request: Request):
 
 
 @app.get("/api/scanner")
-def scan(universe: str = "fno", minutes: float = 5, pct: float = 2, direction: str = "up", days: int = 0):
-    """Moved pct% in the last `minutes`, or (days > 0) since the close `days` sessions ago."""
+def scan(universe: str = "fno", minutes: float = 5, pct: float = 2, direction: str = "up", days: int = 0,
+         since_open: bool = False):
+    """Moved pct% in the last `minutes`, since today's open, or (days > 0) since the close `days` sessions ago."""
     _require_ready()
     try:
-        return scanner.scan_days(universe, days, pct, direction) if days > 0 else scanner.scan(universe, minutes, pct, direction)
+        return scanner.scan(universe, minutes, pct, direction, days, since_open)
     except ValueError as e:
         raise HTTPException(400, str(e))
 

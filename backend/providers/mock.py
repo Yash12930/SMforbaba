@@ -107,6 +107,7 @@ class MockProvider(Provider):
         self._state: dict[int, dict] = {}   # underlying token -> {price, close, open, high, low, vol, volume}
         self._name_token: dict[str, int] = {}
         self._rng = random.Random()
+        self._mv: tuple | None = None       # the Movers stream: (tokens, on_price)
 
     def load_instruments(self) -> list[Instrument]:
         items: list[Instrument] = []
@@ -194,8 +195,15 @@ class MockProvider(Provider):
         for t in tokens:
             inst = self.instruments.get(t)
             if inst:
-                out[t] = {"ltp": round(self._price(inst), 2), "close": round(self._price(inst, "close"), 2)}
+                out[t] = {"ltp": round(self._price(inst), 2), "open": round(self._price(inst, "open"), 2),
+                          "close": round(self._price(inst, "close"), 2)}
         return out
+
+    def stream_prices(self, tokens, on_price) -> None:
+        self._mv = (list(tokens), on_price)
+
+    def streaming(self) -> set[int]:
+        return set(self._mv[0]) if self._mv else set()
 
     def holdings(self) -> list[dict]:
         """A fixed, simulated demat portfolio so the Holdings tab can be tried without keys."""
@@ -229,6 +237,10 @@ class MockProvider(Provider):
             with self._sub_lock:
                 subs = list(self._subscribed)
             self.hub.push_many([self._tick(t) for t in subs if self.instruments.get(t)])
+            if self._mv:
+                toks, on_price = self._mv
+                for t, q in self.snapshot(toks).items():
+                    on_price(t, q["ltp"], q["open"], q["close"])
 
     def _underlying(self, inst: Instrument) -> dict:
         return self._state[self._name_token[inst.name]]

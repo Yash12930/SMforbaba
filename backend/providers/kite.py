@@ -10,6 +10,7 @@ from typing import Optional
 
 from kiteconnect import KiteConnect, KiteTicker
 from kiteconnect import exceptions as kex
+from twisted.internet import reactor
 
 from .. import config
 from ..greeks import IST, note_exchange_time
@@ -47,7 +48,9 @@ class KiteProvider(Provider):
     name = "kite"
     max_subscriptions = 2900  # Kite's websocket takes 3000 tokens; some room kept
     hist_rate = 2.0           # historical-API calls a second (Kite allows 3; the Chart tab needs some)
+    daily_files = True
     can_trade = True
+    MOVERS_MAX = 3000         # tokens on the Movers stream (a second websocket; Kite allows three)
 
     def __init__(self, hub) -> None:
         super().__init__(hub)
@@ -55,6 +58,10 @@ class KiteProvider(Provider):
             self.message = "KITE_API_KEY is not set in .env"
         self.kite = KiteConnect(api_key=config.KITE_API_KEY or "unset")
         self.ticker: Optional[KiteTicker] = None
+        self._mv: Optional[KiteTicker] = None     # the Movers stream
+        self._mv_retry = 0.0
+        self._mv_want: set[int] = set()
+        self._mv_on: set[int] = set()             # subscribed on the open connection
         self.access_token = config.KITE_ACCESS_TOKEN or self.load_saved_token()
         if self.access_token:
             self.kite.set_access_token(self.access_token)
@@ -179,6 +186,59 @@ class KiteProvider(Provider):
             self.ticker.subscribe(tokens)
             self.ticker.set_mode(self.ticker.MODE_FULL, tokens)
         # otherwise on_connect subscribes everything in self._subscribed
+
+    # Movers' own websocket. Nothing from it goes to the hub: quote-mode ticks carry no bid / ask, and orders are
+    # priced from the hub's. Everything here runs on the reactor thread, which the main ticker started.
+    def stream_prices(self, tokens, on_price) -> None:
+        self._mv_want = set(tokens[:self.MOVERS_MAX])
+        if not self.ticker or not self.ticker.is_connected():
+            return
+        reactor.callFromThread(self._mv_sync, on_price)
+
+    def streaming(self) -> set[int]:
+        return self._mv_on if self._mv and self._mv.is_connected() else set()
+
+    def _mv_sync(self, on_price) -> None:
+        if self._mv is None:
+            if time.time() < self._mv_retry:
+                return
+            self._mv_retry = time.time() + 60
+            kws = KiteTicker(config.KITE_API_KEY, self.access_token)
+
+            def on_ticks(ws, ticks):
+                for t in ticks:
+                    ohlc = t.get("ohlc") or {}
+                    if t.get("last_price"):
+                        on_price(t["instrument_token"], t["last_price"], ohlc.get("open"), ohlc.get("close"))
+
+            def on_connect(ws, response):
+                self._mv_on = set()
+                self._mv_subscribe()
+
+            def on_close(ws, code, reason):
+                self._mv_on = set()
+                log.warning("movers stream closed %s %s", code, reason)
+
+            def on_noreconnect(ws):   # gave up: a new one is opened a minute later
+                if self._mv is kws:
+                    self._mv, self._mv_retry = None, time.time() + 60
+
+            kws.on_ticks, kws.on_connect, kws.on_close, kws.on_noreconnect = on_ticks, on_connect, on_close, on_noreconnect
+            kws.on_error = lambda ws, code, reason: log.warning("movers stream error %s %s", code, reason)
+            self._mv = kws
+            kws.connect(threaded=True)
+        elif self._mv.is_connected():
+            self._mv_subscribe()
+
+    def _mv_subscribe(self) -> None:
+        gone, new = list(self._mv_on - self._mv_want), list(self._mv_want - self._mv_on)
+        if gone:
+            self._mv.unsubscribe(gone)
+        if new:
+            self._mv.subscribe(new)
+            self._mv.set_mode(self._mv.MODE_QUOTE, new)
+        if gone or new:
+            self._mv_on = set(self._mv_want)
 
     def quotes(self, tokens: list[int]) -> dict[int, dict]:
         keys = {}
@@ -340,7 +400,8 @@ class KiteProvider(Provider):
                 time.sleep(1.05)   # quote endpoints allow about one call per second
             try:
                 for v in self.kite.ohlc(batch).values():
-                    out[int(v["instrument_token"])] = {"ltp": v.get("last_price"), "close": (v.get("ohlc") or {}).get("close")}
+                    ohlc = v.get("ohlc") or {}
+                    out[int(v["instrument_token"])] = {"ltp": v.get("last_price"), "open": ohlc.get("open"), "close": ohlc.get("close")}
             except Exception as e:   # keep the batches that worked
                 errors.append(str(e))
         if errors and not out:

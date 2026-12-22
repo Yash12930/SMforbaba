@@ -17,8 +17,9 @@ let lastData = null;
 
 const KEY = "movers-settings";
 const S = Object.assign({ universe: "fno", minutes: 5, hours: 3, days: 5, unit: "min", pct: 2, direction: "up", auto: true }, JSON.parse(localStorage.getItem(KEY) || "{}"));
-const PRESETS = { min: [1, 3, 5, 15, 30, 60], hours: [1, 2, 3, 4, 6], days: [1, 2, 3, 5, 10, 20] };
-const FIELD = { min: "minutes", hours: "hours", days: "days" };
+const REFRESH_MS = 2000;
+const PRESETS = { open: [], min: [1, 3, 5, 15, 30, 60], hours: [1, 2, 3, 4, 6], days: [1, 2, 3, 5, 10, 20] };
+const FIELD = { min: "minutes", hours: "hours", days: "days" };  // "open" has no number
 const UNIT_NAME = { min: "Minutes", hours: "Hours", days: "Days" };
 let timer = null, busy = false, active = false, maxMinutes = 1440, maxDays = 30;
 const unitMax = () => (S.unit === "days" ? maxDays : S.unit === "hours" ? maxMinutes / 60 : maxMinutes);
@@ -27,7 +28,7 @@ let cells = new Map();   // token -> {ltp, change, change_pct, day_change, day_c
 
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 const pctText = (v) => (v == null ? "-" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
-const mins = (s) => (s >= 60 ? `${(s / 60).toFixed(s < 600 ? 1 : 0)} min` : `${Math.round(s)} s`);
+let order = "";          // the rows on screen: columns, then tokens in order
 
 export async function initMovers() {
   let meta = { universes: { fno: "F&O stocks (NSE)" }, max_minutes: 1440 };
@@ -46,6 +47,10 @@ export async function initMovers() {
     clearTimeout(t);
     t = setTimeout(() => {
       const p = Number(pctIn.value), m = Number(minIn.value), max = unitMax();
+      if (S.unit === "open") {
+        if (!(p >= 0)) { setStatus("Percent must be 0 or more.", true); return; }
+        S.pct = p; save(); refresh(); return;
+      }
       if (!(p >= 0) || !(m >= (S.unit === "hours" ? 0.25 : 1) && m <= max && (S.unit !== "days" || Number.isInteger(m)))) {
         setStatus(`${UNIT_NAME[S.unit]} must be ${S.unit === "hours" ? 0.25 : 1}–${max}; percent 0 or more.`, true); return;
       }
@@ -57,9 +62,12 @@ export async function initMovers() {
   // minutes or days: the number box and its presets follow the unit
   const presets = document.getElementById("mv-minute-presets");
   const setUnit = (u) => {
-    S.unit = FIELD[u] ? u : "min";
+    S.unit = FIELD[u] || u === "open" ? u : "min";
+    minIn.classList.toggle("hidden", S.unit === "open");
+    presets.classList.toggle("hidden", S.unit === "open");
+    document.getElementById("mv-span").textContent = S.unit === "open" ? "% or more" : "% or more in the last";
     document.querySelectorAll("#mv-unit button").forEach((b) => b.classList.toggle("on", b.dataset.u === S.unit));
-    minIn.value = S[FIELD[S.unit]];
+    if (S.unit !== "open") minIn.value = S[FIELD[S.unit]];
     minIn.max = String(unitMax());
     minIn.step = S.unit === "hours" ? "0.25" : "1";
     presets.replaceChildren(...PRESETS[S.unit].map((m) => el("button", { onclick: () => { minIn.value = m; onEdit(); } }, String(m))));
@@ -77,7 +85,7 @@ export async function initMovers() {
   });
   const auto = document.getElementById("mv-auto");
   auto.checked = S.auto;
-  auto.addEventListener("change", () => { S.auto = auto.checked; save(); });
+  auto.addEventListener("change", () => { S.auto = auto.checked; save(); if (S.auto) refresh(); else if (lastData) render(lastData); });
   document.getElementById("mv-refresh").addEventListener("click", refresh);
   document.getElementById("mv-refresh").before(showButton("movers", COL_OPTS, (v) => { shown = v; if (lastData) render(lastData); }));
 
@@ -90,7 +98,7 @@ export async function initMovers() {
         ...(tk.change != null ? { day_change: tk.change, day_change_pct: tk.change_pct } : {}) });
     }
   });
-  timer = setInterval(() => { if (active && S.auto) refresh(); }, 5000);
+  timer = setInterval(() => { if (active && S.auto && !busy) refresh(); }, REFRESH_MS);
 }
 
 export function setMoversActive(on) {
@@ -104,16 +112,25 @@ function setStatus(text, warn = false) {
   n.className = warn ? "warn" : "muted";
 }
 
+let again = false;
 async function refresh() {
-  if (busy) return;
+  if (busy) { again = true; return; }  // a setting changed meanwhile: its answer replaces this one
   busy = true;
   try {
     const minutes = S.unit === "hours" ? Math.round(S.hours * 60) : S.minutes;
-    const q = new URLSearchParams({ universe: S.universe, minutes, pct: S.pct, direction: S.direction, ...(S.unit === "days" ? { days: S.days } : {}) });
-    render(await api(`/api/scanner?${q}`));
+    const q = new URLSearchParams({ universe: S.universe, minutes, pct: S.pct, direction: S.direction, ...(S.unit === "days" ? { days: S.days } : S.unit === "open" ? { since_open: true } : {}) });
+    const d = await api(`/api/scanner?${q}`);
+    if (!again) render(d);
   } catch (e) {
-    setStatus(e.message, true);
-  } finally { busy = false; }
+    if (!again) {  // no answer: old rows would only look live
+      lastData = null; cells = new Map(); order = "";
+      document.getElementById("mv-table").replaceChildren();
+      setStatus(`No live prices: ${e.message}`, true);
+    }
+  } finally {
+    busy = false;
+    if (again) { again = false; refresh(); }
+  }
 }
 
 // the change cells of one row: rupees or %
@@ -128,29 +145,40 @@ function paintCells(c, v) {
 function render(d) {
   lastData = d;
   const word = { up: `up ${d.pct}% or more`, down: `down ${d.pct}% or more`, both: `${d.pct}% or more either way` }[d.direction];
-  const days = d.days != null;
-  const span = days ? (d.days === 1 ? "since the previous close" : `since the close ${d.days} sessions ago`) : `in the last ${hm(d.minutes)}`;
+  const days = d.days != null, open = !!d.since_open;
+  const span = open ? "since the open" : days ? (d.days === 1 ? "since the previous close" : `since the close ${d.days} sessions ago`) : `in the last ${hm(d.minutes)}`;
   const parts = [`${d.matches ?? 0} of ${d.priced} priced (${d.universe_size} in list) moved ${word} ${span}`];
-  if (d.as_of) parts.push(`updated ${new Date(d.as_of * 1000).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })}`);
+  if (d.as_of) parts.push(`${d.live ? "live" : "prices from REST, updated"} ${new Date(d.as_of * 1000).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })}`);
   let warn = false;
   if (days && d.loading) { warn = true; parts.push(`loading daily history: ${d.universe_size - d.loading} of ${d.universe_size}`); }
   if (!days && d.loading) { warn = true; parts.push(`loading 1-minute history: ${d.priced} of ${d.priced + d.loading}`); }
   if (days && d.too_new) parts.push(`${d.too_new} listed too recently`);
-  if (d.partial) {
-    warn = true;
-    parts.push(d.history_seconds ? `only ${mins(d.history_seconds)} of price history so far (it builds up from server start), so this compares against ${mins(d.history_seconds)} ago` : "collecting the first price samples…");
-  }
-  if (d.error) { warn = true; parts.push(`last sample failed: ${d.error}`); }
+  if (!S.auto) { warn = true; parts.push("auto-refresh is off: the list isn't updating"); }
+  if (d.error) { warn = true; parts.push(d.error); }
   setStatus(parts.join(" · "), warn);
 
   const tbl = document.getElementById("mv-table");
-  const refHead = days ? (d.days === 1 ? "Prev close" : `Close ${d.days} sessions ago`) : `${hm(d.minutes)} ago`;
+  const refHead = open ? "Open" : days ? (d.days === 1 ? "Prev close" : `Close ${d.days} sessions ago`) : `${hm(d.minutes)} ago`;
   const opt = [["ref", refHead], ["change", "Change"], ["change_pct", "Change %"], ["day_change", "Day chg"], ["day_change_pct", "Day %"]].filter(([k]) => shown[k]);
+  // same rows in the same order, or the pointer on a B / S / + button (it mustn't move away): only the numbers change
+  const sig = `${refHead}|${opt.map(([k]) => k)}|`, next = sig + d.rows.map((r) => r.instrument.token);
+  if (cells.size && d.rows.length && order.startsWith(sig) && (next === order || tbl.querySelector("td.acts:hover"))) {
+    for (const r of d.rows) {
+      const c = cells.get(r.instrument.token);
+      if (!c) continue;
+      c.ref = r.ref_price;
+      c.ltp.textContent = px(r.ltp);
+      if (c.refCell) c.refCell.textContent = px(r.ref_price);
+      paintCells(c, r);
+    }
+    return;
+  }
+  order = d.rows.length ? next : "";
   const head = el("tr", {}, ...["Instrument", "LTP", ...opt.map(([, h]) => h), ""].map((h, i) => el("th", { class: i === 0 ? "l" : "" }, h)));
   cells = new Map();
   if (!d.rows.length) {
     tbl.replaceChildren(head, el("tr", {}, el("td", { class: "l muted", colspan: opt.length + 3, style: "padding:24px" },
-      d.priced ? "Nothing has moved that much yet." : d.loading ? "Loading price history…" : "No prices yet.")));
+      d.priced ? "Nothing has moved that much yet." : d.error ? "No live prices." : d.loading ? "Loading price history…" : "No prices yet.")));
     return;
   }
   const tokens = [];
@@ -159,13 +187,14 @@ function render(d) {
     const ltp = el("td", { class: "num" }, px(r.ltp));
     const c = { ltp, ref: r.ref_price };
     for (const [k] of opt) if (k !== "ref") c[k] = el("td", { class: "num" });
+    if (shown.ref) c.refCell = el("td", { class: "num", title: r.ref_date ? `Close on ${r.ref_date}` : "" }, px(r.ref_price));
     paintCells(c, r);
     cells.set(i.token, c);
     tokens.push(i.token);
     return el("tr", { class: "click", title: "Open chart", onclick: () => showChart(i) },
       el("td", { class: "l" }, instLabel(i), i.exchange !== "NSE" ? el("span", { class: "muted", style: "margin-left:6px;font-size:11px" }, i.exchange) : null),
       ltp,
-      ...opt.map(([k]) => (k === "ref" ? el("td", { class: "num", title: r.ref_date ? `Close on ${r.ref_date}` : "" }, px(r.ref_price)) : c[k])),
+      ...opt.map(([k]) => (k === "ref" ? c.refCell : c[k])),
       el("td", { class: "acts" },
         el("button", { class: "act b", title: "Buy", onclick: (e) => { e.stopPropagation(); openTicket(i, "BUY"); } }, "B"),
         el("button", { class: "act s", title: "Sell", onclick: (e) => { e.stopPropagation(); openTicket(i, "SELL"); } }, "S"),

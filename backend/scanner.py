@@ -1,22 +1,24 @@
-"""Movers scanner: samples prices every few seconds and finds instruments that moved X% within the last N minutes
-(up to a day), or (from daily candles) since the close N sessions ago.
+"""Movers scanner: finds instruments that moved X% within the last N minutes (up to a day), since today's open, or
+since the close N sessions ago.
 
-History is kept in fixed-size ring buffers (one float32 array per instrument), so an hour of samples for a few
-thousand stocks costs a few MB. Sampling runs from server start, so results are available as soon as enough
-history has built up, whether or not the tab is open.
+The price now comes from a live stream of every scanned instrument (Provider.stream_prices), with a REST sample of
+them all every SCAN_INTERVAL seconds behind it: whichever is newer. An instrument with neither is left out, never
+shown at an old price.
 
-Minutes further back than the samples go (they're kept for SCAN_MAX_MINUTES, from server start): the price then
-is the close of the provider's 1-minute candle ending at or before that time, fetched in the background like this:
-
-Days: each instrument's daily closes come from the provider's daily candles, fetched in the background when a list
-is first scanned in days (paced with the other history fetchers: Kite allows about 3 calls a second) and saved to
-disk. They are refetched only once a session has closed since they were fetched.
+The price then is used only if it is from the time asked:
+- minutes: the server's own samples, one every SCAN_INTERVAL seconds for SCAN_MAX_MINUTES and one a minute for a day
+  (saved to disk, so a restart keeps them). Where they have a gap (server off, asleep), the close of the provider's
+  1-minute candle ending at that time, fetched in the background.
+- days: NSE's daily price files (dayfiles.py) where they can be trusted, else the provider's daily candles, fetched
+  in the background (paced with the other history fetchers: Kite allows about 3 calls a second) and saved to disk.
+  They are refetched once a session has closed since, or when they disagree with the live previous close.
 """
 from __future__ import annotations
 
 import json
 import logging
 import math
+import struct
 import threading
 import time
 from array import array
@@ -25,6 +27,7 @@ from typing import Callable, Optional
 
 from . import watchlists
 from .config import DATA_DIR
+from .dayfiles import GAP, DayFiles
 from .greeks import IST
 
 log = logging.getLogger("scanner")
@@ -40,7 +43,9 @@ ALWAYS = ("fno", "mcx", "watchlists")   # sampled from server start
 ON_DEMAND_TTL = 30 * 60                   # "nse" (~2,500 stocks on Kite) is sampled only while someone uses it
 MAX_DAYS = 30                             # sessions back a days scan can look
 MAX_MINUTES = 24 * 60                     # how far back a minutes scan can look (beyond the samples: 1-minute candles)
-REFETCH_MARGIN = 15 * 60                  # 1-minute candles are refetched this long before they stop reaching back far enough
+ASKED_TTL = 20                            # 1-minute history nobody has asked for this many seconds isn't fetched
+SLOTS = MAX_MINUTES + 60                  # one-a-minute samples kept
+SLOT_AGE = 90                             # a one-a-minute sample stands for a time at most this many seconds after it
 FETCH_WEIGHT = 2                          # Movers' history calls take two turns of the shared pace: half Analytics' rate
 DAILY_FILE = DATA_DIR / "daily_closes.json"
 DAILY_KEEP = 7 * 86400                    # daily closes not refetched this long (no longer scanned, expired) are dropped
@@ -76,15 +81,17 @@ class DailyCloses:
             log.exception("could not read %s", self.path)
         threading.Thread(target=self._run, daemon=True, name="daily-closes").start()
 
-    def get(self, tokens: list[int]) -> dict[int, list]:
-        """Usable bars of each token that has them; the rest are queued for a fetch."""
+    def get(self, tokens: list[int], after: Optional[dict[int, float]] = None) -> dict[int, list]:
+        """Usable bars of each token that has them; the rest are queued for a fetch.
+        after: tokens whose bars must also have been fetched after a time."""
+        after = after or {}
         now, store = datetime.now(IST), self._get_data().instruments
         out, missing = {}, []
         with self._cv:
             for t in tokens:
                 c = self.closes.get(t)
                 inst = store.get(t)
-                if c and inst and c.get("at", 0) >= last_close(inst.exchange, now):
+                if c and inst and c.get("at", 0) >= max(last_close(inst.exchange, now), after.get(t, 0)):
                     out[t] = c["bars"]
                 elif t not in self._want:
                     missing.append(t)
@@ -150,27 +157,27 @@ class MinuteCloses:
     def __init__(self, get_data: Callable) -> None:
         self._get_data = get_data
         self._cv = threading.Condition()
-        self._want: dict[int, float] = {}         # token -> earliest time needed
+        self._want: dict[int, tuple] = {}         # token -> (earliest time needed, when last asked for)
         self.bars: dict[int, tuple] = {}          # token -> (fetched at, array of start times, array of closes)
         self.error: Optional[str] = None
         threading.Thread(target=self._run, daemon=True, name="minute-closes").start()
 
-    def price_at(self, tokens: list[int], when: float, early: bool) -> dict[int, Optional[float]]:
+    def price_at(self, tokens: list[int], when: float) -> dict[int, Optional[float]]:
         """Each token's close at `when` (None: no candle that early). Tokens without usable candles are left out
-        and queued. early: ones that will soon stop reaching back far enough are refetched before then (only
-        for lookbacks the samples never cover; otherwise the samples take over once the candles are too old)."""
+        and queued, for as long as they keep being asked for."""
         out = {}
+        now = time.time()
         with self._cv:
             for tok in tokens:
                 b = self.bars.get(tok)
-                ok = b is not None and b[3] <= when <= b[0]  # reaches back to `when`, and was fetched after it
-                if ok:
-                    times, closes = b[1], b[2]
-                    i = _last_le(times, when - 60)  # the bar that ended at or before `when`
-                    out[tok] = float(closes[i]) if i >= 0 else None
-                if (not ok or (early and b[0] < when + REFETCH_MARGIN)) and tok not in self._want:
-                    self._want[tok] = when
-                    self._cv.notify()
+                if b is not None and b[3] <= when <= b[0]:  # reaches back to `when`, and was fetched after it
+                    i = _last_le(b[1], when - 60)  # the bar that ended at or before `when`
+                    out[tok] = float(b[2][i]) if i >= 0 else None
+                else:
+                    w = self._want.get(tok)
+                    self._want[tok] = (min(w[0], when) if w else when, now)
+            if self._want:
+                self._cv.notify()
         return out
 
     def pending(self) -> int:
@@ -183,7 +190,9 @@ class MinuteCloses:
                 while not self._want:
                     self._cv.wait()
                 tok = next(iter(self._want))
-                need = self._want.pop(tok)
+                need, asked = self._want.pop(tok)
+            if time.time() - asked > ASKED_TTL:
+                continue
             data = self._get_data()
             inst = data.instruments.get(tok)
             if not inst:
@@ -221,36 +230,126 @@ def _last_le(arr, x) -> int:
     return lo - 1
 
 
-def prior_closes(bars: list, exchange: str, now: datetime) -> list:
-    """The closes of the sessions before the one the last price belongs to. That's today's once today's session
-    has begun (a weekday from 09:15, MCX 09:00); before that, and on weekends, the last session in the bars."""
+def begun(exchange: str, now: datetime) -> bool:
+    """Today's session has started, by the clock (a holiday looks like a session)."""
+    return now.weekday() < 5 and (now.hour, now.minute) >= ((9, 0) if exchange == "MCX" else (9, 15))
+
+
+def prior_closes(bars: list, now: datetime, in_today: bool) -> list:
+    """The closes of the sessions before the one the last price belongs to: today's (in_today), else (before the
+    open, a weekend, a holiday) the last session in the bars."""
     today = now.date().isoformat()
-    begun = now.weekday() < 5 and (now.hour, now.minute) >= ((9, 0) if exchange == "MCX" else (9, 15))
-    if begun:
+    if in_today:
         return [b for b in bars if b[0] < today]
     last = max((b[0] for b in bars if b[0] <= today), default=None)
     return [b for b in bars if last and b[0] < last]
 
 
+class MinuteLog:
+    """One price a minute per instrument for the last day, in memory and on disk (12 bytes a price, one file a day)."""
+
+    HEAD = struct.Struct("<4sdI")             # marker, time, count; then the tokens (int64) and prices (float32)
+    MARK, TAIL = b"MVR1", b"END1"
+
+    def __init__(self, folder=DATA_DIR / "movers") -> None:
+        self.folder = folder
+        self.ts = [0.0] * SLOTS
+        self.px: dict[int, array] = {}
+        self._last = -1
+        self._name: Optional[str] = None      # the provider whose prices these are
+
+    def _file(self, name: str, day: date):
+        return self.folder / f"{name}-{day:%Y%m%d}.bin"
+
+    def _put(self, ts: float, toks, prices) -> None:
+        slot = int(ts // 60) % SLOTS
+        self.ts[slot] = ts
+        for arr in self.px.values():          # what this slot held a day ago
+            arr[slot] = NAN
+        for t, p in zip(toks, prices):
+            arr = self.px.get(t)
+            if arr is None:
+                arr = self.px[t] = array("f", [NAN]) * SLOTS
+            arr[slot] = p
+
+    def load(self, name: str) -> None:
+        self._name = name
+        now = time.time()
+        for back in (1, 0):
+            try:
+                raw = self._file(name, date.fromtimestamp(now - back * 86400)).read_bytes()
+            except OSError:
+                continue
+            at = 0
+            while at + self.HEAD.size <= len(raw):
+                mark, ts, n = self.HEAD.unpack_from(raw, at)
+                end = at + self.HEAD.size + n * 12
+                if mark != self.MARK or raw[end:end + 4] != self.TAIL:   # cut short by a crash: find the next record
+                    at = raw.find(self.MARK, at + 1)
+                    if at < 0:
+                        break
+                    continue
+                if now - MAX_MINUTES * 60 - SLOT_AGE <= ts <= now:
+                    toks, prices = array("q"), array("f")
+                    toks.frombytes(raw[at + self.HEAD.size:at + self.HEAD.size + n * 8])
+                    prices.frombytes(raw[at + self.HEAD.size + n * 8:end])
+                    self._put(ts, toks, prices)
+                at = end + 4
+
+    def add(self, name: str, ts: float, prices: dict[int, float], lock) -> None:
+        """Keep this sample if it is the first of its minute."""
+        if name != self._name:
+            with lock:
+                self.load(name)
+        if int(ts // 60) == self._last:
+            return
+        self._last = int(ts // 60)
+        with lock:
+            self._put(ts, prices.keys(), prices.values())
+        path = self._file(name, date.fromtimestamp(ts))
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            fresh = not path.exists()
+            with path.open("ab") as f:
+                f.write(self.HEAD.pack(self.MARK, ts, len(prices)) + array("q", prices.keys()).tobytes()
+                        + array("f", prices.values()).tobytes() + self.TAIL)
+            if fresh:
+                keep = {self._file(name, date.fromtimestamp(ts - b * 86400)).name for b in (0, 1)}
+                for old in self.folder.glob(f"{name}-*.bin"):
+                    if old.name not in keep:
+                        old.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("could not save the minute samples: %s", e)
+
+    def slot_at(self, when: float) -> Optional[int]:
+        for m in (int(when // 60), int(when // 60) - 1):
+            if 0 <= when - self.ts[m % SLOTS] <= SLOT_AGE:
+                return m % SLOTS
+        return None
+
+
 class Scanner:
-    def __init__(self, get_data: Callable, hub, interval: float, max_minutes: int) -> None:
+    def __init__(self, get_data: Callable, interval: float, max_minutes: int) -> None:
         self._get_data = get_data
-        self.hub = hub
         self.interval = max(float(interval), 2.0)
         self.max_minutes = int(max_minutes)
+        self.max_age = max(4 * self.interval, 45.0)   # a price without a live stream older than this isn't used
         self.size = int(self.max_minutes * 60 / self.interval) + 3
         self.lock = threading.Lock()
         self.ts = [0.0] * self.size
         self.head = -1
         self.count = 0
         self.px: dict[int, array] = {}
-        self.prev_close: dict[int, float] = {}
+        self.now: dict[int, tuple] = {}          # token -> newest (ltp, time, today's open, previous close)
         self._tokens: list[int] = []
         self._tokens_at = 0.0
         self._sampled: tuple = ()
         self._on_demand: dict[str, float] = {}   # universe -> last time it was asked for
+        self._wake = threading.Event()           # sample now: a list was just picked
         self.last_error: str | None = None
+        self.log = MinuteLog()
         self.daily = DailyCloses(get_data)
+        self.files = DayFiles(get_data)
         self.minutes = MinuteCloses(get_data)
 
     @property
@@ -283,10 +382,10 @@ class Scanner:
         names = ALWAYS + tuple(sorted(u for u, t in self._on_demand.items() if now - t < ON_DEMAND_TTL))
         # re-resolve every minute (watchlist edits) or when an on-demand list starts / stops being used
         if now - self._tokens_at > 60 or not self._tokens or names != self._sampled:
-            toks: set[int] = set()
+            toks: dict[int, None] = {}   # in this order: the stream has a limit
             for name in names:
-                toks.update(i.token for i in self.universe(name))
-            self._tokens, self._tokens_at, self._sampled = sorted(toks), now, names
+                toks.update(dict.fromkeys(i.token for i in self.universe(name)))
+            self._tokens, self._tokens_at, self._sampled = list(toks), now, names
         return self._tokens
 
     # -- sampling -------------------------------------------------------------
@@ -303,160 +402,212 @@ class Scanner:
                 except Exception as e:  # keep sampling; a missed sample only widens the gap
                     self.last_error = str(e)
                     log.warning("scanner sample failed: %s", e)
-            time.sleep(max(self.interval - (time.time() - t0), 0.5))
+            self._wake.wait(max(self.interval - (time.time() - t0), 0.5))
+            self._wake.clear()
+
+    def _on_price(self, tok: int, ltp: float, open_: Optional[float], close: Optional[float]) -> None:
+        self.now[tok] = (float(ltp), time.time(), open_, close)
 
     def sample(self) -> None:
         toks = self._sample_tokens()
         if not toks:
             return
-        snap = self.data.snapshot(toks)
-        now = time.time()
+        data = self.data
+        data.stream_prices(toks, self._on_price)
+        self.files.table()                    # ready before a days scan asks
+        asked, error = time.time(), None
+        try:
+            snap = data.snapshot(toks)
+        except Exception as e:
+            if not data.streaming():
+                raise
+            snap, error = {}, e               # the stream carries on without it
+        for tok, q in snap.items():
+            old = self.now.get(tok)
+            if q.get("ltp") and (old is None or old[1] < asked):   # a tick since we asked is newer
+                self.now[tok] = (float(q["ltp"]), asked, q.get("open"), q.get("close"))
+        now, live = time.time(), data.streaming()
+        prices = {}
+        for tok in toks:
+            q = self._fresh(tok, now, live)
+            if q:
+                prices[tok] = q[0]
+        if not prices:
+            raise RuntimeError(str(error or "no prices"))
         with self.lock:
             self.head = (self.head + 1) % self.size
             self.ts[self.head] = now
             self.count = min(self.count + 1, self.size)
-            for tok in toks:
-                arr = self.px.get(tok)
-                if arr is None:
-                    arr = self.px[tok] = array("f", [NAN]) * self.size
-                s = snap.get(tok)
-                arr[self.head] = s["ltp"] if s and s.get("ltp") else NAN
-                if s and s.get("close"):
-                    self.prev_close[tok] = s["close"]
-            if len(self.px) > len(toks):  # instruments no longer sampled: mark the gap
-                live = set(toks)
-                for tok, arr in self.px.items():
-                    if tok not in live:
-                        arr[self.head] = NAN
+            for tok in prices:
+                if tok not in self.px:
+                    self.px[tok] = array("f", [NAN]) * self.size
+            for tok, arr in self.px.items():   # not sampled now: a gap
+                arr[self.head] = prices.get(tok, NAN)
+        self.log.add(data.name, now, prices, self.lock)
+        if error:
+            log.warning("scanner REST sample failed, using the stream: %s", error)
 
     # -- queries ----------------------------------------------------------------
-    def _now_price(self, tok: int, arr: array) -> float:
-        t = self.hub.latest.get(tok)
-        if t and t.get("ltp") and t.get("ts", 0) >= self.ts[self.head]:
-            return float(t["ltp"])  # a streamed tick fresher than the last sample
-        return arr[self.head]
+    def _fresh(self, tok: int, now: float, live: set) -> Optional[tuple]:
+        """The newest (ltp, time, open, previous close), None when there is no up-to-date one. A streamed token's
+        last tick is its price however long ago it traded."""
+        q = self.now.get(tok)
+        return q if q and (tok in live or now - q[1] <= self.max_age) else None
 
-    def _price_now(self, tok: int) -> float:
-        """The latest price: a streamed tick, else the last sample."""
-        t = self.hub.latest.get(tok)
-        if t and t.get("ltp"):
-            return float(t["ltp"])
-        arr = self.px.get(tok)
-        return arr[self.head] if arr is not None and self.head >= 0 else NAN
+    def _refs_at(self, when: float) -> list[tuple]:
+        """Where the samples taken at `when` are: [(arrays by token, index)], the finer ones first."""
+        out = []
+        for k in range(self.count):
+            i = (self.head - k) % self.size
+            if self.ts[i] <= when:
+                if when - self.ts[i] <= self.max_age:
+                    out.append((self.px, i))
+                break
+        slot = self.log.slot_at(when)
+        if slot is not None:
+            out.append((self.log.px, slot))
+        return out
 
-    def scan_days(self, universe: str, days: int, pct: float, direction: str = "up", limit: int = 200) -> dict:
-        """Moved X% since the close N sessions ago."""
-        days = min(max(int(days), 1), MAX_DAYS)
-        pct = max(float(pct), 0.0)
-        if direction not in ("up", "down", "both"):
-            raise ValueError("direction must be up, down or both")
-        insts = self.universe(universe)
-        if universe not in ALWAYS:
-            self._on_demand[universe] = time.time()  # sampled, for its latest prices
-        bars = self.daily.get([i.token for i in insts])
-        now = datetime.now(IST)
-        rows, priced, short = [], 0, 0
+    def _then(self, insts: list, when: float) -> tuple[dict, int]:
+        """({token: price at `when`}, how many are still loading)."""
+        out, missing = {}, []
         with self.lock:
+            refs = self._refs_at(when)
             for inst in insts:
-                b = bars.get(inst.token)
-                if b is None:
-                    continue
-                prior = prior_closes(b, inst.exchange, now)
-                if len(prior) < days:
-                    short += 1  # listed too recently for that many sessions
-                    continue
-                ref_date, p0 = prior[-days]
-                p1 = self._price_now(inst.token)
-                if math.isnan(p1) or not p0 or p0 <= 0:
-                    continue
-                priced += 1
-                chg_pct = (p1 - p0) / p0 * 100
-                if (direction == "up" and chg_pct < pct) or (direction == "down" and chg_pct > -pct) \
-                        or (direction == "both" and abs(chg_pct) < pct):
-                    continue
-                close = self.prev_close.get(inst.token) or (prior[-1][1] if prior else None)
-                rows.append({
-                    "instrument": inst.to_dict(), "ltp": round(p1, 2), "ref_price": round(p0, 2), "ref_date": ref_date,
-                    "change": round(p1 - p0, 2), "change_pct": round(chg_pct, 2),
-                    "day_change": round(p1 - close, 2) if close else None,
-                    "day_change_pct": round((p1 - close) / close * 100, 2) if close else None,
-                })
-            as_of = self.ts[self.head] if self.head >= 0 else None
-        rows.sort(key=lambda r: r["change_pct"] if direction == "down" else -r["change_pct"] if direction == "up" else -abs(r["change_pct"]))
-        return {"universe": universe, "universe_size": len(insts), "days": days, "pct": pct, "direction": direction,
-                "max_days": MAX_DAYS, "rows": rows[:limit], "matches": len(rows), "priced": priced, "as_of": as_of,
-                "loading": len(insts) - len(bars), "too_new": short, "error": self.daily.error or self.last_error}
-
-    def scan(self, universe: str, minutes: float, pct: float, direction: str = "up", limit: int = 200) -> dict:
-        minutes = min(max(float(minutes), 0.5), MAX_MINUTES)
-        pct = max(float(pct), 0.0)
-        if direction not in ("up", "down", "both"):
-            raise ValueError("direction must be up, down or both")
-        insts = self.universe(universe)
-        if universe not in ALWAYS:
-            self._on_demand[universe] = time.time()
-        meta = {"universe": universe, "universe_size": len(insts), "minutes": minutes, "pct": pct,
-                "direction": direction, "interval": self.interval, "max_minutes": MAX_MINUTES,
-                "error": self.last_error, "loading": 0, "source": "samples"}
-        with self.lock:
-            if self.count < 2:
-                return {**meta, "rows": [], "history_seconds": 0, "partial": True, "priced": 0, "as_of": None}
-            head, size = self.head, self.size
-            oldest = (head - self.count + 1) % size
-            target = self.ts[head] - minutes * 60
-            ref = None
-            for k in range(self.count):
-                idx = (head - k) % size
-                if self.ts[idx] <= target:
-                    ref = idx
-                    break
-            # further back than the samples go: the 1-minute candles' close then
-            then = None if ref is not None else self.minutes.price_at([i.token for i in insts], target, minutes > self.max_minutes)
-            partial = False
-            rows, priced = [], 0
-            for inst in insts:
-                arr = self.px.get(inst.token)
-                if arr is None:
-                    continue
-                p1 = self._now_price(inst.token, arr)
-                if then is not None:
-                    p0 = then.get(inst.token)
-                    if p0 is None:  # still loading, or listed after that time
-                        continue
+                for px, i in refs:
+                    arr = px.get(inst.token)
+                    if arr is not None and not math.isnan(arr[i]):
+                        out[inst.token] = float(arr[i])
+                        break
                 else:
-                    p0 = arr[ref]
-                    if math.isnan(p0):  # sampled only recently: use its first sample in the window
-                        idx = ref
-                        while idx != head and math.isnan(arr[idx]):
-                            idx = (idx + 1) % size
-                        p0 = arr[idx]
-                if math.isnan(p1) or math.isnan(p0) or p0 <= 0:
+                    missing.append(inst.token)
+        got = self.minutes.price_at(missing, when) if missing else {}
+        out.update({t: p for t, p in got.items() if p})
+        return out, len(missing) - len(got)
+
+    def _day_refs(self, insts: list, days: int, quotes: dict) -> tuple[dict, int, int]:
+        """({token: (close `days` sessions back, its date)}, still loading, listed too recently)."""
+        now = datetime.now(IST)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        nse = begun("NSE", now)
+        same = lambda a, b: bool(a and b) and abs(a / b - 1) < 0.001
+        out: dict[int, tuple] = {}
+        f = self.files.table()
+        if f and nse:
+            # a holiday: prices still compare with the session before the last one
+            old = new = 0
+            for i in insts:
+                c, q = f.closes.get(i.symbol), quotes.get(i.token)
+                if i.exchange == "NSE" and i.kind == "EQ" and c and q:
+                    new += same(q[3], c[-1])
+                    old += not same(q[3], c[-1]) and same(q[3], c[-2])
+            nse = old <= new
+        rest, after = [], {}
+        for i in insts:
+            q = quotes.get(i.token)
+            in_today = nse if i.exchange != "MCX" else begun("MCX", now)
+            if days == 1 and in_today and q and q[3]:
+                out[i.token] = (q[3], None)    # the exchange's own previous close, live
+                continue
+            c = f.closes.get(i.symbol) if f and i.exchange == "NSE" and i.kind == "EQ" else None
+            if c and q:
+                last = len(c) - (1 if in_today else 2)   # the session before the one the price is from
+                ref = last - days + 1
+                fits = same(q[3], c[last]) or (not in_today and same(q[3], c[-1]))
+                if fits and in_today and q[2] and q[2] < c[last] * GAP:
+                    fits = False               # maybe a bonus or split today
+                if fits and ref >= f.clean_from.get(i.symbol, len(c)) and c[ref]:
+                    out[i.token] = (c[ref], f.sessions[ref])
                     continue
-                priced += 1
-                chg_pct = (p1 - p0) / p0 * 100
-                if direction == "up" and chg_pct < pct:
-                    continue
-                if direction == "down" and chg_pct > -pct:
-                    continue
-                if direction == "both" and abs(chg_pct) < pct:
-                    continue
-                close = self.prev_close.get(inst.token)
-                rows.append({
-                    "instrument": inst.to_dict(), "ltp": round(p1, 2), "ref_price": round(p0, 2),
-                    "change": round(p1 - p0, 2), "change_pct": round(chg_pct, 2),
-                    "day_change": round(p1 - close, 2) if close else None,
-                    "day_change_pct": round((p1 - close) / close * 100, 2) if close else None,
-                })
-            history = self.ts[head] - self.ts[oldest]
-            as_of = self.ts[head]
-        if direction == "down":
-            rows.sort(key=lambda r: r["change_pct"])
-        elif direction == "up":
-            rows.sort(key=lambda r: -r["change_pct"])
+            rest.append((i, in_today))
+        if rest and self.files.loading:
+            return out, len(rest), 0           # seconds away: don't queue thousands of history calls
+        bars = self.daily.get([i.token for i, _ in rest])
+        prior = {}
+        for i, in_today in rest:
+            b = bars.get(i.token)
+            if b is None:
+                continue
+            p = prior[i.token] = prior_closes(b, now, in_today)
+            q = quotes.get(i.token)
+            # fetched before today, and at odds with today: adjusted since for a split or bonus?
+            if in_today and p and q and (not same(q[3], p[-1][1]) or (q[2] and q[2] < p[-1][1] * GAP)) and now.timestamp() > midnight + 8 * 3600:
+                after[i.token] = midnight + 8 * 3600
+        if after:
+            ok = self.daily.get(list(after), after)
+            for t in after:
+                if t not in ok:
+                    del prior[t]
+        short = 0
+        for t, p in prior.items():
+            if len(p) < days:
+                short += 1
+            elif p[-days][1] > 0:
+                out[t] = (p[-days][1], p[-days][0])
+        return out, len(rest) - len(prior), short
+
+    def scan(self, universe: str, minutes: float, pct: float, direction: str = "up", days: int = 0,
+             since_open: bool = False, limit: int = 200) -> dict:
+        """Moved pct% in the last `minutes`, since today's open, or (days > 0) since the close `days` sessions ago."""
+        pct = max(float(pct), 0.0)
+        if direction not in ("up", "down", "both"):
+            raise ValueError("direction must be up, down or both")
+        insts = self.universe(universe)
+        if universe not in ALWAYS:
+            if time.time() - self._on_demand.get(universe, 0) > ON_DEMAND_TTL:
+                self._wake.set()
+            self._on_demand[universe] = time.time()
+        now, live = time.time(), self.data.streaming()
+        quotes = {}
+        for i in insts:
+            q = self._fresh(i.token, now, live)
+            if q:
+                quotes[i.token] = q
+        meta = {"universe": universe, "universe_size": len(insts), "pct": pct, "direction": direction, "loading": 0,
+                "too_new": 0, "error": None, "live": bool(live) and sum(t in live for t in quotes) >= 0.9 * len(quotes),
+                "as_of": max((q[1] for q in quotes.values()), default=None)}
+        known = [i for i in insts if i.token in quotes]
+        then: dict[int, tuple] = {}
+        if not quotes:
+            newest = max((q[1] for q in (self.now.get(i.token) for i in insts) if q), default=None)
+            meta["error"] = (f"no live prices{' since ' + datetime.fromtimestamp(newest, IST).strftime('%H:%M:%S') if newest else ' yet'}"
+                             + (f": {self.last_error}" if self.last_error else "")) if insts else None
+        elif since_open:
+            then = {t: (q[2], None) for t, q in quotes.items() if q[2]}
+        elif days > 0:
+            days = min(max(int(days), 1), MAX_DAYS)
+            then, meta["loading"], meta["too_new"] = self._day_refs(known, days, quotes)
+            if meta["loading"]:
+                meta["error"] = self.daily.error
         else:
-            rows.sort(key=lambda r: -abs(r["change_pct"]))
-        if then is not None:
-            meta.update(source="1-minute candles", loading=sum(1 for i in insts if i.token in self.px and i.token not in then),
-                        error=self.minutes.error or self.last_error)
-        return {**meta, "rows": rows[:limit], "matches": len(rows), "history_seconds": round(history),
-                "partial": partial, "priced": priced, "as_of": as_of}
+            minutes = min(max(float(minutes), 0.5), MAX_MINUTES)
+            got, meta["loading"] = self._then(known, now - minutes * 60)
+            then = {t: (p, None) for t, p in got.items()}
+            if meta["loading"]:
+                meta["error"] = self.minutes.error
+        if since_open:
+            meta["since_open"] = True
+        elif days > 0:
+            meta["days"] = days
+        else:
+            meta["minutes"] = minutes
+        rows, priced = [], 0
+        for inst in known:
+            ref = then.get(inst.token)
+            if not ref or not ref[0] or ref[0] <= 0:
+                continue
+            p0, day = ref
+            p1, _, _, close = quotes[inst.token]
+            priced += 1
+            chg_pct = (p1 - p0) / p0 * 100
+            if (direction == "up" and chg_pct < pct) or (direction == "down" and chg_pct > -pct) \
+                    or (direction == "both" and abs(chg_pct) < pct):
+                continue
+            rows.append({
+                "instrument": inst.to_dict(), "ltp": round(p1, 2), "ref_price": round(p0, 2), "ref_date": day,
+                "change": round(p1 - p0, 2), "change_pct": round(chg_pct, 2),
+                "day_change": round(p1 - close, 2) if close else None,
+                "day_change_pct": round((p1 - close) / close * 100, 2) if close else None,
+            })
+        rows.sort(key=lambda r: r["change_pct"] if direction == "down" else -r["change_pct"] if direction == "up" else -abs(r["change_pct"]))
+        return {**meta, "rows": rows[:limit], "matches": len(rows), "priced": priced}

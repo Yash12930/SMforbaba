@@ -9,7 +9,7 @@ A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, st
 - **Show** menus (watchlists, F&O, Movers, Positions, Holdings, futures buildup) pick what each row or table shows, remembered in the browser. Watchlist and F&O rows: change in rupees and/or %, a direction arrow, change from the previous close or today's open, open / high / low, previous close, volume, OI and bid / ask (on F&O rows, volume and OI are the future's)
 - **Positions and Orders** (sidebar tabs): live P&L, B / S, cancel, one-click exit (the server reads the position fresh and closes exactly what is open; the button stays off until positions refresh)
 - **Algo** on hover (watchlists, F&O, search, positions, orders): adds the instrument as a leg of the algo being edited, or of a new algo. A position is added as a held leg; an order as a new leg with its side and quantity
-- **Movers**: stocks (or commodities, or your watchlists) that moved X% or more in the last N minutes. You set X, N and the direction
+- **Movers**: stocks (or commodities, or your watchlists) that moved X% or more in the last N minutes or hours, since today's open, or since the close N sessions ago, live. You set X, N and the direction
 - **Baskets**: named lists of orders, executed together (buys first). Filled from the order ticket (**Add to basket**), **Basket** on hover in every sidebar row (a position as held, an order as placed, anything else 1 lot BUY), the Strategy Builder and Algos (**Save to basket**: every leg as written). Execute (and the Strategy Builder's basket order) checks every order first and sends nothing if one is invalid, listing each problem. Buys go first; if a buy is not placed, or is rejected right after, no sells are sent. The result lists each order as placed, failed, rejected or not sent. The basket shows Kite's margin for it (with the hedge benefit and, on the live desk, your open positions) against your available funds, and Execute warns when it is short. An algo rule can execute one
 - **Holdings**: your demat stocks with invested value, current value, total and day's P&L, updated live. While paper trading, it reads your real Kite holdings read-only and offers no Sell button
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, Kite's margin for the legs, and one-click basket orders. *Limit @ entry price* puts each leg's Entry on the tick (BUY down, SELL up); an empty or 0 Entry, or lots that aren't a whole number, block the order, and the confirmation shows each limit beside its LTP. **From positions** loads your open F&O positions as legs at their average price. Strategies can be saved, loaded and **compared** (up to 4: payoffs on one chart, figures side by side). While the market is shut, time stands at the last close (or the exchange's last tick, on a holiday), so the payoff and Greeks don't decay over a weekend. Open legs are valued at LTP and closed legs at their exit price, two ways: **P&L at entry** counts from each leg's Entry price (as if traded there); **Since saved** counts from each leg's LTP when the strategy was first saved (a leg keeps that price when saved again; a new leg gets the LTP then). Per leg: a what-if IV (empty = the market's), P&L, optional Greeks (**Leg Greeks**), ▶ to place that leg alone, ✓ to close it at an exit price (booked; it leaves the payoff) and ↺ to reopen it. **Strikes − / +** moves every open option leg one strike. The chart has ±1σ/±2σ lines to the first expiry, a **Table** of P&L at each strike step (target date and expiry) and **Premium**: the open option legs' combined premium through the last session (SELL +, BUY −). The target date runs to the first open leg's expiry. **Portfolio** lists saved strategies with saved date, booked P&L, P&L at entry and Since saved, refreshed every 5 s (strategies saved before this show Since saved as - until saved again)
@@ -56,8 +56,8 @@ To try the UI with no API keys, set `DATA_PROVIDER=mock` in `.env`. All prices a
 | `MARKET_PROTECTION_MAX` | % (default `20`) | With `quote`: the most the protection reaches past LTP (at least 5 ticks, never below Kite's band). A wider spread is not chased: the order may rest as a limit, and the log warns |
 | `FREEZE_QTY` | `NAME=units,...` | Exchange freeze quantity per underlying, over the built-in defaults (NSE / BSE index limits as of Dec 2026, in `backend/config.py`). `0` turns slicing off for one. Unlisted underlyings are never sliced |
 | `ALGO_INTERVAL` | seconds (default `1`) | How often running algos check their rules |
-| `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices |
-| `SCAN_MAX_MINUTES` | minutes (default `60`) | Longest look-back the Movers tab can use |
+| `SCAN_INTERVAL` | seconds (default `10`) | How often the Movers scanner samples prices over REST, behind its live stream |
+| `SCAN_MAX_MINUTES` | minutes (default `60`) | How far back Movers keeps every sample; older ones, up to a day, are kept one a minute |
 | `PAPER_PORT` | port (default `8001`, `0` = off) | When `BROKER` isn't `paper`, a paper desk on this port (see below) |
 | `DATA_DIR` | folder (default `data`) | Where the Kite login, watchlists, paper orders and algos are saved |
 
@@ -187,11 +187,12 @@ Safety model:
 
 ## Movers
 
-The **Movers** tab lists instruments that moved **X% or more in the last N minutes**. Pick the list (F&O stocks, all NSE stocks, MCX near-month futures, or everything in your watchlists), the direction (up, down or either), the percentage and the minutes (1–60). The settings are remembered.
+The **Movers** tab lists instruments that moved **X% or more** in the last N minutes or hours (up to 24 hours), since the close N sessions ago (up to 30), or since today's open. Pick the list (F&O stocks, all NSE stocks, MCX near-month futures, or everything in your watchlists), the direction and the percentage. The settings are remembered.
 
-- The server samples prices every `SCAN_INTERVAL` seconds from the moment it starts, whether or not the tab is open. F&O stocks, MCX and watchlists are always sampled. *All NSE stocks* (about 2,400 EQ-series lines and ETFs; bonds, SME and BE lines are left out) is sampled only while you use it, so its history starts when you first pick it.
-- Kite's `ohlc` endpoint is GET-only, with the instruments in the URL. Requests send instrument tokens and are split to keep the URL short; a very long URL gets HTTP 414. About 2,400 stocks take 3 requests.
-- Right after a restart there isn't N minutes of history yet. The tab says so, and compares against the oldest sample it has.
+- **Prices now** come from a second Kite websocket used only by Movers (Kite allows three per API key; orders are never priced from it), with a REST sample of the whole list every `SCAN_INTERVAL` seconds behind it. The newer one is used. The list is worked out again every 2 seconds, and the rows tick in between. If neither source is delivering, the rows are removed and the tab says since when; old prices are not shown.
+- **Prices N minutes ago** come from the server's own samples, saved in `data/movers` so a restart keeps them. Where the server was off at that time, Kite's 1-minute candle is fetched instead, about one stock a second; the tab says how many are loading, and those stocks are left out until then.
+- **Closes N sessions ago** come from NSE's daily price files (one small public file per session, kept in `data/nse_daily`). They aren't adjusted for splits and bonuses, so a stock that may have had one, and anything not on NSE, uses Kite's adjusted daily candles.
+- F&O stocks, MCX and watchlists are always followed. *All NSE stocks* (EQ-series lines and ETFs) is followed only while you use it, so its own samples start when you first pick it.
 - Click a row to open its chart. **B** / **S** open the order ticket, and **+** adds it to the open watchlist.
 
 ## How it works
@@ -210,7 +211,8 @@ backend/
   forward.py       each expiry's forward (put-call parity) and the market-implied rate
   analytics.py     OI / PCR / max pain history, futures buildup, IV smile and term structure
   algos.py         algo engine: legs, entry/exit rules, order tracking, data/algos.json
-  scanner.py       movers scanner: price samples in ring buffers, X% in N minutes
+  scanner.py       movers scanner: live prices against samples, candles or daily closes
+  dayfiles.py      NSE's daily price files
   expr/            custom conditions: formula.py (parser), functions.py (library), evaluator.py
 frontend/          plain HTML/CSS/ES modules, no build step
   js/chart.js      TradingView lightweight-charts candles
