@@ -67,6 +67,13 @@ def price_error(inst: Instrument, order_type: str, price, trigger_price) -> Opti
     return None
 
 
+def order_product(exchange: str, product: str) -> str:
+    """The product an order really goes in: CNC is for stocks, NRML for F&O / MCX; the other one is switched to the
+    right one."""
+    product, stock = str(product).upper(), exchange in ("NSE", "BSE")
+    return "NRML" if product == "CNC" and not stock else "CNC" if product == "NRML" and stock else product
+
+
 def max_order_qty(inst: Instrument) -> Optional[int]:
     """The most units one order on this contract may carry (its underlying's freeze quantity, down to whole
     lots), or None when there is no known limit."""

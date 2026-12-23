@@ -24,7 +24,7 @@ from .analytics import Analytics
 from .forward import current_rate, forward, parity_tokens
 from .greeks import IST, expiry_close, greeks, implied_vol, market_now, years_to_expiry
 from .hub import Client, TickHub
-from .models import order_slices, price_error
+from .models import order_product, order_slices, price_error
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
 from .algos import AlgoEngine, AlgoError
@@ -517,12 +517,7 @@ class BasketIn(BaseModel):
 
 
 def _product(inst, product: str) -> str:
-    """CNC is for stocks, NRML for F&O / MCX; the other one is switched to the right one."""
-    if product == "CNC" and inst.exchange not in ("NSE", "BSE"):
-        return "NRML"
-    if product == "NRML" and inst.exchange in ("NSE", "BSE"):
-        return "CNC"
-    return product
+    return order_product(inst.exchange, product)
 
 
 def _target(inst, desk: Desk):
