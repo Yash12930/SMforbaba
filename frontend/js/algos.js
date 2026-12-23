@@ -1119,7 +1119,9 @@ function makePanel(isAlerts) {
       ...(isAlerts && !a.legs.length ? [] : [a.state === "waiting" && !a.legs.some((l) => l.status === "open") ? stat("Combined P&L", "not entered", "muted", true)
         : a.state === "waiting" ? stat("Held P&L (waiting)", signed(a.pnl, 0), cls(a.pnl), true)
         : stat(a.state === "done" && !isAlerts ? "Realised P&L" : "Combined P&L", signed(a.pnl, 0), cls(a.pnl), true),
-      stat("Peak", a.peak != null ? signed(a.peak, 0) : "-")]),
+      stat("Peak", a.peak != null ? signed(a.peak, 0) : "-"),
+      // 0: it was never in loss
+      stat("Max loss", a.low == null ? "-" : a.low < 0 ? signed(a.low, 0) : "0", a.low < 0 ? "down" : "")]),
       isAlerts ? null : stat("Entry", listText(a.entry_rules || [], a.entry_join), "muted"),
       stat(isAlerts ? "Rules" : "Exit", listText(a.rules || [], a.exit_join), "muted"),
     ].filter(Boolean);

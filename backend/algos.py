@@ -424,7 +424,7 @@ class AlgoEngine:
     def _clean(self, body: dict, old: Optional[dict] = None) -> dict:
         a = dict(old) if old else {
             "id": uuid.uuid4().hex[:8], "state": "draft", "created": _now(), "legs": [], "log": [],
-            "pnl": 0.0, "peak": None, "realised": 0.0, "exit_reason": None, "started": None, "ended": None,
+            "pnl": 0.0, "peak": None, "low": None, "realised": 0.0, "exit_reason": None, "started": None, "ended": None,
             "_prev": {},
         }
         migrate(a)
@@ -554,7 +554,7 @@ class AlgoEngine:
             a = self.get(algo_id)
             if a.get("_busy"):
                 raise AlgoError(BUSY)
-            saved = copy.deepcopy({k: a.get(k) for k in ("legs", "pnl", "peak", "realised", "state", "orders")})
+            saved = copy.deepcopy({k: a.get(k) for k in ("legs", "pnl", "peak", "low", "realised", "state", "orders")})
             try:
                 return self._start(a)
             except AlgoError:
@@ -596,12 +596,15 @@ class AlgoEngine:
             a["orders"] = []
         if a["mode"] == "watch":
             self._watch_legs(a)
-            a.update(state="running", peak=a["pnl"] if self._pnl_complete(a) is not None else None)
+            first = a["pnl"] if self._pnl_complete(a) is not None else None
+            a.update(state="running", peak=first, low=first)
         elif resuming:
             self._refuse_if_exit_met(a)
             a["state"] = "running"
             if a["peak"] is None:
                 a["peak"] = a["pnl"]
+            if a.get("low") is None:
+                a["low"] = a["pnl"]
         else:
             held = [l for l in a["legs"] if l.get("held")]
             for l in a["legs"]:
@@ -612,7 +615,7 @@ class AlgoEngine:
                          adjusting=False, adjusted=False, adjust_failed=False, booked=0.0, adopted=False,
                          product=a["product"], unsent=False, exit_wait=False, part_sent=False)
                 l.pop("exit_qty", None)
-            a.update(state="waiting", pnl=0.0, peak=None, realised=0.0, exit_reason=None)
+            a.update(state="waiting", pnl=0.0, peak=None, low=None, realised=0.0, exit_reason=None)
             if held:
                 self._adopt_positions(a, held)
             legs_send = any(l["status"] == "pending" or l.get("adjust") for l in a["legs"])
@@ -725,7 +728,7 @@ class AlgoEngine:
         self._log(a, "Square off: exit rules set TRUE", "warn")
         if a["state"] == "waiting":  # no longer waits for entry: what it holds now is what the exit rules act on
             pnl = self._pnl(a)
-            a.update(state="running", pnl=pnl, peak=pnl)
+            a.update(state="running", pnl=pnl, peak=pnl, low=pnl)
         res = self._fire(a, "rules", [True] * len(a["rules"]), force=True)
         if res and res.startswith("stop: "):
             self._set_stopped(a, f"{res[6:]}. Open legs are left as they are")
@@ -822,7 +825,7 @@ class AlgoEngine:
                      product=prod)
         a["realised"] = 0.0
         a["pnl"] = self._pnl(a)
-        a["peak"] = None
+        a["peak"] = a["low"] = None
 
     def _watch_legs(self, a: dict) -> None:
         """An alert's legs, to follow their P&L: a position you hold as on Kite's Positions page, any other from
@@ -834,7 +837,7 @@ class AlgoEngine:
                      exit_order=None, exit_tries=0, note="", adopted=False, adjust=0, booked=0.0)
             l.pop("exit_qty", None)
             l.pop("final_pnl", None)
-        a.update(realised=0.0, exit_reason=None, peak=None)
+        a.update(realised=0.0, exit_reason=None, peak=None, low=None)
         held = [l for l in a["legs"] if l.get("held")]
         if held:
             self._adopt_positions(a, held)
@@ -881,7 +884,15 @@ class AlgoEngine:
         for l in a["legs"]:
             if l.get("adopted"):
                 l["final_pnl"] = round(broker.pop(l["token"], 0.0), 2)
-        return self._pnl(a, max_age=0)
+        pnl = self._pnl(a, max_age=0)
+        self._mark_low(a, pnl)
+        return pnl
+
+    @staticmethod
+    def _mark_low(a: dict, pnl: Optional[float]) -> None:
+        """The page's Max loss: the lowest P&L since entry, the exit's fills included."""
+        if pnl is not None and a.get("low") is not None:
+            a["low"] = min(a["low"], pnl)
 
     def _book(self, a: dict, l: dict, amount: float) -> None:
         """P&L booked on a leg this algo opened (an adopted leg's is in the broker's P&L column already)."""
@@ -1569,7 +1580,7 @@ class AlgoEngine:
                 self._finish(a, "entered; no exit rules, so positions are left as they are" if legs else "every rule has fired")
             else:
                 pnl = self._pnl(a)
-                a.update(state="running", pnl=pnl, peak=pnl)
+                a.update(state="running", pnl=pnl, peak=pnl, low=pnl)
                 self._log(a, "Entered; checking the exit rules" if legs else "Checking the exit rules")
             return
 
@@ -1582,6 +1593,7 @@ class AlgoEngine:
             pnl = a["pnl"] = self._pnl(a)
             if self._pnl_complete(a) is not None:
                 a["peak"] = pnl if a.get("peak") is None else max(a["peak"], pnl)
+                a["low"] = pnl if a.get("low") is None else min(a["low"], pnl)
             res = self._fire(a, "rules", self._rule_values(a, "rules"))
             if res and a["mode"] == "watch":
                 self._finish(a, res[6:])
@@ -1615,6 +1627,7 @@ class AlgoEngine:
                 self._orders_at = 0
                 return
             self._track(a)
+            self._mark_low(a, self._pnl_complete(a))
             open_legs = [l for l in a["legs"] if l["status"] == "open"]
             retry = [l for l in open_legs if l["exit_tries"] < MAX_EXIT_RETRIES]
             if retry:
