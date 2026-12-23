@@ -74,6 +74,17 @@ def _check_apart() -> None:
 if ACCOUNT:
     _check_apart()
 
+
+def account_ports() -> set[int]:
+    """The port of every account set up in this folder (.env and each .env.NAME)."""
+    ports = {PORT}
+    for f in ROOT.glob(".env*"):
+        if (f.name == ".env" or f.name.startswith(".env.")) and f.name != ".env.example":
+            v = (dotenv_values(f).get("PORT") or "8000").strip()
+            if v.isdigit():
+                ports.add(int(v))
+    return ports
+
 # Zerodha Kite Connect
 KITE_API_KEY = _env("KITE_API_KEY")
 KITE_API_SECRET = _env("KITE_API_SECRET")

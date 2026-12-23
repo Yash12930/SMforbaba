@@ -105,6 +105,7 @@ One running server is one account. Each further account gets its own settings fi
 2. At https://developers.kite.trade create an app for each account, with that account's Zerodha client ID and that redirect URL.
 3. Put each app's `KITE_API_KEY` and `KITE_API_SECRET` in its file. An account with the port or key of another file doesn't start. `ACCOUNT_NAME` in `.env` names the first account.
 4. `.\run.ps1` starts every account, each in its own minimized window. Run it again to start one that stopped; the running ones are left alone. `.\run.ps1 harsh` runs one account in the current window (`main` is the one in `.env`).
+   A login returns to the redirect URL saved for that Kite app. If it has another account's port, that account's server passes the login on to the right one, so that server must be running; with its own port it isn't needed.
 5. Log in to each account in its own browser profile: Kite's website remembers one login per profile.
 
 Close an account's window to stop it.

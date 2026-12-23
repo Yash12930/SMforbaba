@@ -185,6 +185,11 @@ def _finish_login(name: str, request_token: Optional[str]):
 
 @app.get("/api/auth/kite/callback")
 def kite_callback(request: Request):
+    port = request.query_params.get("port") or ""
+    if port and port != str(config.PORT):  # another account's login: its app's redirect URL has this server's port
+        if not port.isdigit() or int(port) not in config.account_ports():
+            raise HTTPException(400, f"login for port {port[:10]}, which no .env file here uses")
+        return RedirectResponse(str(request.url.replace(port=int(port))))
     return _finish_login("kite", request.query_params.get("request_token"))
 
 

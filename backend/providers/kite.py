@@ -73,7 +73,9 @@ class KiteProvider(Provider):
     def login_url(self) -> Optional[str]:
         if not config.KITE_API_KEY:
             raise ProviderError("Set KITE_API_KEY and KITE_API_SECRET in .env first")
-        return self.kite.login_url()
+        # Kite sends the login to the redirect URL saved for the app, whatever port that has, with these params added:
+        # the server there passes it on to this one (main.kite_callback)
+        return f"{self.kite.login_url()}&redirect_params=port%3D{config.PORT}"
 
     def complete_login(self, request_token: str) -> None:
         if not config.KITE_API_SECRET:
