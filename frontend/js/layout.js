@@ -5,12 +5,12 @@
 const KEY = "tab-layout";
 const NAMES = {
   watchlist: "Watchlist", positions: "Positions", holdings: "Holdings", orders: "Orders",
-  chart: "Chart", chain: "Option Chain", movers: "Movers", strategy: "Strategy Builder",
+  chart: "Chart", chain: "Option Chain", movers: "Movers", pairs: "Pairs", strategy: "Strategy Builder",
   analytics: "Analytics", algos: "Algos", alerts: "Alerts", baskets: "Baskets",
 };
 const DEFAULT = {
   left: ["watchlist", "positions", "holdings", "orders"],
-  right: ["chart", "chain", "movers", "strategy", "analytics", "algos", "alerts", "baskets"],
+  right: ["chart", "chain", "movers", "pairs", "strategy", "analytics", "algos", "alerts", "baskets"],
   active: { left: "watchlist", right: "chart" },
 };
 const PINNED = { chart: "right", strategy: "right", analytics: "right" };  // these only reorder within their side

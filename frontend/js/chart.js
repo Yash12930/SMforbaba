@@ -6,22 +6,26 @@ import { css, onTheme, alpha } from "./theme.js";
 import { openChain } from "./chain.js";
 import { showPanel } from "./layout.js";
 
-const IST = 19800; // seconds; lightweight-charts renders UTC, so shift times to show IST
-const STEP = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1D": 86400, "1W": 604800 };
+export const IST = 19800; // seconds; lightweight-charts renders UTC, so shift times to show IST
+export const STEP = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1D": 86400, "1W": 604800 };
 const SESSION_OPEN = 9 * 3600 + 15 * 60;
 let UP = "#1fb94a", DOWN = "#eb6263";
 const volColor = (b) => alpha(b.close >= b.open ? UP : DOWN, 0.35);
 
-// the chart's colours from the theme (CSS variables); bars and volume are recoloured too
+// a lightweight-chart's colours, and its candles', from the theme (CSS variables)
+export const themeOptions = () => ({
+  layout: { background: { type: "solid", color: css("--bg") }, textColor: css("--muted") },
+  grid: { vertLines: { color: css("--chart-grid") }, horzLines: { color: css("--chart-grid") } },
+  rightPriceScale: { borderColor: css("--border") },
+  timeScale: { borderColor: css("--border") },
+});
+export const candleColors = () => ({ upColor: css("--up"), downColor: css("--down"), wickUpColor: css("--up"), wickDownColor: css("--down") });
+
+// bars and volume are recoloured too
 function applyTheme() {
   UP = css("--up"); DOWN = css("--down");
-  chart.applyOptions({
-    layout: { background: { type: "solid", color: css("--bg") }, textColor: css("--muted") },
-    grid: { vertLines: { color: css("--chart-grid") }, horzLines: { color: css("--chart-grid") } },
-    rightPriceScale: { borderColor: css("--border") },
-    timeScale: { borderColor: css("--border") },
-  });
-  candleSeries.applyOptions({ upColor: UP, downColor: DOWN, wickUpColor: UP, wickDownColor: DOWN });
+  chart.applyOptions(themeOptions());
+  candleSeries.applyOptions(candleColors());
   const key = current && `${current.token}:${interval}`;
   const c = key && cache.get(key);
   if (c && lastBar) {  // volume bars carry their own colour
@@ -79,7 +83,7 @@ export function initChart(niftyInst, sensexInst = null) {
       load();
     }));
   document.getElementById("chart-nifty").addEventListener("click", () => showInstrument(defaultInst));
-  initSearch();
+  instrumentSearch(document.getElementById("chart-q"), document.getElementById("chart-results"), showInstrument);
   document.getElementById("chart-buy").addEventListener("click", () => current && openTicket(current, "BUY"));
   document.getElementById("chart-sell").addEventListener("click", () => current && openTicket(current, "SELL"));
 
@@ -96,11 +100,10 @@ export function initChart(niftyInst, sensexInst = null) {
 }
 
 // any instrument: type a name, pick from the list (arrow keys and Enter work too)
-function initSearch() {
-  const input = document.getElementById("chart-q"), box = document.getElementById("chart-results");
+export function instrumentSearch(input, box, onPick) {
   let timer = null, results = [], sel = 0;
   const close = () => { box.classList.add("hidden"); results = []; };
-  const pick = (i) => { close(); input.value = ""; input.blur(); showInstrument(i); };
+  const pick = (i) => { close(); input.value = ""; input.blur(); onPick(i); };
   const draw = () => {
     box.replaceChildren(...(results.length ? results.map((i, k) => el("div", { class: `res ${k === sel ? "sel" : ""}`, onmousedown: (e) => { e.preventDefault(); pick(i); } },
       el("span", { class: "kind" }, i.kind), el("span", { class: "sym" }, instLabel(i)), el("span", { class: "muted" }, i.exchange)))
@@ -203,7 +206,7 @@ function draw(rows, resetView) {
 }
 
 // the day number (since 1970, a Thursday) of the week's Monday
-function mondayOf(tsShifted) {
+export function mondayOf(tsShifted) {
   const day = Math.floor(tsShifted / 86400);
   return day - ((day + 3) % 7);
 }

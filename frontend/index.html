@@ -260,6 +260,25 @@
         <div class="scroll" style="flex:1; min-height:0; overflow:auto"><table class="grid" id="mv-table"></table></div>
       </section>
 
+      <!-- pairs: two instruments, their ratio and their correlation -->
+      <section class="view" id="view-pairs">
+        <div class="toolbar">
+          <div class="chart-search"><input class="field" id="pr-a" placeholder="First instrument" autocomplete="off"><div class="search-results hidden" id="pr-a-results"></div></div>
+          <span class="muted">÷</span>
+          <div class="chart-search"><input class="field" id="pr-b" placeholder="Second instrument" autocomplete="off"><div class="search-results hidden" id="pr-b-results"></div></div>
+          <button class="btn small" id="pr-swap" title="Swap the two">⇄</button>
+          <div class="seg" id="pr-intervals">
+            <button data-iv="5m">5m</button><button data-iv="15m">15m</button><button data-iv="1h">1h</button><button data-iv="1D">1D</button><button data-iv="1W">1W</button>
+          </div>
+          <label class="pr-win" title="Bars in the rolling correlation, mean and SD">Window <input class="field num" id="pr-window" type="number" min="5" max="500" step="1"></label>
+          <label class="pr-win">Correlate <span class="seg" id="pr-basis"><button data-b="returns" title="Bar-to-bar returns">Returns</button><button data-b="prices" title="Closing prices">Prices</button></span></label>
+          <div class="spacer"></div>
+          <span class="muted" id="pr-status" style="font-size:12px"></span>
+        </div>
+        <div class="stats"><div id="pr-stats"></div><div class="spacer"></div><label class="pr-win">View <span class="seg" id="pr-view"><button data-v="all">All</button><button data-v="a">First</button><button data-v="b">Second</button><button data-v="ratio">Ratio</button><button data-v="corr">Correlation</button></span></label></div>
+        <div class="pr-charts" id="pr-charts"></div>
+      </section>
+
       <section class="view" id="view-holdings">
         <div class="wl-tools hidden" id="hold-tools"></div>
         <div class="wl-body hidden" id="hold-body"></div>

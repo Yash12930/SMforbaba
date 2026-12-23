@@ -11,6 +11,7 @@ import { initOrders, setOrderMode, refreshOrders, refreshPositions } from "./ord
 import { initAlgos } from "./algos.js";
 import { initHoldings, refreshHoldings } from "./holdings.js";
 import { initMovers, setMoversActive } from "./movers.js";
+import { initPairs, setPairsActive } from "./pairs.js";
 import { initBaskets, refreshBaskets } from "./baskets.js";
 import { initSplitters } from "./split.js";
 import { initLayout, visiblePanels } from "./layout.js";
@@ -126,6 +127,7 @@ async function start(s) {
   await initAlgos();
   initHoldings();
   await initMovers();
+  initPairs();
   await initBaskets();
   ready = true;
   panelsShown(visiblePanels());
@@ -137,6 +139,7 @@ const ON_SHOW = {
   chain: (on) => setChainActive(on),
   movers: (on) => setMoversActive(on),
   analytics: (on) => setAnalyticsActive(on),
+  pairs: (on) => setPairsActive(on),
   holdings: (on) => on && refreshHoldings(),
   baskets: (on) => on && refreshBaskets(),
   positions: (on) => on && refreshPositions(),

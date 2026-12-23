@@ -25,6 +25,7 @@ from .forward import current_rate, forward, parity_tokens
 from .greeks import IST, expiry_close, greeks, implied_vol, market_now, years_to_expiry
 from .hub import Client, TickHub
 from .models import order_product, order_slices, price_error
+from .pairs import Pairs
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
 from .algos import AlgoEngine, AlgoError
@@ -139,6 +140,7 @@ def _ensure_quotes(tokens: list[int]) -> None:
 
 fwdmod.RATE = fwdmod.MarketRate(lambda: data)
 analytics = Analytics(data, hub, _ensure_quotes)
+pairs = Pairs(data)
 
 
 # -- status & auth ------------------------------------------------------------
@@ -279,6 +281,27 @@ def candles(token: int, interval: str = "5m"):
         raise HTTPException(502, f"candles unavailable from {data.name}: {e}")
     data.subscribe([token])
     return {"instrument": inst.to_dict(), "interval": interval, "candles": rows}
+
+
+@app.get("/api/pair")
+def pair(a: str, b: str, interval: str = "1D"):
+    """Two instruments (by key, e.g. RELIANCE|EQ) on the bars they share, plus their daily closes."""
+    _require_ready()
+    if interval not in CANDLE_LOOKBACK:
+        raise HTTPException(400, f"interval must be one of {list(CANDLE_LOOKBACK)}")
+    insts = []
+    for k in (a, b):
+        inst = data.instruments.by_key.get(k)
+        if not inst:
+            raise HTTPException(404, f"{k.split('|')[0]} is not listed")
+        insts.append(inst)
+    try:
+        out = pairs.series(*insts, interval, CANDLE_LOOKBACK[interval], _weekly)
+    except Exception as e:
+        log.warning("pair candles failed: %s", e)
+        raise HTTPException(502, f"candles unavailable from {data.name}: {e}")
+    _ensure_quotes([i.token for i in insts])
+    return {"a": insts[0].to_dict(), "b": insts[1].to_dict(), "interval": interval, **out}
 
 
 # -- option chain -------------------------------------------------------------
