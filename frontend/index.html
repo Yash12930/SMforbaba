@@ -115,6 +115,7 @@
       <section class="view" id="view-strategy">
         <div class="strat">
           <div class="strat-left">
+            <div class="st-half">
             <div class="section">
               <h3>Templates</h3>
               <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center">
@@ -147,6 +148,8 @@
                 <button class="btn small" id="st-clear">Clear</button>
               </div>
             </div>
+            </div>
+            <div class="st-half">
             <div class="section">
               <h3>Summary</h3>
               <div class="summary" id="st-summary"></div>
@@ -163,11 +166,14 @@
               <button class="btn" id="st-save-basket">Save to basket</button>
               <button class="btn primary" id="st-place">Place basket</button>
             </div>
+            </div>
           </div>
           <div class="splitter" data-split="strategy" data-var="--st-left" data-cap="0.68" data-min="300" data-min-after="280"></div>
+          <div class="splitter h" data-split="strategy-h" data-var="--st-top" data-cap="0.75" data-min="120" data-min-after="160"></div>
           <div class="strat-right">
             <div class="sliders">
               <div class="seg" id="st-views"><button data-v="payoff" class="on">Payoff</button><button data-v="table">Table</button><button data-v="premium" title="Combined premium of the open legs through the last session">Premium</button></div>
+              <label class="st-pos">Graph <span class="seg" id="st-layout"><button data-l="side">Side</button><button data-l="bottom">Bottom</button></span></label>
               <label>Target date <input type="range" id="st-days" min="0" max="0" value="0"> <span class="num" id="st-days-v">T+0</span></label>
               <label>IV shift <input type="range" id="st-ivshift" min="-50" max="50" value="0"> <span class="num" id="st-ivshift-v">+0%</span></label>
               <label>Range <input type="range" id="st-range" min="2" max="20" value="6"> <span class="num" id="st-range-v">±6%</span></label>
@@ -206,7 +212,7 @@
         <div class="toolbar">
           <button class="btn primary small" id="al-new">+ New algo</button>
           <span class="muted" id="al-summary" style="font-size:12px"></span>
-          <button class="btn small" id="al-sound" title="Sounds when an algo's condition is met, an order is sent or filled, or something fails. Click to turn on or off."></button>
+          <button class="btn small snd-btn" title="Sounds when a rule is met, an order is sent or filled, or something fails. Click to turn on or off."></button>
           <span class="muted" style="font-size:12px">List</span>
           <div class="seg" id="al-layout" title="Where the algo list sits"><button data-l="side">Side</button><button data-l="top">Top</button></div>
           <div class="spacer"></div>
@@ -215,6 +221,23 @@
           <div class="algo-list" id="al-list"></div>
           <div class="splitter" data-split="algos" data-var="--al-list-w" data-cap="0.45" data-min="180" data-min-after="300"></div>
           <div class="algo-detail" id="al-detail"></div>
+        </div>
+      </section>
+
+      <!-- alerts: the algos' rules, notifications only -->
+      <section class="view" id="view-alerts">
+        <div class="toolbar">
+          <button class="btn primary small" id="at-new">+ New alert</button>
+          <span class="muted" id="at-summary" style="font-size:12px"></span>
+          <button class="btn small snd-btn" title="Sounds when a rule is met, an order is sent or filled, or something fails. Click to turn on or off."></button>
+          <span class="muted" style="font-size:12px">List</span>
+          <div class="seg" id="at-layout" title="Where the alert list sits"><button data-l="side">Side</button><button data-l="top">Top</button></div>
+          <div class="spacer"></div>
+        </div>
+        <div class="algo-split">
+          <div class="algo-list" id="at-list"></div>
+          <div class="splitter" data-split="alerts" data-var="--al-list-w" data-cap="0.45" data-min="180" data-min-after="300"></div>
+          <div class="algo-detail" id="at-detail"></div>
         </div>
       </section>
 

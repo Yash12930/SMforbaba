@@ -15,6 +15,7 @@ A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, st
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, Kite's margin for the legs, and one-click basket orders. *Limit @ entry price* puts each leg's Entry on the tick (BUY down, SELL up); an empty or 0 Entry, or lots that aren't a whole number, block the order, and the confirmation shows each limit beside its LTP. **From positions** loads your open F&O positions as legs at their average price. Strategies can be saved, loaded and **compared** (up to 4: payoffs on one chart, figures side by side). While the market is shut, time stands at the last close (or the exchange's last tick, on a holiday), so the payoff and Greeks don't decay over a weekend. Open legs are valued at LTP and closed legs at their exit price, two ways: **P&L at entry** counts from each leg's Entry price (as if traded there); **Since saved** counts from each leg's LTP when the strategy was first saved (a leg keeps that price when saved again; a new leg gets the LTP then). Per leg: a what-if IV (empty = the market's), P&L, optional Greeks (**Leg Greeks**), ▶ to place that leg alone, ✓ to close it at an exit price (booked; it leaves the payoff) and ↺ to reopen it. **Strikes − / +** moves every open option leg one strike. The chart has ±1σ/±2σ lines to the first expiry, a **Table** of P&L at each strike step (target date and expiry) and **Premium**: the open option legs' combined premium through the last session (SELL +, BUY −). The target date runs to the first open leg's expiry. **Portfolio** lists saved strategies with saved date, booked P&L, P&L at entry and Since saved, refreshed every 5 s (strategies saved before this show Since saved as - until saved again)
 - **Analytics**: OI and change in OI by strike, PCR and max pain through the session, OI of chosen contracts through the session, the IV smile and ATM IV term structure, and futures long / short buildup (price change against OI change since the previous session)
 - **Algos**: a few legs (positions you already hold, or new trades) plus entry and exit rules, such as "square everything off when the combined profit reaches ₹1,000" (`ALGOPNL() >= 1000`). The server watches them and places the orders itself. Rules are formulas written with a function library, joined by AND or OR (`RSI("NIFTY","5m") > 70`, `CROSSUP(EMA("NIFTY","5m",9), EMA("NIFTY","5m",21))` …)
+- **Alerts**: the same rules and formulas, but they only notify; no order is ever sent
 - **Data provider**: **Zerodha Kite Connect** (`kiteconnect`), plus a **mock** feed that works with no keys
 - **Paper trading by default**: real orders only go out when you explicitly enable them
 
@@ -78,7 +79,9 @@ To send real orders through Kite, set `BROKER=kite` and `ALLOW_LIVE_ORDERS=true`
 
 The Algos list sits on the left or as a row of tabs on top (**List: Side / Top** in the Algos toolbar; remembered).
 
-Drag the thin lines between panels to resize them: the watchlist sidebar, the Algos list, and the Strategy Builder's two halves. Sizes are remembered in the browser as a share of the window, so they hold at any zoom. Double-click a line to reset it.
+**Graph: Side / Bottom** in the Strategy Builder puts the graph beside the legs or below them (remembered).
+
+Drag the thin lines between panels to resize them: the watchlist sidebar, the Algos and Alerts lists, and the Strategy Builder's two halves. Sizes are remembered in the browser as a share of the window, so they hold at any zoom. Double-click a line to reset it.
 
 If Kite's live prices stop, the header shows **PRICES STOPPED** with the time. Algo rules run on those same prices, so a stop loss can't react until they are back.
 
@@ -112,13 +115,12 @@ Kite accepts orders only from the static IP registered for the account.
 
 The **Algos** tab is where you automate entries and exits. An algo is a set of legs plus entry and exit rules. The server runs it every second from the live Kite feed. It keeps running when the browser tab is closed, and an active algo resumes after a server restart.
 
-1. **+ New algo**, then pick a type:
-   - **Enter new trades**: add legs with **+ Add instrument** (search, then B or S). The algo places the legs' orders itself at entry. **+ From basket** adds a basket's orders as legs (at market, in the algo's product). You can also add positions you already hold with **+ From my positions**; they are adopted at Start, and their P&L is Kite's P&L column for those contracts (today's closed trades in them plus what is open), live. Every leg's order is sent at entry exactly as typed, held or not; a held leg also counts what you already hold in the algo's P&L. Legs are optional when a rule sends orders or executes a basket.
+1. **+ New algo**:
+   - Add legs with **+ Add instrument** (search, then B or S). The algo places the legs' orders itself at entry. **+ From basket** adds a basket's orders as legs (at market, in the algo's product). You can also add positions you already hold with **+ From my positions**; they are adopted at Start, and their P&L is Kite's P&L column for those contracts (today's closed trades in them plus what is open), live. Every leg's order is sent at entry exactly as typed, held or not; a held leg also counts what you already hold in the algo's P&L. Legs are optional when a rule sends orders or executes a basket.
 
-     Each leg has its own product: a new leg the algo's, a held leg the product of the position it adopts (held in several: the algo's product, else the largest; the log says which). Its entry order, exit and a rule's order on it go in that product. Product and type can't change while the algo runs or holds legs. Leg orders go out buys first; if a BUY can't be placed, the SELL legs are not sent and the algo stops. The same contract can't be a leg twice (one held leg and one new leg is allowed).
+     Each leg has its own product: a new leg the algo's, a held leg the product of the position it adopts (held in several: the algo's product, else the largest; the log says which). Its entry order, exit and a rule's order on it go in that product. Product can't change while the algo runs or holds legs. Leg orders go out buys first; if a BUY can't be placed, the SELL legs are not sent and the algo stops. The same contract can't be a leg twice (one held leg and one new leg is allowed).
 
      The Status column shows the plan for each leg before you start, and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
-   - **Watch only (no orders)**: an alert. Its rules only alert (a message, a chime, and a desktop notification if the tab is in the background); nothing is ever sent to the broker. A rule set to *alert, and close every leg* marks the legs closed at their last price. A rule set to *alert: these orders* or *alert: a basket* names the orders it would send, and can fire up to N times. Legs are optional: any instruments, including ones you don't hold, with P&L counted from the prices at Start. A watch-only algo has no entry rules. Switch the same algo to **Enter new trades** and those rules send for real.
 
    In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then options closest to the money for the expiry picked in the dropdown (nearest by default). Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`). An expiry can also be typed, here and in the sidebar search: `JAN`, `5 JAN`, `05JAN`.
 2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. Boxes are kept as typed, never rounded: lots that aren't a whole number (1.9), a Qty that isn't a whole number of lots, or a LIMIT / SL price or trigger that is empty, 0 or off the instrument's tick turn red and block Save and Start, naming the leg (rule orders and basket items too).
@@ -174,13 +176,24 @@ You don't have to type instrument names. Under the formula box:
 
 Instruments can be written as `"NIFTY"`, `"SENSEX"`, `"RELIANCE"` (NSE), `"BSE:RELIANCE"`, `"NIFTY FUT"`, `"SENSEX 85000 CE"` (nearest expiry) or an exact Kite symbol such as `"NFO:NIFTY26DEC26000CE"` or `"BFO:SENSEX..."`.
 
-**Sounds.** Every algo event makes a sound, on whichever tab of the page is open:
-- **Rule met:** a rising chime, played twice. A message appears, and a desktop notification if the tab is in the background. Both disappear after `NOTIFY_SECONDS`; the algo's log keeps every event.
+### Alerts
+
+The **Alerts** tab has the algos' rules and formulas, but a TRUE rule only notifies: a message, a chime, and a desktop notification when the page isn't in front. No order is ever sent, and an alert can't be turned into an algo. The server checks the rules every second, also with the page closed; notifications need the page open in a browser (the alert's Activity log keeps every one).
+
+- **+ New alert**, write the rule, **Start**. Rules are joined by OR (each notifies on its own) or AND (one notification when all are TRUE).
+- **notify up to N time(s)**: after notifying, a rule waits for its condition to go FALSE before it can notify again. The alert is done once every rule has used its times, or after a rule set to **then stop the alert**. **Start** arms it again.
+- **notify, naming these orders / a basket** lists them in the notification. They are not sent.
+- **Legs** are optional, for `ALGOPNL()` and `ALGOPEAK()`: a position you hold counts Kite's P&L column, any other instrument (indices too) its P&L from the price at Start. `PNL()` is the P&L of all your positions, `PNL("symbol")` of one, without legs.
+
+Watch-only algos from before are in this tab.
+
+**Sounds.** Every algo and alert event makes a sound, on whichever tab of the page is open:
+- **Rule met:** a rising chime, played twice. A message appears, and a desktop notification if the page isn't in front. Both disappear after `NOTIFY_SECONDS`; the algo's log keeps every event.
 - **Order sent:** two short beeps.
 - **Order filled:** one high ping.
 - **Order failed or refused:** a low buzz, with an error message.
 
-**🔔 Sound on / 🔕 Sound off** in the Algos toolbar turns them off and on; turning them on plays a sample. Browsers only allow sound after you've clicked somewhere on the page once.
+**🔔 Sound on / 🔕 Sound off** in the Algos and Alerts toolbars turns them off and on; turning them on plays a sample. Browsers only allow sound after you've clicked somewhere on the page once.
 
 **Older algos** are converted on load: the old entry types and built-in exit rules become the formulas above, joined by OR. The per-leg stop and the group A vs B rule no longer exist; the algo's log says when one was dropped.
 

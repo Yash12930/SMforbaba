@@ -26,7 +26,8 @@ function setup(h) {
   h.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
-    const panel = h.previousElementSibling;
+    let panel = h.previousElementSibling;
+    while (panel.classList.contains("splitter")) panel = panel.previousElementSibling;  // two handles, one shown at a time
     const start = vertical ? e.clientY : e.clientX;
     const size0 = vertical ? panel.getBoundingClientRect().height : panel.getBoundingClientRect().width;
     const total = vertical ? box.clientHeight : box.clientWidth;

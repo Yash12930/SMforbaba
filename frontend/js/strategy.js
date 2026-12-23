@@ -313,6 +313,15 @@ export async function initStrategy() {
     renderAll();
   });
 
+  // the graph beside the legs, or below them; remembered
+  const pos = document.getElementById("st-layout");
+  const setPos = (l) => {
+    localStorage.setItem("st-layout", l);
+    document.querySelector(".strat").classList.toggle("bottom", l === "bottom");
+    pos.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.l === l));
+  };
+  pos.addEventListener("click", (e) => { if (e.target.dataset.l) setPos(e.target.dataset.l); });
+  setPos(localStorage.getItem("st-layout") === "bottom" ? "bottom" : "side");
   const canvas = document.getElementById("payoff");
   new ResizeObserver(() => draw()).observe(canvas.parentElement);
   onTheme(() => draw());
