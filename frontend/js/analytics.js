@@ -237,7 +237,7 @@ function renderOi() {
       { name: byChg ? "PE OI change" : "PE OI", color: PE, values: rows.map((r) => (byChg ? chg(r.pe) : r.pe?.oi ?? null)) },
     ],
     yFmt: byChg ? signedNum : compactNum, yAxisFmt: compactNum,
-    marks: [{ x: d.spot, label: `Spot ${Math.round(d.spot)}` }],
+    marks: [{ x: d.spot, label: `Spot ${fixed(d.spot)}` }],
     empty: byChg ? "Loading the previous session's OI…" : "No OI",
   });
 
@@ -249,7 +249,7 @@ function renderOi() {
     series: [
       { name: "Max pain", color: CE, step: true, points: it ? it.times.map((t, i) => [t, it.max_pain[i]]) : [] },
       { name: "Spot", color: PE, points: it ? it.spot : [] },
-    ], yFmt: (v) => fixed(v, 2), yAxisFmt: (v) => Math.round(v), empty: wait });
+    ], yFmt: (v) => fixed(v, 2), yAxisFmt: (v) => +v.toFixed(2), empty: wait });
 
   // the tracked contracts (PE dashed)
   const strikeSel = $("an-track-strike");
@@ -305,15 +305,15 @@ async function loadVol() {
       const sm = d.smile.find((x) => x.expiry === s.expiry);
       return { name: expiryLabel(s.expiry), color: PALETTE[s.slot], points: sm ? sm.points.map((p) => [p.strike, p.iv]) : [] };
     }),
-    yFmt: iv, yAxisFmt: (v) => `${+v.toFixed(2)}%`, marks: d.spot ? [{ x: d.spot, label: `Spot ${Math.round(d.spot)}` }] : [],
+    yFmt: iv, yAxisFmt: (v) => `${+v.toFixed(2)}%`, marks: d.spot ? [{ x: d.spot, label: `Spot ${fixed(d.spot)}` }] : [],
     empty: "Pick an expiry",
   });
   const byDte = new Map(d.term.map((t) => [t.dte, t]));
   charts.term.set({
     kind: "line", xName: "Days to expiry",
     series: [{ name: "ATM IV", color: CE, dots: true, points: d.term.filter((t) => t.iv != null).map((t) => [t.dte, t.iv]) }],
-    xFmt: (v) => { const t = byDte.get(v); return t ? `${expiryLabel(t.expiry)} · ${v.toFixed(1)}d` : `${v.toFixed(1)}d`; },
-    xTickFmt: (v) => `${Math.round(v)}d`, yFmt: iv, yAxisFmt: (v) => `${+v.toFixed(2)}%`, empty: "No IVs",
+    xFmt: (v) => { const t = byDte.get(v); return t ? `${expiryLabel(t.expiry)} · ${v.toFixed(2)}d` : `${v.toFixed(2)}d`; },
+    xTickFmt: (v) => `${+v.toFixed(2)}d`, yFmt: iv, yAxisFmt: (v) => `${+v.toFixed(2)}%`, empty: "No IVs",
   });
 }
 

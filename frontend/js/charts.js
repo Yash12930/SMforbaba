@@ -39,9 +39,9 @@ export const istTime = (ts) => new Date(ts * 1000).toLocaleTimeString("en-IN", {
 
 export function compactNum(v) {
   const a = Math.abs(v);
-  if (a >= 1e7) return `${(v / 1e7).toFixed(a >= 1e8 ? 0 : 1)}Cr`;
-  if (a >= 1e5) return `${(v / 1e5).toFixed(a >= 1e6 ? 0 : 1)}L`;
-  if (a >= 1e3) return `${(v / 1e3).toFixed(a >= 1e4 ? 0 : 1)}K`;
+  if (a >= 1e7) return `${(v / 1e7).toFixed(2)}Cr`;
+  if (a >= 1e5) return `${(v / 1e5).toFixed(2)}L`;
+  if (a >= 1e3) return `${(v / 1e3).toFixed(2)}K`;
   return `${+v.toFixed(2)}`;
 }
 

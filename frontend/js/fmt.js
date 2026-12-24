@@ -4,23 +4,23 @@ const inr0 = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
 export const px = (v) => (v == null || Number.isNaN(v) ? "-" : inr.format(v));
 export const int = (v) => (v == null ? "-" : inr0.format(v));
 export const pct = (v) => (v == null ? "-" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
-export const signed = (v, d = 2) => (v == null ? "-" : `${v >= 0 ? "+" : ""}${inr.format(+v.toFixed(d))}`);
+export const signed = (v) => (v == null ? "-" : `${v >= 0 ? "+" : ""}${inr.format(+v.toFixed(2))}`);
 export const cls = (v) => (v == null || v === 0 ? "" : v > 0 ? "up" : "down");
 export const fixed = (v, d = 2) => (v == null ? "-" : Number(v).toFixed(d));
 
-// 12,34,567 -> 12.35L ; 1.2Cr
+// 12,34,567 -> 12.35L ; 1.16Cr ; 4.20K
 export function compact(v) {
   if (v == null) return "-";
   const a = Math.abs(v);
   if (a >= 1e7) return (v / 1e7).toFixed(2) + "Cr";
   if (a >= 1e5) return (v / 1e5).toFixed(2) + "L";
-  if (a >= 1e3) return (v / 1e3).toFixed(1) + "K";
+  if (a >= 1e3) return (v / 1e3).toFixed(2) + "K";
   return String(Math.round(v));
 }
 
 export function money(v) {
   if (v == null || !Number.isFinite(v)) return v > 0 ? "Unlimited" : v < 0 ? "Unlimited" : "-";
-  return `₹${inr0.format(Math.round(v))}`;
+  return `₹${inr.format(v)}`;
 }
 
 export function expiryLabel(iso) {

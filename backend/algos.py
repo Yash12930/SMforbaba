@@ -159,12 +159,12 @@ def _order_type(x: dict, what: str, tick: float = 0) -> tuple[str, float, float]
 
 def _type_text(x: dict) -> str:
     t = x.get("order_type") or "MARKET"
-    return ("" if t == "MARKET" else f" LIMIT @ {x['price']:g}" if t == "LIMIT"
-            else f" SL @ {x['price']:g} trg {x['trigger_price']:g}" if t == "SL" else f" SL-M trg {x['trigger_price']:g}")
+    return ("" if t == "MARKET" else f" LIMIT @ {x['price']:.2f}" if t == "LIMIT"
+            else f" SL @ {x['price']:.2f} trg {x['trigger_price']:.2f}" if t == "SL" else f" SL-M trg {x['trigger_price']:.2f}")
 
 
 def _num(v) -> str:
-    return f"{float(v):g}"
+    return f"{float(v):.10g}"  # plain :g keeps 6 digits: 26150.25 would become 26150.2
 
 
 def migrate(a: dict) -> list[str]:

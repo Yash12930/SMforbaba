@@ -118,7 +118,7 @@ function render(d) {
     stat("ATM IV", d.atm_iv ? `${d.atm_iv.toFixed(2)}%` : "-"),
     stat("PCR (OI)", d.pcr ?? "-", d.pcr == null ? "" : d.pcr >= 1 ? "up" : "down"),
     stat("Max pain", d.max_pain ?? "-"),
-    stat("Days to expiry", d.dte.toFixed(1)),
+    stat("Days to expiry", d.dte.toFixed(2)),
     stat("Lot size", d.multiplier > 1 ? `${d.lot_size} × ${d.multiplier}` : d.lot_size),
   );
 
@@ -228,7 +228,7 @@ function update(d) {
         } else if (c.k === "volume") {
           td.textContent = compact(v);
         } else if (c.k === "iv") {
-          td.textContent = v == null ? "-" : v.toFixed(1);
+          td.textContent = v == null ? "-" : v.toFixed(2);
         } else if (c.k === "gamma") {
           td.textContent = v == null ? "-" : v.toFixed(4);
         } else {

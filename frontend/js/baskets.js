@@ -18,7 +18,7 @@ export const basketDirty = (id) => B.dirty && B.form?.id === id;
 export const saveBasketEdits = async (id) => (basketDirty(id) ? save(true) : true);
 
 // ---------------------------------------------------------------- margin (from Kite)
-const rupees = (v) => `₹${int(Math.round(v))}`;
+const rupees = (v) => `₹${px(v)}`;
 const bodyOf = (it) => ({ token: Number(it.token ?? it.instrument?.token), side: it.side, qty: Number(it.qty) || 0, product: it.product,
   order_type: it.order_type, price: Number(it.price) || 0, trigger_price: Number(it.trigger_price) || 0 });
 

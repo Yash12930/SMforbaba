@@ -1,7 +1,7 @@
 // Watchlists (user lists + the F&O universe) and instrument search.
 import { api, Feed, emit, showChart } from "./api.js";
 import { px, pct, cls, el, instLabel, toast, flash, expiryLabel, icon, compact } from "./fmt.js";
-import { getShown, showButton, signedPx } from "./show.js";
+import { getShown, showButton, sortButton, signedPx } from "./show.js";
 import { openTicket, algoButton, basketButton, basketItem, chartButton } from "./orders.js";
 import { addToBasket } from "./baskets.js";
 import { addToAlgo } from "./algos.js";
@@ -30,8 +30,62 @@ const SHOW_OPTS = [
 let show = getShown("watchlist", SHOW_OPTS);
 const showBtn = () => showButton("watchlist", SHOW_OPTS, (v) => { show = v; render(); });
 
+// ---- sorting: one order per list (and F&O), remembered; it follows the live prices ----
+// a row r: {node, name, inst, lot, futTok, n: its place in the list's own order}; F&O volume and OI are the future's
+const tickOf = (r) => Feed.get(r.inst?.token) || {};
+const futOf = (r) => (r.futTok ? Feed.get(r.futTok) || {} : tickOf(r));
+const SORTS = [
+  { k: "name", label: "Name", asc: true, of: (r) => r.name },
+  { k: "ltp", label: "LTP", of: (r) => tickOf(r).ltp },
+  { k: "chg", label: "Change", of: (r) => changeOf(tickOf(r))[0] },
+  { k: "pct", label: "Change %", of: (r) => changeOf(tickOf(r))[1] },
+  { k: "open", label: "Open", of: (r) => tickOf(r).open },
+  { k: "high", label: "High", of: (r) => tickOf(r).high },
+  { k: "low", label: "Low", of: (r) => tickOf(r).low },
+  { k: "close", label: "Previous close", of: (r) => tickOf(r).close },
+  { k: "volume", label: "Volume", of: (r) => futOf(r).volume },
+  { k: "oi", label: "Open interest", of: (r) => futOf(r).oi },
+  { k: "lot", label: "Lot size", of: (r) => r.lot },
+  { k: "expiry", label: "Expiry", asc: true, of: (r) => r.inst?.expiry },
+];
+const SORT_EVERY = 2000;  // ms
+let rows = [];            // the rows on screen
+let sorts = {};           // list id -> [k, 1 | -1]
+try { sorts = JSON.parse(localStorage.getItem("wl-sort")) || {}; } catch { /* bad value: own order */ }
+const sortFor = () => { const s = sorts[active]; return Array.isArray(s) && SORTS.some((o) => o.k === s[0]) ? [s[0], s[1] < 0 ? -1 : 1] : null; };
+const sortBtn = () => sortButton("watchlist", active === "fno" ? SORTS.filter((o) => o.k !== "expiry") : SORTS, sortFor(),
+  active === "fno" ? "Default order" : "Order added", (s) => {
+    if (s) sorts[active] = s; else delete sorts[active];
+    localStorage.setItem("wl-sort", JSON.stringify(sorts));
+    sortRows();
+  });
+
+function sortRows() {
+  const s = sortFor(), body = document.getElementById("wl-body");
+  if (!rows.length) return;
+  let out = rows;
+  if (s) {
+    const of = SORTS.find((o) => o.k === s[0]).of;
+    out = rows.map((r) => ({ r, v: r.inst ? of(r) : null })).sort((a, b) => {
+      if (a.v == null || b.v == null) return (a.v == null) - (b.v == null) || a.r.n - b.r.n;  // no value: last either way
+      return (typeof a.v === "string" ? a.v.localeCompare(b.v, "en", { numeric: true }) : a.v - b.v) * s[1] || a.r.n - b.r.n;
+    }).map((x) => x.r);
+  }
+  if (out.every((r, i) => body.children[i] === r.node)) return;
+  const top = body.scrollTop;
+  body.replaceChildren(...out.map((r) => r.node));
+  body.scrollTop = top;
+}
+
+// prices move the order, but never under the mouse: a row must not slip away from a click on B / S
+function followPrices() {
+  const body = document.getElementById("wl-body");
+  if (sortFor() && body.offsetParent && !body.matches(":hover")) sortRows();
+}
+
 export async function initWatchlists() {
   Feed.onTicks(onTicks);
+  setInterval(followPrices, SORT_EVERY);
   initSearch();
   await reload();
 }
@@ -77,10 +131,12 @@ function renderList(w) {
   const tools = document.getElementById("wl-tools");
   const body = document.getElementById("wl-body");
   cells = new Map();
+  rows = [];
   if (!w) { tools.replaceChildren(); body.replaceChildren(); return; }
   tools.replaceChildren(
-    el("span", {}, `${w.items.length} instruments`),
+    el("span", { title: `${w.items.length} instruments` }, String(w.items.length)),
     el("span", { class: "spacer" }),
+    sortBtn(),
     showBtn(),
     el("button", { class: "btn small", onclick: () => renameList(w) }, "Rename"),
     el("button", { class: "btn small", onclick: () => deleteList(w) }, "Delete"),
@@ -90,7 +146,7 @@ function renderList(w) {
     return;
   }
   const tokens = [];
-  body.replaceChildren(...w.items.map((it) => {
+  const nodeOf = (it) => {
     const i = it.instrument;
     if (!i) {
       return el("div", { class: "wl-row" }, el("div", {}, el("div", { class: "sym muted" }, it.key), el("div", { class: "sub" }, "not listed by this provider")),
@@ -106,9 +162,12 @@ function renderList(w) {
       ...(i.tradable ? [basketButton(() => addToBasket([basketItem(i)], instLabel(i)))] : []),
       el("button", { class: "act", title: "Remove", onclick: (e) => { e.stopPropagation(); removeItem(w, it.key); } }, "×"),
     ]);
-  }));
+  };
+  rows = w.items.map((it, n) => ({ n, node: nodeOf(it), inst: it.instrument, name: it.instrument ? instLabel(it.instrument) : it.key, lot: it.instrument?.lot_size }));
+  body.replaceChildren(...rows.map((r) => r.node));
   Feed.subscribe(tokens);
   paintAll();
+  sortRows();
 }
 
 function row(inst, label, sub, actions, tokenForPrice = inst.token) {
@@ -168,7 +227,8 @@ async function renderFno() {
   cells = new Map();
   const filter = el("input", { class: "field", placeholder: "Filter F&O underlyings", value: fnoFilter, style: "padding:4px 8px" });
   filter.addEventListener("input", () => { fnoFilter = filter.value.toUpperCase(); paintFno(); });
-  tools.replaceChildren(filter, showBtn());
+  rows = [];
+  tools.replaceChildren(filter, sortBtn(), showBtn());
   if (!fnoRows) {
     body.replaceChildren(el("div", { class: "empty" }, "Loading F&O list…"));
     try { fnoRows = await api("/api/fno"); } catch (e) { body.replaceChildren(el("div", { class: "empty" }, e.message)); return; }
@@ -180,9 +240,9 @@ async function renderFno() {
 function paintFno() {
   const body = document.getElementById("wl-body");
   cells = new Map();
-  const rows = fnoRows.filter((r) => !fnoFilter || r.name.includes(fnoFilter));
+  const picked = fnoRows.filter((r) => !fnoFilter || r.name.includes(fnoFilter));
   const tokens = [];
-  body.replaceChildren(...rows.map((r) => {
+  rows = picked.map((r, n) => {
     const spot = r.spot, fut = r.future;
     const und = spot || fut;
     tokens.push(und.token);
@@ -203,11 +263,13 @@ function paintFno() {
       if (!cells.has(fut.token)) cells.set(fut.token, []);
       cells.get(fut.token).push({ ltp: futCell, chg: null, row: null, last: null });
     }
-    return node;
-  }));
+    return { n, node, inst: und, name: r.name, lot: r.lot_size, futTok: fut?.token };
+  });
+  body.replaceChildren(...rows.map((r) => r.node));
   if (!rows.length) body.replaceChildren(el("div", { class: "empty" }, "No match"));
   Feed.subscribe(tokens);
   paintAll();
+  sortRows();
 }
 
 async function pickListAndAdd(inst) {

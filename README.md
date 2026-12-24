@@ -4,7 +4,7 @@ A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, st
 
 - **Live NIFTY chart**: candlesticks with volume (1m / 5m / 15m / 1h / 1D / 1W) that update from the live feed. **Option chain** (shown when the instrument has listed options) opens its chain in the Option Chain tab
 - **Option chain with Greeks**: IV, Delta, Gamma, Theta and Vega (priced off the market forward, computed locally), OI bars, ITM shading, a spot marker, PCR, max pain, ATM IV and the forward. ±10 to ±30 strikes, or all. **Columns** picks which columns show (OI, volume, IV, each Greek, change, change %)
-- **Multiple watchlists**: create, rename, delete and search, stored by instrument rather than broker token, so they survive a provider switch
+- **Multiple watchlists**: create, rename, delete and search. **Sort** (name, LTP, change, change %, open, high, low, close, volume, OI, lot size, expiry; either way; remembered per list) follows the live prices, and holds still while the mouse is over the list. Stored by instrument rather than broker token, so they survive a provider switch
 - **F&O watchlist**: every F&O underlying with spot, near-month future and lot size
 - **Show** menus (watchlists, F&O, Movers, Positions, Holdings, futures buildup) pick what each row or table shows, remembered in the browser. Watchlist and F&O rows: change in rupees and/or %, a direction arrow, change from the previous close or today's open, open / high / low, previous close, volume, OI and bid / ask (on F&O rows, volume and OI are the future's)
 - **Positions and Orders** (sidebar tabs): live P&L, B / S, cancel, one-click exit (the server reads the position fresh and closes exactly what is open; the button stays off until positions refresh)

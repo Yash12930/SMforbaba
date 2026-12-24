@@ -281,7 +281,7 @@ def to_str(v: Any) -> str:
     if isinstance(v, bool):
         return "TRUE" if v else "FALSE"
     if isinstance(v, float):
-        return str(int(v)) if v.is_integer() else f"{v:g}"
+        return str(int(v)) if v.is_integer() else f"{v:.10g}"  # plain :g keeps 6 digits
     return str(v)
 
 

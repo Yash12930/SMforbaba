@@ -135,7 +135,7 @@ function makePanel(isAlerts) {
       return el("div", { class: `algo-card ${a.id === A.sel ? "sel" : ""}`, onclick: () => select(a.id) },
         el("div", { class: "row" }, el("span", { class: "nm" }, a.name), el("span", { class: `st ${a.state}` }, stateText(a))),
         el("div", { class: "row" }, el("span", { class: "sub", style: "flex:1" }, sub),
-          showPnl ? el("span", { class: `pnl ${cls(a.pnl)}` }, signed(a.pnl, 0)) : null, sq));
+          showPnl ? el("span", { class: `pnl ${cls(a.pnl)}` }, signed(a.pnl)) : null, sq));
     });
     if (A.form && !A.form.id) cards.unshift(el("div", { class: "algo-card sel" }, el("div", { class: "row" }, el("span", { class: "nm" }, A.form.name || `New ${noun}`), el("span", { class: "st" }, "unsaved"))));
     box.replaceChildren(...cards);
@@ -342,7 +342,7 @@ function makePanel(isAlerts) {
       const bk = r.then === "basket" ? getBaskets().find((b) => b.id === r.basket) : null;
       if (bk?.items.length) {
         const m = await marginFor(bk.items.filter((it) => it.instrument));
-        margin = m.error ? "" : `, margin ₹${int(Math.round(m.final))}` + (marginShort(m) ? ` ⚠ short by ₹${int(Math.round(marginShort(m)))}` : "");
+        margin = m.error ? "" : `, margin ₹${px(m.final)}` + (marginShort(m) ? ` ⚠ short by ₹${px(marginShort(m))}` : "");
       }
       const sends = r.then === "orders" || r.then === "basket";
       const times = sends && fired ? ` (fired ${fired[n]?.fired || 0} of ${r.times})` : sends && r.times > 1 ? ` (up to ${r.times} times)` : "";
@@ -657,7 +657,7 @@ function makePanel(isAlerts) {
       list.replaceChildren(...rows.map((p, i) => el("label", { class: "pr" },
         el("input", { type: "checkbox", dataset: { i } }), el("span", {}, p.symbol),
         el("span", { class: `num ${cls(p.qty)}` }, `${p.qty > 0 ? "+" : ""}${int(p.qty)}`),
-        el("span", { class: `num ${cls(p.pnl)}` }, signed(p.pnl, 0)))));
+        el("span", { class: `num ${cls(p.pnl)}` }, signed(p.pnl)))));
     }).catch((e) => list.replaceChildren(el("div", { class: "empty" }, e.message)));
 
     async function addChecked() {
@@ -981,7 +981,7 @@ function makePanel(isAlerts) {
       tr.querySelector('[data-c="entry"]').textContent = l.entry_price != null ? px(l.entry_price) : "-";
       tr.querySelector('[data-c="ltp"]').textContent = px(l.status === "closed" ? l.exit_price : l.ltp);
       const p = tr.querySelector('[data-c="pnl"]');
-      p.textContent = l.pnl != null ? signed(l.pnl, 0) : "-";
+      p.textContent = l.pnl != null ? signed(l.pnl) : "-";
       p.className = `num ${cls(l.pnl)}`;
       const s = tr.querySelector('[data-c="status"]');
       let [label, why, tone] = legStatus(l.status);
@@ -1054,7 +1054,7 @@ function makePanel(isAlerts) {
       tr.querySelector('[data-c="entry"]').title = entry != null ? "Your position's average price" : `Set at ${isAlerts ? "Start" : "entry"}`;
       tr.querySelector('[data-c="ltp"]').textContent = ltp != null ? px(ltp) : "-";
       const p = tr.querySelector('[data-c="pnl"]');
-      p.textContent = pnl != null ? signed(pnl, 0) : "-";
+      p.textContent = pnl != null ? signed(pnl) : "-";
       p.className = `num ${cls(pnl)}`;
       const bad = legProblem(l, f.mode);
       const [label, why, tone] = bad ? ["correct it", bad, "down"] : draftStatus(l);
@@ -1117,11 +1117,11 @@ function makePanel(isAlerts) {
     const listText = (rules, join) => !rules.length ? "none" : rules.length === 1 ? "1 rule" : `${join === "and" ? "ALL" : "ANY"} of ${rules.length}`;
     const kids = [
       ...(isAlerts && !a.legs.length ? [] : [a.state === "waiting" && !a.legs.some((l) => l.status === "open") ? stat("Combined P&L", "not entered", "muted", true)
-        : a.state === "waiting" ? stat("Held P&L (waiting)", signed(a.pnl, 0), cls(a.pnl), true)
-        : stat(a.state === "done" && !isAlerts ? "Realised P&L" : "Combined P&L", signed(a.pnl, 0), cls(a.pnl), true),
-      stat("Peak", a.peak != null ? signed(a.peak, 0) : "-"),
+        : a.state === "waiting" ? stat("Held P&L (waiting)", signed(a.pnl), cls(a.pnl), true)
+        : stat(a.state === "done" && !isAlerts ? "Realised P&L" : "Combined P&L", signed(a.pnl), cls(a.pnl), true),
+      stat("Peak", a.peak != null ? signed(a.peak) : "-"),
       // 0: it was never in loss
-      stat("Max loss", a.low == null ? "-" : a.low < 0 ? signed(a.low, 0) : "0", a.low < 0 ? "down" : "")]),
+      stat("Max loss", a.low == null ? "-" : a.low < 0 ? signed(a.low) : "0", a.low < 0 ? "down" : "")]),
       isAlerts ? null : stat("Entry", listText(a.entry_rules || [], a.entry_join), "muted"),
       stat(isAlerts ? "Rules" : "Exit", listText(a.rules || [], a.exit_join), "muted"),
     ].filter(Boolean);

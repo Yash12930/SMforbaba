@@ -431,12 +431,12 @@ function renderLegs() {
     const entry = el("input", { class: "n num", type: "number", step: "0.05", value: fixed(l.entry, 2), oninput: (e) => { l.entry = Number(e.target.value) || 0; draw(); } });
     // a what-if IV: typed, the leg is priced at it; cleared, back to the market's
     const iv = l.kind === "FUT" ? el("span", { class: "muted" }, "-") : el("input", { class: `n num iv-in ${l.ivOver ? "over" : ""}`, type: "number", step: "0.1", min: "0",
-      value: fixed(ivOf(l) * 100, 1), oninput: (e) => {
+      value: fixed(ivOf(l) * 100), oninput: (e) => {
         const v = Number(e.target.value);
         l.ivOver = e.target.value !== "" && v > 0 ? v / 100 : null;
         e.target.classList.toggle("over", !!l.ivOver);
         draw(); },
-      onblur: (e) => { if (!l.ivOver) e.target.value = fixed(ivOf(l) * 100, 1); } });
+      onblur: (e) => { if (!l.ivOver) e.target.value = fixed(ivOf(l) * 100); } });
     const closed = !isOpen(l);
     const acts = el("div", { class: "act-row" },
       closed ? null : el("button", { class: "act", title: "Place this leg", onclick: () => placeLeg(l) }, "▶"),
@@ -472,13 +472,13 @@ function updateLegLtps() {
     const ltp = ltpOf(l);
     tr.querySelector(".ltp").textContent = isOpen(l) ? px(ltp ?? l.entry) : `exit ${px(l.exit)}`;
     const ivIn = tr.querySelector(".iv-in");
-    if (ivIn && !l.ivOver && document.activeElement !== ivIn) ivIn.value = fixed(ivOf(l) * 100, 1);
+    if (ivIn && !l.ivOver && document.activeElement !== ivIn) ivIn.value = fixed(ivOf(l) * 100);
     const p = legPnl(l), pc = tr.querySelector(".pnl");
-    pc.textContent = p == null ? "-" : signed(p, 0);
+    pc.textContent = p == null ? "-" : signed(p);
     pc.className = `num pnl ${p == null ? "" : p >= 0 ? "up" : "down"}`;
     if (st.legGreeks) for (const k of ["delta", "gamma", "theta", "vega"]) {
       const c = tr.querySelector(`.g-${k}`);
-      if (c) c.textContent = !isOpen(l) || !l.on || !l.g ? "-" : k === "gamma" ? fixed(l.g[k], 3) : k === "delta" ? fixed(l.g[k], 1) : money(l.g[k]);
+      if (c) c.textContent = !isOpen(l) || !l.on || !l.g ? "-" : k === "gamma" ? fixed(l.g[k], 3) : k === "delta" ? fixed(l.g[k]) : money(l.g[k]);
     }
   }
 }
@@ -538,24 +538,24 @@ function renderSummary(a) {
     const done = st.legs.filter((l) => l.on && !isOpen(l));
     const booked = done.reduce((t, l) => t + bookedOf(l), 0);
     box.replaceChildren(done.length && !openLegs().length
-      ? sumCard("Booked (all legs closed)", signed(booked, 0), booked >= 0 ? "up" : "down")
+      ? sumCard("Booked (all legs closed)", signed(booked), booked >= 0 ? "up" : "down")
       : el("div", { class: "muted" }, "Add legs to see the payoff."));
     gbox.replaceChildren();
     return;
   }
-  const be = a.bes.length ? a.bes.map((b) => Math.round(b)).join(" / ") : "None";
+  const be = a.bes.length ? a.bes.map((b) => fixed(b)).join(" / ") : "None";
   box.replaceChildren(
     sumCard(a.premium >= 0 ? "Net credit" : "Net debit", money(Math.abs(a.premium)), a.premium >= 0 ? "up" : "down"),
     sumCard("Max profit", a.maxP === Infinity ? "Unlimited" : money(a.maxP), "up"),
     sumCard("Max loss", a.maxL === -Infinity ? "Unlimited" : money(a.maxL), "down"),
     sumCard("Breakeven(s)", be),
-    sumCard("Prob. of profit", `${(a.pop * 100).toFixed(1)}%`),
-    el("div", { title: "From each leg's Entry price, as if traded there: open legs at LTP, closed legs at exit" }, sumCard("P&L at entry", signed(a.nowPnl, 0), a.nowPnl >= 0 ? "up" : "down")),
-    ...(a.moved != null ? [el("div", { title: "From each leg's LTP when first saved: open legs at LTP, closed legs at exit" }, sumCard("Since saved", signed(a.moved, 0), a.moved >= 0 ? "up" : "down"))] : []),
-    ...(a.booked ? [sumCard("Booked (closed legs)", signed(a.booked, 0), a.booked >= 0 ? "up" : "down")] : []),
+    sumCard("Prob. of profit", `${(a.pop * 100).toFixed(2)}%`),
+    el("div", { title: "From each leg's Entry price, as if traded there: open legs at LTP, closed legs at exit" }, sumCard("P&L at entry", signed(a.nowPnl), a.nowPnl >= 0 ? "up" : "down")),
+    ...(a.moved != null ? [el("div", { title: "From each leg's LTP when first saved: open legs at LTP, closed legs at exit" }, sumCard("Since saved", signed(a.moved), a.moved >= 0 ? "up" : "down"))] : []),
+    ...(a.booked ? [sumCard("Booked (closed legs)", signed(a.booked), a.booked >= 0 ? "up" : "down")] : []),
   );
   gbox.replaceChildren(
-    sumCard("Delta", fixed(a.g.delta, 1)),
+    sumCard("Delta", fixed(a.g.delta)),
     sumCard("Gamma", fixed(a.g.gamma, 3)),
     sumCard("Theta / day", money(a.g.theta), a.g.theta >= 0 ? "up" : "down"),
     sumCard("Vega / 1%", money(a.g.vega)),
@@ -612,7 +612,7 @@ function draw(hoverX = null) {
   ctx.textAlign = "center"; ctx.textBaseline = "top";
   for (const v of niceTicks(x0, x1, 8)) {
     ctx.beginPath(); ctx.moveTo(X(v), PAD.t); ctx.lineTo(X(v), H - PAD.b); ctx.stroke();
-    ctx.fillText(Math.round(v), X(v), H - PAD.b + 8);
+    ctx.fillText(+v.toFixed(2), X(v), H - PAD.b + 8);
   }
 
   // profit / loss fill under the expiry curve
@@ -640,15 +640,15 @@ function draw(hoverX = null) {
   ctx.strokeStyle = css("--warn"); ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(X(a.S0), PAD.t); ctx.lineTo(X(a.S0), H - PAD.b); ctx.stroke(); ctx.setLineDash([]);
   ctx.fillStyle = css("--warn"); ctx.textAlign = "center"; ctx.textBaseline = "bottom";
-  ctx.fillText(`Spot ${Math.round(a.S0)}`, X(a.S0), PAD.t + 12);
+  ctx.fillText(`Spot ${fixed(a.S0)}`, X(a.S0), PAD.t + 12);
   // ±1σ / ±2σ moves to the first expiry
   ctx.font = "10px Segoe UI, system-ui"; ctx.textBaseline = "top";
   for (const k of [1, 2]) for (const sg of [-1, 1]) {
     const x = a.S0 * Math.exp(sg * k * a.sd);
     if (!(x > x0 && x < x1)) continue;
     ctx.strokeStyle = alpha(css("--muted"), k === 1 ? 0.8 : 0.5); ctx.setLineDash([2, 4]); ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(X(x), PAD.t + 30); ctx.lineTo(X(x), H - PAD.b); ctx.stroke(); ctx.setLineDash([]);
-    ctx.fillStyle = css("--muted"); ctx.fillText(`${sg > 0 ? "+" : "−"}${k}σ ${Math.round(x)}`, X(x), PAD.t + 16);
+    ctx.beginPath(); ctx.moveTo(X(x), PAD.t + 42); ctx.lineTo(X(x), H - PAD.b); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = css("--muted"); ctx.fillText(`${sg > 0 ? "+" : "−"}${k}σ ${fixed(x)}`, X(x), PAD.t + (k === 1 ? 16 : 28));  // two rows: they would run into each other
   }
   ctx.font = "11px Segoe UI, system-ui";
   ctx.fillStyle = css("--text");
@@ -676,9 +676,9 @@ function hover(e) {
   const i = Math.round(((S - x0) / (x1 - x0)) * (a.xs.length - 1));
   draw(mx);
   const ex = a.yExp[i], tt = a.yT[i];
-  tip.innerHTML = `<div class="num"><b>${Math.round(a.xs[i])}</b> <span class="muted">(${((a.xs[i] / a.S0 - 1) * 100).toFixed(2)}%)</span></div>` +
-    `<div class="num"><span style="color:${COL_EXPIRY}">■</span> Expiry <b class="${ex >= 0 ? "up" : "down"}">${signed(ex, 0)}</b></div>` +
-    `<div class="num"><span style="color:${COL_TARGET}">■</span> ${targetLabel()} <b class="${tt >= 0 ? "up" : "down"}">${signed(tt, 0)}</b></div>`;
+  tip.innerHTML = `<div class="num"><b>${fixed(a.xs[i])}</b> <span class="muted">(${((a.xs[i] / a.S0 - 1) * 100).toFixed(2)}%)</span></div>` +
+    `<div class="num"><span style="color:${COL_EXPIRY}">■</span> Expiry <b class="${ex >= 0 ? "up" : "down"}">${signed(ex)}</b></div>` +
+    `<div class="num"><span style="color:${COL_TARGET}">■</span> ${targetLabel()} <b class="${tt >= 0 ? "up" : "down"}">${signed(tt)}</b></div>`;
   tip.classList.remove("hidden");
   const tx = mx + 14 + 170 > a.W ? mx - 180 : mx + 14;
   tip.style.left = `${tx}px`;
@@ -698,7 +698,7 @@ function niceTicks(lo, hi, n) {
 
 function compactMoney(v) {
   const a = Math.abs(v);
-  const s = a >= 1e7 ? `${(v / 1e7).toFixed(1)}Cr` : a >= 1e5 ? `${(v / 1e5).toFixed(1)}L` : a >= 1e3 ? `${(v / 1e3).toFixed(0)}K` : `${Math.round(v)}`;
+  const s = a >= 1e7 ? `${(v / 1e7).toFixed(2)}Cr` : a >= 1e5 ? `${(v / 1e5).toFixed(2)}L` : a >= 1e3 ? `${(v / 1e3).toFixed(2)}K` : `${+v.toFixed(2)}`;
   return `₹${s}`;
 }
 
@@ -713,12 +713,12 @@ function renderTable(a, box) {
   for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) levels.push(v);
   const at = levels.reduce((b, v) => (Math.abs(v - a.S0) < Math.abs(b - a.S0) ? v : b), levels[0]);
   const tgt = Math.min(a.targetMs, a.expMs);
-  const cell = (v) => el("td", { class: `num ${v >= 0 ? "up" : "down"}` }, signed(v, 0));
+  const cell = (v) => el("td", { class: `num ${v >= 0 ? "up" : "down"}` }, signed(v));
   box.replaceChildren(el("table", { class: "grid" },
     el("tr", {}, ...["Spot", "Chg", "Chg %", `P&L ${targetLabel()}`, "P&L expiry"].map((h) => el("th", {}, h))),
     ...levels.slice().reverse().map((S) => el("tr", { class: S === at ? "at" : "" },
       el("td", { class: "num" }, String(S)),
-      el("td", { class: "num" }, signed(S - a.S0, 0)),
+      el("td", { class: "num" }, signed(S - a.S0)),
       el("td", { class: "num" }, `${((S / a.S0 - 1) * 100).toFixed(2)}%`),
       cell(a.booked + pnlAt(a.legs, S, tgt, a.ivShift, a.r)),
       cell(a.booked + pnlAt(a.legs, S, a.expMs, 0, a.r))))));
@@ -1064,19 +1064,19 @@ async function openCompare() {
       c.slot != null ? el("i", { style: `background:${PALETTE[c.slot]}` }) : null, c.name)));
     const res = on.map((c) => ({ c, a: analyse(c.legs, { days: 0, ivShift: 0 }) })).filter((x) => x.a);
     chart.set({
-      kind: "line", xName: "Spot", xFmt: (v) => Math.round(v),
+      kind: "line", xName: "Spot", xFmt: (v) => fixed(v), xTickFmt: (v) => +v.toFixed(2),
       series: res.map(({ c, a }) => ({ name: c.name, color: PALETTE[c.slot], points: a.xs.map((x, i) => [x, a.yExp[i]]) })),
-      yFmt: (v) => signed(v, 0), yAxisFmt: compactMoney, yZero: true,
-      marks: res.length ? [{ x: res[0].a.S0, label: `Spot ${Math.round(res[0].a.S0)}` }] : [],
+      yFmt: (v) => signed(v), yAxisFmt: compactMoney, yZero: true,
+      marks: res.length ? [{ x: res[0].a.S0, label: `Spot ${fixed(res[0].a.S0)}` }] : [],
     });
     const money0 = (v) => (v === Infinity ? "Unlimited" : v === -Infinity ? "Unlimited" : money(v));
     const lines = [
       ["Net credit / debit", (a) => `${a.premium >= 0 ? "Credit" : "Debit"} ${money(Math.abs(a.premium))}`],
       ["Max profit", (a) => money0(a.maxP)],
       ["Max loss", (a) => money0(a.maxL)],
-      ["Breakeven(s)", (a) => (a.bes.length ? a.bes.map((b) => Math.round(b)).join(" / ") : "None")],
-      ["Prob. of profit", (a) => `${(a.pop * 100).toFixed(1)}%`],
-      ["Delta", (a) => fixed(a.g.delta, 1)],
+      ["Breakeven(s)", (a) => (a.bes.length ? a.bes.map((b) => fixed(b)).join(" / ") : "None")],
+      ["Prob. of profit", (a) => `${(a.pop * 100).toFixed(2)}%`],
+      ["Delta", (a) => fixed(a.g.delta)],
       ["Theta / day", (a) => money(a.g.theta)],
       ["Vega / 1%", (a) => money(a.g.vega)],
       ["First expiry", (a) => expiryLabel(a.firstExp)],
@@ -1122,7 +1122,7 @@ async function openPortfolio() {
       const marked = s.legs.some((l) => l.on && l.mark != null);
       const val = (v, miss, more = "") => el("td", { class: `num ${v == null ? "" : v >= 0 ? "up" : "down"}`,
         title: [miss ? `${miss} leg(s) without a price` : "", more].filter(Boolean).join("; ") },
-        v == null ? "…" : `${signed(v, 0)}${miss || more ? " *" : ""}`);
+        v == null ? "…" : `${signed(v)}${miss || more ? " *" : ""}`);
       return el("tr", {},
         el("td", { class: "l" }, s.name),
         el("td", { class: "l" }, s.underlying),
@@ -1135,9 +1135,9 @@ async function openPortfolio() {
     });
     table.replaceChildren(head, ...rows, el("tr", {},
       el("td", { class: "l", colspan: 4 }, el("b", {}, "Total")),
-      el("td", { class: `num ${tb >= 0 ? "up" : "down"}` }, signed(tb, 0)),
-      el("td", { class: `num ${tp >= 0 ? "up" : "down"}` }, el("b", {}, signed(tp, 0))),
-      el("td", { class: `num ${tm >= 0 ? "up" : "down"}` }, el("b", {}, signed(tm, 0))), el("td")));
+      el("td", { class: `num ${tb >= 0 ? "up" : "down"}` }, signed(tb)),
+      el("td", { class: `num ${tp >= 0 ? "up" : "down"}` }, el("b", {}, signed(tp))),
+      el("td", { class: `num ${tm >= 0 ? "up" : "down"}` }, el("b", {}, signed(tm))), el("td")));
   };
   const refresh = async () => {
     try { paint(await api("/api/strategies/pnl")); } catch (e) { note.textContent = e.message; }
