@@ -73,7 +73,7 @@ function renderStatus(s) {
 
   // banner: anything that needs the user's attention (login, misconfig)
   const banner = document.getElementById("banner");
-  const needs = Object.values(s.providers).filter((p) => !p.ready);
+  const needs = Object.values(s.providers).filter((p) => !p.ready || p.login_url);
   if (!needs.length && !down) { banner.classList.add("hidden"); return; }
   banner.classList.remove("hidden");
   const stopped = down ? [el("span", {}, `Live prices stopped at ${down}; ${d.feed_gave_up ? "restart the server to reconnect" : "reconnecting"}. Prices on this page are from then, and algo rules see them too.`)] : [];

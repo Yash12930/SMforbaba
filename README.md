@@ -94,7 +94,7 @@ With `BROKER=kite`, the same server also serves a paper desk at http://127.0.0.1
 
 1. Create an app at https://developers.kite.trade and set its redirect URL to `http://127.0.0.1:8000/api/auth/kite/callback`.
 2. Set `KITE_API_KEY` and `KITE_API_SECRET` in `.env`.
-3. Click **Log in to kite** in the banner. The access token is cached for the day.
+3. Click **Log in to kite** in the banner. The access token is cached for the day. If Kite stops accepting it (a login to the same app from another computer, a new API key, a logout), the banner comes back: log in again, no restart needed.
 
 Kite's historical candles need the Historical Data add-on on your Kite Connect subscription. Without it, the chart shows an error and everything else keeps working.
 

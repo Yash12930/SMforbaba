@@ -65,8 +65,45 @@ class KiteProvider(Provider):
         self.access_token = config.KITE_ACCESS_TOKEN or self.load_saved_token()
         if self.access_token:
             self.kite.set_access_token(self.access_token)
+        self._refused = False     # Kite turned the login down while running: the page asks for a new one
+        self._login_at = 0.0
+        self.kite.set_session_expiry_hook(self._on_refused)
 
     # -- auth -------------------------------------------------------------
+    def _on_refused(self) -> None:
+        if time.time() - self._login_at > 15:  # not a call still out with the old token just after a login
+            self._refused = True
+
+    def start(self) -> None:
+        if not self.ready:
+            self._check_token()
+        super().start()
+
+    def _check_token(self) -> None:
+        """Forget a login Kite no longer accepts (another login to the same app, a changed API key, a logout), so
+        the page offers a new one. The instrument list loads without a valid login, so nothing else would notice."""
+        for token in dict.fromkeys(t for t in (self.access_token, self.load_saved_token()) if t):
+            self.kite.set_access_token(token)
+            try:
+                self.kite.profile()
+            except kex.TokenException as e:
+                log.warning("Kite refused the saved login (%s): log in again", e)
+                if self.access_token == token:
+                    self.access_token = None
+                continue
+            except Exception as e:  # no network, ...: not the login's fault
+                log.warning("could not check the Kite login: %s", e)
+            self.access_token, self._refused = token, False
+            return
+        if self.access_token:  # logged in while the old one was being checked
+            self.kite.set_access_token(self.access_token)
+
+    def status(self) -> dict:
+        d = super().status()
+        if self.ready and self._refused:
+            d.update(message="Kite no longer accepts this login. Log in again", login_url=f"/api/auth/{self.name}/login")
+        return d
+
     def is_authenticated(self) -> bool:
         return bool(config.KITE_API_KEY and self.access_token)
 
@@ -80,10 +117,30 @@ class KiteProvider(Provider):
     def complete_login(self, request_token: str) -> None:
         if not config.KITE_API_SECRET:
             raise ProviderError("KITE_API_SECRET is not set in .env")
-        data = self.kite.generate_session(request_token, api_secret=config.KITE_API_SECRET)
+        was = self._refused
+        try:
+            data = self.kite.generate_session(request_token, api_secret=config.KITE_API_SECRET)
+        except Exception:
+            self._refused = was  # it was the request token that was refused
+            raise
+        self._login_at = time.time()
         self.access_token = data["access_token"]
         self.kite.set_access_token(self.access_token)
         self.save_token(self.access_token)
+        self._refused = False
+        if self.ready:  # a new login while running: the streams are still on the old one
+            reactor.callFromThread(self._restart_feed)
+
+    def _restart_feed(self) -> None:
+        """On the reactor thread."""
+        old, self._mv = [self.ticker, self._mv], None
+        self._mv_on, self._mv_retry = set(), 0.0
+        self.start_feed()
+        for kws in old:
+            if kws:
+                kws.stop_retry()
+                if kws.is_connected():
+                    kws.close()
 
     # -- instruments ------------------------------------------------------
     def load_instruments(self) -> list[Instrument]:
@@ -174,7 +231,10 @@ class KiteProvider(Provider):
             self.feed_down_since = None
             self.feed_gave_up = False
 
+        # a stream replaced after a new login has no more say
         def on_close(ws, code, reason):
+            if ws is not self.ticker:
+                return
             self.feed_down_since = self.feed_down_since or time.time()
             self.message = f"ticker closed: {reason}"
             log.warning("kite ticker closed %s %s", code, reason)
@@ -183,9 +243,12 @@ class KiteProvider(Provider):
             log.warning("kite ticker error %s %s", code, reason)
 
         def on_reconnect(ws, attempt):  # also when the very first connection fails, which on_close never hears of
-            self.feed_down_since = self.feed_down_since or time.time()
+            if ws is self.ticker:
+                self.feed_down_since = self.feed_down_since or time.time()
 
         def on_noreconnect(ws):
+            if ws is not self.ticker:
+                return
             self.feed_gave_up = True
             log.error("kite ticker gave up reconnecting")
 
@@ -229,6 +292,8 @@ class KiteProvider(Provider):
                 self._mv_subscribe()
 
             def on_close(ws, code, reason):
+                if self._mv is not kws:
+                    return
                 self._mv_on = set()
                 log.warning("movers stream closed %s %s", code, reason)
 
