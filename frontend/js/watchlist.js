@@ -159,7 +159,7 @@ function renderList(w) {
         el("button", { class: "act s", title: "Sell", onclick: (e) => { e.stopPropagation(); openTicket(i, "SELL"); } }, "S")] : []),
       chartButton(i),
       algoButton(() => addToAlgo(i)),
-      ...(i.tradable ? [basketButton(() => addToBasket([basketItem(i)], instLabel(i)))] : []),
+      ...(i.tradable ? [basketButton(async () => addToBasket([await basketItem(i)], instLabel(i)))] : []),
       el("button", { class: "act", title: "Remove", onclick: (e) => { e.stopPropagation(); removeItem(w, it.key); } }, "×"),
     ]);
   };
@@ -255,7 +255,7 @@ function paintFno() {
       el("button", { class: "act b", title: `Buy ${fut.symbol}`, onclick: (e) => { e.stopPropagation(); openTicket(fut, "BUY"); } }, "B"),
       el("button", { class: "act s", title: `Sell ${fut.symbol}`, onclick: (e) => { e.stopPropagation(); openTicket(fut, "SELL"); } }, "S"),
       algoButton(() => addToAlgo(fut)),
-      basketButton(() => addToBasket([basketItem(fut)], fut.symbol)),
+      basketButton(async () => addToBasket([await basketItem(fut)], fut.symbol)),
       el("button", { class: "act", title: "Add to watchlist", onclick: (e) => { e.stopPropagation(); pickListAndAdd(und); } }, "+"),
     ] : [])]);
     if (fut && und !== fut) cells.get(und.token).at(-1).futTok = fut.token;  // OI / volume come from the future
@@ -355,7 +355,7 @@ function initSearch() {
     i.tradable ? el("button", { class: "act b", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); openTicket(i, "BUY"); } }, "B") : null,
     i.tradable ? el("button", { class: "act s", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); openTicket(i, "SELL"); } }, "S") : null,
     el("button", { class: "act w", title: "Add to algo", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; addToAlgo(i); } }, "Algo"),
-    i.tradable ? el("button", { class: "act w", title: "Add to basket", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; addToBasket([basketItem(i)], instLabel(i)); } }, "Basket") : null,
+    i.tradable ? el("button", { class: "act w", title: "Add to basket", onmousedown: async (e) => { e.preventDefault(); e.stopPropagation(); close(); input.value = ""; addToBasket([await basketItem(i)], instLabel(i)); } }, "Basket") : null,
     el("button", { class: "act", title: "Add to current watchlist", onmousedown: (e) => { e.preventDefault(); e.stopPropagation(); addToActive(i); } }, "+"),
     )));
     box.classList.remove("hidden");

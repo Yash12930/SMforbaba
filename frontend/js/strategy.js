@@ -91,7 +91,7 @@ function makeLeg(chain, side, kind, strike, lots = 1) {
   if (!q) return null;
   return {
     id: nextId++, on: true, side, kind, expiry: chain.expiry, strike, lots,
-    entry: q.ltp ?? 0, token: q.token, symbol: q.symbol, iv: q.iv ? q.iv / 100 : (chain.atm_iv || 15) / 100, tick: chain.tick_size || 0.05,
+    entry: q.ltp ?? 0, ltp: q.ltp, token: q.token, symbol: q.symbol, iv: q.iv ? q.iv / 100 : (chain.atm_iv || 15) / 100, tick: chain.tick_size || 0.05,
   };
 }
 
@@ -313,15 +313,6 @@ export async function initStrategy() {
     renderAll();
   });
 
-  // the graph beside the legs, or below them; remembered
-  const pos = document.getElementById("st-layout");
-  const setPos = (l) => {
-    localStorage.setItem("st-layout", l);
-    document.querySelector(".strat").classList.toggle("bottom", l === "bottom");
-    pos.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.l === l));
-  };
-  pos.addEventListener("click", (e) => { if (e.target.dataset.l) setPos(e.target.dataset.l); });
-  setPos(localStorage.getItem("st-layout") === "bottom" ? "bottom" : "side");
   const canvas = document.getElementById("payoff");
   new ResizeObserver(() => draw()).observe(canvas.parentElement);
   onTheme(() => draw());
@@ -393,6 +384,7 @@ async function addAtm(kind) {
 }
 
 function renderAll(rebuildLegs = true) {
+  Feed.subscribe(st.legs.filter((l) => l.kind === "FUT").map((l) => l.token));  // options come with the chain
   const S = spot();
   document.getElementById("st-spot").textContent = px(S);
   document.getElementById("st-lot").textContent = mult() > 1 ? `${lotSize()} (×${mult()})` : lotSize();
@@ -575,6 +567,7 @@ function draw(hoverX = null) {
   document.getElementById("st-legend-t").lastChild.textContent = `Target ${targetLabel()}`;
   const tableBox = document.getElementById("st-ptable");
   tableBox.classList.toggle("hidden", st.view !== "table");
+  tableBox.parentElement.classList.toggle("table", st.view === "table");  // as tall as its rows
   document.getElementById("st-legend").classList.toggle("hidden", st.view !== "payoff");
   if (st.view === "table") { renderTable(a, tableBox); return; }
   if (st.view === "premium") { drawPremium(hoverX); return; }
@@ -828,25 +821,30 @@ function hoverPremium(e) {
 }
 
 // ---------- orders ----------
-// a LIMIT leg's price: its Entry box (a computed or average price), put on the tick on the side that never pays
-// more (BUY down, SELL up); 0 when there is none
-const limitOf = (l) => (Number(l.entry) > 0 ? toTick(Number(l.entry), l.tick || 0.05, l.side) : 0);
 const ltpOf = (l) => (l.kind === "FUT" ? Feed.get(l.token)?.ltp : l.ltp);
+const otypeOf = () => document.getElementById("st-otype").value;  // LTP | LIMIT (at the Entry box) | MARKET
+// a LIMIT leg's price: the LTP now, or its Entry box (a computed or average price), put on the tick on the side that
+// never pays more (BUY down, SELL up); 0 when there is none
+const limitOf = (l, otype = otypeOf()) => {
+  const v = Number(otype === "LTP" ? ltpOf(l) : l.entry);
+  return v > 0 ? toTick(v, l.tick || 0.05, l.side) : 0;
+};
 
 function basketOrders(legs) {
   const product = document.getElementById("st-product").value;
-  const otype = document.getElementById("st-otype").value;
+  const market = otypeOf() === "MARKET";
   return legs.map((l) => ({
-    token: l.token, side: l.side, qty: l.lots * lotSize(), order_type: otype,
-    price: otype === "LIMIT" ? limitOf(l) : 0, product,
+    token: l.token, side: l.side, qty: l.lots * lotSize(), order_type: market ? "MARKET" : "LIMIT",
+    // no LTP: Entry, for the margin only (orderProblems stops the order itself)
+    price: market ? 0 : limitOf(l) || limitOf(l, "LIMIT"), product,
   }));
 }
 
 // what stops the ticked legs going out as orders: lots not a whole number, a LIMIT with no price
 function orderProblems(legs) {
-  const limit = document.getElementById("st-otype").value === "LIMIT";
+  const otype = otypeOf();
   return legs.flatMap((l) => l.lotsBad != null ? [`${l.symbol}: lots must be a whole number, 1 or more`]
-    : limit && !limitOf(l) ? [`${l.symbol}: no price for LIMIT (Entry is empty or 0)`] : []);
+    : otype !== "MARKET" && !limitOf(l) ? [`${l.symbol}: no price for LIMIT (${otype === "LTP" ? "no LTP" : "Entry is empty or 0"})`] : []);
 }
 
 // the ticked legs as orders in a saved basket (Baskets tab), not placed now
@@ -875,7 +873,7 @@ async function placeBasket() {
     const lines = legs.map((l, i) => {
       if (orders[i].order_type !== "LIMIT") return `${l.side} ${l.lots} x ${l.symbol} @ MKT`;
       const ltp = ltpOf(l), p = orders[i].price;
-      return `${l.side} ${l.lots} x ${l.symbol} LMT ${px(p)} (LTP ${ltp != null ? px(ltp) : "-"}${Math.abs(p - Number(l.entry)) > 1e-9 ? `; Entry ${fixed(l.entry)} put on the tick` : ""})`;
+      return `${l.side} ${l.lots} x ${l.symbol} LMT ${px(p)} (LTP ${ltp != null ? px(ltp) : "-"}${otypeOf() === "LIMIT" && Math.abs(p - Number(l.entry)) > 1e-9 ? `; Entry ${fixed(l.entry)} put on the tick` : ""})`;
     }).join("\n");
     if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}`)) return;
     showBasketResult(await api("/api/orders/basket", { method: "POST", body: { orders } }), "Strategy");
@@ -904,7 +902,7 @@ function refreshMargin() {
   const box = document.getElementById("st-margin");
   const legs = openLegs();
   const orders = legs.length ? basketOrders(legs) : [];
-  const sig = JSON.stringify(orders.map((o) => [o.token, o.side, o.qty, o.product, o.order_type, o.price]));
+  const sig = JSON.stringify(orders.map((o) => [o.token, o.side, o.qty, o.product, o.order_type, otypeOf() === "LTP" ? 0 : o.price]));  // not asked again on every tick
   if (sig === marginSig) return;
   marginSig = sig;
   clearTimeout(marginTimer);

@@ -1,8 +1,10 @@
 // Two tab panes: the left sidebar and the right main area. Every tab (a <section class="view" id="view-NAME">)
 // can be dragged to a new place in its bar or onto the other side's bar; right-click a tab to move it across or to
 // reset. Pinned tabs (Chart, Strategy Builder, Analytics) stay on their side and only reorder there. The arrangement and each side's
-// open tab are remembered in localStorage.
-const KEY = "tab-layout";
+// open tab are remembered in localStorage, and so is whether the left side is hidden (the button in the header).
+import { icon } from "./fmt.js";
+
+const KEY = "tab-layout", HIDE = "left-hidden";
 const NAMES = {
   watchlist: "Watchlist", positions: "Positions", holdings: "Holdings", orders: "Orders",
   chart: "Chart", chain: "Option Chain", movers: "Movers", pairs: "Pairs", strategy: "Strategy Builder",
@@ -19,6 +21,7 @@ const OTHER = { left: "right", right: "left" };
 
 let L = null;            // {left: [ids], right: [ids], active: {left, right}}
 let onChange = () => {};
+let hidden = localStorage.getItem(HIDE) === "1";  // the left side
 let dragging = null;     // id of the tab being dragged
 let menu = null;
 
@@ -48,7 +51,7 @@ function load() {
 const save = () => localStorage.setItem(KEY, JSON.stringify(L));
 
 // the tabs open on screen right now (one per side)
-export const visiblePanels = () => new Set(SIDES.map((s) => L.active[s]).filter(Boolean));
+export const visiblePanels = () => new Set(SIDES.map((s) => (s === "left" && hidden ? null : L.active[s])).filter(Boolean));
 
 export function initLayout(changed) {
   onChange = changed;
@@ -60,22 +63,33 @@ export function initLayout(changed) {
       target.addEventListener("drop", (e) => drop(e, s));
     }
   }
+  const btn = document.getElementById("left-toggle");
+  btn.append(icon("pane"));
+  btn.addEventListener("click", () => { hide(!hidden); render(); });
   document.addEventListener("click", closeMenu);
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
   window.addEventListener("blur", closeMenu);
   render();
 }
 
+function hide(on) {
+  hidden = on;
+  localStorage.setItem(HIDE, on ? "1" : "0");
+}
+
 // open a tab, on whichever side it is
 export function showPanel(id) {
   const s = sideOf(id);
   if (!s) return;
+  if (s === "left" && hidden) hide(false);
   L.active[s] = id;
   save();
   render();
 }
 
 function render() {
+  document.querySelector(".layout").classList.toggle("no-left", hidden);
+  document.getElementById("left-toggle").title = hidden ? "Show the left pane" : "Hide the left pane";
   for (const s of SIDES) {
     const b = bar(s), box = views(s);
     b.replaceChildren(...L[s].map((id) => {
@@ -117,6 +131,7 @@ function render() {
 // ---- moving ----
 function move(id, side, index = L[side].length) {
   if (PINNED[id] && PINNED[id] !== side) return;
+  if (side === "left" && hidden) hide(false);
   const from = sideOf(id);
   const at = L[from].indexOf(id);
   L[from].splice(at, 1);

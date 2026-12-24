@@ -1,6 +1,6 @@
 // Baskets: named lists of orders placed together. Filled from the order ticket, the Strategy Builder and Algos;
 // edited and executed in the Baskets tab; an algo rule can execute one.
-import { api, Feed } from "./api.js";
+import { api, Feed, ltpLimit } from "./api.js";
 import { px, int, el, toast, instLabel, isWhole, isLotQty, pxProblem, orderPxProblem } from "./fmt.js";
 import { getOrderMode } from "./orders.js";
 
@@ -44,13 +44,13 @@ export function paintMargin(m, box = document.getElementById("bk-margin")) {
   if (!m) { box.replaceChildren(el("span", { class: "muted" }, "Margin: checking…")); return; }
   if (m.error) { box.replaceChildren(el("span", { class: "muted" }, `Margin: ${m.error}`)); return; }
   const short = marginShort(m);
-  box.replaceChildren(
+  box.replaceChildren(...[
     el("span", {}, "Margin ", el("b", {}, rupees(m.final))),
     m.initial > m.final + 1 ? el("span", { class: "muted" }, `${rupees(m.initial)} without hedge benefit`) : null,
     m.charges ? el("span", { class: "muted" }, `charges ${rupees(m.charges)}`) : null,
     m.available != null ? el("span", {}, `available ${rupees(m.available)}`)
       : el("span", { class: "muted" }, m.live ? "mixed segments: funds not compared" : "paper desk: positions and funds not counted"),
-    short ? el("span", { class: "down" }, `not enough margin: short by ${rupees(short)}`) : null);
+    short ? el("span", { class: "down" }, `not enough margin: short by ${rupees(short)}`) : null].filter(Boolean));
 }
 
 let marginTimer = null, marginSeq = 0;
@@ -340,8 +340,13 @@ function searchBox(f) {
   q.addEventListener("input", run);
   if (q.value) run();
   function add(i, side) {
-    f.items.push({ token: i.token, inst: i, side, qty: i.lot_size || 1, product: ["NSE", "BSE"].includes(i.exchange) ? "CNC" : "NRML",
-      order_type: "MARKET", price: 0, trigger_price: 0 });
+    const it = { token: i.token, inst: i, side, qty: i.lot_size || 1, product: ["NSE", "BSE"].includes(i.exchange) ? "CNC" : "NRML",
+      order_type: "LIMIT", price: 0, trigger_price: 0 };
+    it.price = ltpLimit(i, side, (p) => {
+      if (!p || Number(it.price) || B.form !== f || !f.items.includes(it)) return;
+      it.price = p; touch(); renderDetail();
+    });
+    f.items.push(it);
     touch(); renderDetail();
   }
   return el("div", { class: "picker", style: "margin-top:12px" }, el("div", { class: "ph" }, q), out);

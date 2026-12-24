@@ -3,7 +3,7 @@ import { api, Feed, showChart } from "./api.js";
 import { px, el, toast, instLabel, cls } from "./fmt.js";
 import { openTicket } from "./orders.js";
 import { addToActive } from "./watchlist.js";
-import { getShown, showButton, signedPx } from "./show.js";
+import { getShown, showButton, sortButton, signedPx } from "./show.js";
 
 const COL_OPTS = [
   { k: "ref", label: "Reference price", on: true },
@@ -13,10 +13,18 @@ const COL_OPTS = [
   { k: "day_change_pct", label: "Day change %", on: true },
 ];
 let shown = getShown("movers", COL_OPTS);
+const SORTS = [
+  { k: "name", label: "Name", asc: true, of: (r) => instLabel(r.instrument) },
+  { k: "ltp", label: "LTP" },
+  { k: "change", label: "Change" },
+  { k: "change_pct", label: "Change %" },
+  { k: "day_change", label: "Day change" },
+  { k: "day_change_pct", label: "Day change %" },
+];
 let lastData = null;
 
 const KEY = "movers-settings";
-const S = Object.assign({ universe: "fno", minutes: 5, hours: 3, days: 5, unit: "min", pct: 2, direction: "up", auto: true }, JSON.parse(localStorage.getItem(KEY) || "{}"));
+const S = Object.assign({ universe: "fno", minutes: 5, hours: 3, days: 5, unit: "min", pct: 2, direction: "up", auto: true, sort: null }, JSON.parse(localStorage.getItem(KEY) || "{}"));
 const REFRESH_MS = 2000;
 const PRESETS = { open: [], min: [1, 3, 5, 15, 30, 60], hours: [1, 2, 3, 4, 6], days: [1, 2, 3, 5, 10, 20] };
 const FIELD = { min: "minutes", hours: "hours", days: "days" };  // "open" has no number
@@ -28,6 +36,18 @@ let cells = new Map();   // token -> {ltp, change, change_pct, day_change, day_c
 
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 const pctText = (v) => (v == null ? "-" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
+const sortOpt = () => (Array.isArray(S.sort) && SORTS.find((o) => o.k === S.sort[0])) || null;  // null: biggest move first
+
+function sortRows(rows) {
+  const o = sortOpt();
+  if (!o) return rows;
+  const of = o.of || ((r) => r[o.k]), dir = S.sort[1] < 0 ? -1 : 1;
+  return rows.slice().sort((a, b) => {
+    const x = of(a), y = of(b);
+    if (x == null || y == null) return (x == null) - (y == null);  // no figure: last, either way
+    return dir * (typeof x === "string" ? x.localeCompare(y, undefined, { numeric: true }) : x - y);
+  });
+}
 let order = "";          // the rows on screen: columns, then tokens in order
 
 export async function initMovers() {
@@ -87,15 +107,19 @@ export async function initMovers() {
   auto.checked = S.auto;
   auto.addEventListener("change", () => { S.auto = auto.checked; save(); if (S.auto) refresh(); else if (lastData) render(lastData); });
   document.getElementById("mv-refresh").addEventListener("click", refresh);
-  document.getElementById("mv-refresh").before(showButton("movers", COL_OPTS, (v) => { shown = v; if (lastData) render(lastData); }));
+  document.getElementById("mv-refresh").before(
+    sortButton("movers", SORTS, sortOpt() && [S.sort[0], S.sort[1] < 0 ? -1 : 1], "Biggest move", (v) => { S.sort = v; save(); if (lastData) render(lastData); }),
+    showButton("movers", COL_OPTS, (v) => { shown = v; if (lastData) render(lastData); }));
 
   Feed.onTicks((batch) => {
     for (const tk of batch) {
       const c = cells.get(tk.token);
       if (!c || tk.ltp == null) continue;
       c.ltp.textContent = px(tk.ltp);
-      paintCells(c, { change: tk.ltp - c.ref, change_pct: ((tk.ltp - c.ref) / c.ref) * 100,
-        ...(tk.change != null ? { day_change: tk.change, day_change_pct: tk.change_pct } : {}) });
+      const v = { change: tk.ltp - c.ref, change_pct: ((tk.ltp - c.ref) / c.ref) * 100,
+        ...(tk.change != null ? { day_change: tk.change, day_change_pct: tk.change_pct } : {}) };
+      Object.assign(c.row, { ltp: tk.ltp }, v);  // a sort goes by the figures on screen
+      paintCells(c, v);
     }
   });
   timer = setInterval(() => { if (active && S.auto && !busy) refresh(); }, REFRESH_MS);
@@ -158,15 +182,17 @@ function render(d) {
   setStatus(parts.join(" · "), warn);
 
   const tbl = document.getElementById("mv-table");
+  const rows = sortRows(d.rows);
   const refHead = open ? "Open" : days ? (d.days === 1 ? "Prev close" : `Close ${d.days} sessions ago`) : `${hm(d.minutes)} ago`;
   const opt = [["ref", refHead], ["change", "Change"], ["change_pct", "Change %"], ["day_change", "Day chg"], ["day_change_pct", "Day %"]].filter(([k]) => shown[k]);
   // same rows in the same order, or the pointer on a B / S / + button (it mustn't move away): only the numbers change
-  const sig = `${refHead}|${opt.map(([k]) => k)}|`, next = sig + d.rows.map((r) => r.instrument.token);
+  const sig = `${refHead}|${opt.map(([k]) => k)}|`, next = sig + rows.map((r) => r.instrument.token);
   if (cells.size && d.rows.length && order.startsWith(sig) && (next === order || tbl.querySelector("td.acts:hover"))) {
     for (const r of d.rows) {
       const c = cells.get(r.instrument.token);
       if (!c) continue;
       c.ref = r.ref_price;
+      c.row = r;
       c.ltp.textContent = px(r.ltp);
       if (c.refCell) c.refCell.textContent = px(r.ref_price);
       paintCells(c, r);
@@ -182,10 +208,10 @@ function render(d) {
     return;
   }
   const tokens = [];
-  tbl.replaceChildren(head, ...d.rows.map((r) => {
+  tbl.replaceChildren(head, ...rows.map((r) => {
     const i = r.instrument;
     const ltp = el("td", { class: "num" }, px(r.ltp));
-    const c = { ltp, ref: r.ref_price };
+    const c = { ltp, ref: r.ref_price, row: r };
     for (const [k] of opt) if (k !== "ref") c[k] = el("td", { class: "num" });
     if (shown.ref) c.refCell = el("td", { class: "num", title: r.ref_date ? `Close on ${r.ref_date}` : "" }, px(r.ref_price));
     paintCells(c, r);

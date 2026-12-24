@@ -1,5 +1,6 @@
 // REST helpers and the live tick feed.
 import { showPanel } from "./layout.js";
+import { toTick } from "./fmt.js";
 
 export async function api(path, opts = {}) {
   const init = { ...opts, headers: { "Content-Type": "application/json", ...(opts.headers || {}) } };
@@ -74,6 +75,16 @@ class FeedClient {
 }
 
 export const Feed = new FeedClient();
+
+// The LTP on the tick, as a new order's limit price. 0 when the feed isn't streaming the instrument yet: the price is
+// then fetched and handed to late(price), 0 again if there is none (the order needs a price before it can go out).
+export function ltpLimit(inst, side, late) {
+  const at = () => { const v = Feed.get(inst.token)?.ltp; return v > 0 ? toTick(v, inst.tick_size, side) : 0; };
+  const now = Feed.tokens.has(inst.token) ? at() : 0;
+  Feed.subscribe([inst.token]);
+  if (!now) api(`/api/quotes?tokens=${inst.token}`).then((q) => Feed.seed(q)).catch(() => {}).then(() => late(at()));
+  return now;
+}
 
 // tiny pub/sub for cross-module UI events
 const bus = new EventTarget();

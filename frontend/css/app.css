@@ -127,6 +127,9 @@ a.badge:hover { border-color: var(--accent); }
 
 /* ---------- layout ---------- */
 .layout { display: grid; grid-template-columns: clamp(220px, var(--side-w, clamp(270px, 22vw, 340px)), 45%) 5px minmax(0, 1fr); height: calc(100% - 46px); }
+.layout.no-left { grid-template-columns: minmax(0, 1fr); }
+.layout.no-left > aside, .layout.no-left > .splitter { display: none; }
+#left-toggle { flex-shrink: 0; padding: 3px 6px; line-height: 0; color: var(--muted); }
 aside { background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
 main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 
@@ -260,20 +263,8 @@ table.grid tr:hover td { background: var(--row-hover); }
 .chain .spot-line td { z-index: 2; }
 
 /* ---------- strategy ---------- */
-.strat { display: grid; grid-template-columns: clamp(300px, var(--st-left, 50%), 68%) 5px minmax(0, 1fr); flex: 1; min-height: 0; }
-.strat-left { overflow-y: auto; min-width: 0; display: flex; flex-direction: column; }
-.strat-left .section { flex-shrink: 0; }
-.st-half { display: contents; }
-.strat > .splitter.h { display: none; }
-/* the graph below: legs and figures side by side above it, across the full width */
-.strat.bottom { grid-template-columns: minmax(0, 1fr); grid-template-rows: clamp(120px, var(--st-top, 52%), 75%) 5px minmax(0, 1fr); }
-.strat.bottom > .splitter { display: none; }
-.strat.bottom > .splitter.h { display: block; }
-.strat.bottom .strat-left { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(270px, 1fr); overflow: hidden; }
-.strat.bottom .st-half { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; }
-.strat.bottom .st-half + .st-half { border-left: 1px solid var(--border); }
-.strat.bottom .payoff-wrap { min-height: 150px; }
-.strat-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow-y: auto; }
+/* one column, scrolled as a whole: legs, figures, then the graph */
+.strat { flex: 1; min-height: 0; overflow-y: auto; }
 .section { padding: 10px 14px; border-bottom: 1px solid var(--border); }
 .section h3 { margin: 0 0 8px; font-size: 11px; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; font-weight: 600; }
 .templates { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -296,7 +287,6 @@ table.grid tr:hover td { background: var(--row-hover); }
 .legs input.n.over { border-color: var(--warn); }
 .legs .act-row { display: flex; gap: 4px; justify-content: flex-end; }
 .st-chk { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
-.st-ptable { position: absolute; inset: 0; overflow: auto; background: var(--panel); z-index: 2; }
 .st-ptable table { width: 100%; }
 .st-ptable tr.at td { background: var(--panel-3); font-weight: 600; }
 .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 10px 14px; }
@@ -305,7 +295,9 @@ table.grid tr:hover td { background: var(--row-hover); }
 .sliders { display: flex; gap: 20px; padding: 8px 14px; border-bottom: 1px solid var(--border); flex-wrap: wrap; align-items: center; }
 .sliders label { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
 .sliders input[type=range] { width: 160px; accent-color: var(--accent); }
-.payoff-wrap { flex: 1; position: relative; min-height: 260px; }
+.payoff-wrap { position: relative; height: clamp(280px, 62vh, 640px); }
+.payoff-wrap.table { height: auto; }
+.payoff-wrap.table #payoff { display: none; }
 #payoff { position: absolute; inset: 0; width: 100%; height: 100%; }
 .legend { display: flex; gap: 16px; padding: 6px 14px; font-size: 12px; color: var(--muted); }
 .legend i { display: inline-block; width: 16px; height: 2px; vertical-align: middle; margin-right: 6px; }
@@ -397,7 +389,7 @@ table.grid td.l, table.grid th.l { text-align: left; }
 .ad-sec input[type=number] { width: 96px; text-align: right; }
 .ad-sec input.w60 { width: 64px; }
 .ad-sec input.expr { width: 100%; }
-.legs2 td, .legs2 th { padding: 5px 8px; }
+table.legs2 td, table.legs2 th { padding: 5px; }
 .ad-sec .legs2 select, .ad-sec .legs2 input { background: var(--panel-2); border: 1px solid var(--border); border-radius: 3px; padding: 2px 5px; font-family: var(--mono); font-size: 12px; }
 .ad-sec .legs2 input { width: 56px; text-align: right; }
 .picker { margin-top: 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel-2); }
@@ -437,6 +429,10 @@ table.grid td.l, table.grid th.l { text-align: left; }
 .modal label { display: grid; gap: 4px; font-size: 11px; color: var(--muted); }
 .modal .mf { padding: 12px 16px; border-top: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
 .modal .quote { display: flex; gap: 14px; font-size: 12px; color: var(--muted); }
+.tk-margin { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px; }
+.tk-margin .k { font-size: 11px; color: var(--muted); }
+.tk-margin .v { font-size: 14px; font-weight: 600; }
+.tk-margin .note { grid-column: 1 / -1; font-size: 11px; min-height: 15px; }
 .modal .err { color: var(--down); font-size: 12px; min-height: 16px; }
 .mode-note { font-size: 11px; padding: 6px 8px; border-radius: 4px; }
 .mode-note.paper { background: var(--warn-bg); color: var(--warn-ink); }
@@ -510,7 +506,7 @@ th.sortable { cursor: pointer; user-select: none; }
 .cmp-table th i.sw, .cmp-table i.sw { display: inline-block; width: 12px; height: 2px; vertical-align: middle; margin-right: 6px; }
 .modal label.chip { display: inline-flex; font-size: 11px; color: var(--text); }
 .ad-sec .legs2 .otype { display: inline-flex; gap: 4px; align-items: center; }
-.ad-sec .legs2 input.px-in { width: 72px; }
+.ad-sec .legs2 input.px-in { width: 88px; }
 .algo-card .sq { padding: 1px 7px; font-size: 11px; }
 .rule-card .act-row .otype { display: inline-flex; gap: 4px; align-items: center; }
 .rule-card .act-row input.px-in { width: 80px; text-align: right; }
@@ -601,7 +597,6 @@ th.sortable { cursor: pointer; user-select: none; }
   .pane-tabs { min-height: 33px; }
   .pane-tabs .tab, aside .pane-tabs .tab, main .pane-tabs .tab { padding-top: 6px; padding-bottom: 6px; }
   .stats { padding: 5px 14px; }
-  .payoff-wrap { min-height: 220px; }
 }
 /* by the width of the pane itself, whatever the panels beside it take */
 @container (max-width: 1260px) {
@@ -620,15 +615,6 @@ th.sortable { cursor: pointer; user-select: none; }
   table.chain td, table.chain th { padding-left: 3px; padding-right: 3px; }
   .chain td.oi { min-width: 50px; }
   .chain td.ltp { min-width: 86px; }
-}
-/* the builder's two halves, one above the other */
-@container (max-width: 840px) {
-  .strat, .strat.bottom { display: block; overflow-y: auto; }
-  .strat > .splitter, .strat.bottom > .splitter.h, .st-pos { display: none !important; }
-  .strat-left, .strat-right { overflow: visible; }
-  .strat.bottom .strat-left { display: flex; overflow: visible; }
-  .strat.bottom .st-half { display: contents; }
-  .payoff-wrap { flex: none; height: 340px; }
 }
 header .badge.acct { text-transform: uppercase; font-weight: 700; color: var(--accent); border-color: var(--accent); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 header .badge.acct.hidden { display: none; }

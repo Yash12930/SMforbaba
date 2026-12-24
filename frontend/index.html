@@ -11,6 +11,7 @@
 </head>
 <body>
   <header>
+    <button class="btn small" id="left-toggle"></button>
     <div class="brand">GAMMA<span>·</span>DESK</div>
     <div class="ticker">
       <span class="label">NIFTY 50</span>
@@ -114,73 +115,62 @@
       <!-- strategy builder -->
       <section class="view" id="view-strategy">
         <div class="strat">
-          <div class="strat-left">
-            <div class="st-half">
-            <div class="section">
-              <h3>Templates</h3>
-              <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center">
-                <select class="field" id="st-underlying" style="width:auto"></select>
-                <select class="field" id="st-expiry" style="width:auto"></select>
-                <span class="muted" style="font-size:12px">Spot <b class="num" id="st-spot">-</b></span>
-                <span class="muted" style="font-size:12px">Lot <b class="num" id="st-lot">-</b></span>
-              </div>
-              <div class="templates" id="st-templates"></div>
-              <div class="st-saved">
-                <select class="field" id="st-saved" style="width:auto" title="Load a saved strategy"></select>
-                <button class="btn small" id="st-save" title="Save the legs as a strategy">Save</button>
-                <button class="btn small" id="st-del" title="Delete the selected saved strategy">Delete</button>
-                <button class="btn small" id="st-compare" title="Payoffs and figures of saved strategies side by side">Compare</button>
-                <button class="btn small" id="st-portfolio" title="Saved strategies with their P&amp;L at market prices">Portfolio</button>
-                <div class="spacer"></div>
-                <button class="btn small" id="st-positions" title="Load open F&amp;O positions as legs, at their average price">From positions</button>
-              </div>
+          <div class="section">
+            <h3>Templates</h3>
+            <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center">
+              <select class="field" id="st-underlying" style="width:auto"></select>
+              <select class="field" id="st-expiry" style="width:auto"></select>
+              <span class="muted" style="font-size:12px">Spot <b class="num" id="st-spot">-</b></span>
+              <span class="muted" style="font-size:12px">Lot <b class="num" id="st-lot">-</b></span>
             </div>
-            <div class="section" style="padding:0">
-              <div class="legs-scroll"><table class="grid legs" id="st-legs"></table></div>
-              <div style="padding:8px 14px; display:flex; flex-wrap:wrap; gap:8px">
-                <button class="btn small" id="st-add-ce">+ CE leg</button>
-                <button class="btn small" id="st-add-pe">+ PE leg</button>
-                <button class="btn small" id="st-add-fut">+ Future</button>
-                <button class="btn small" id="st-shift-dn" title="Every open option leg one strike lower">Strikes −</button>
-                <button class="btn small" id="st-shift-up" title="Every open option leg one strike higher">Strikes +</button>
-                <label class="st-chk" title="Each leg's Greeks (position)"><input type="checkbox" id="st-leggreeks"> Leg Greeks</label>
-                <div class="spacer"></div>
-                <button class="btn small" id="st-clear">Clear</button>
-              </div>
-            </div>
-            </div>
-            <div class="st-half">
-            <div class="section">
-              <h3>Summary</h3>
-              <div class="summary" id="st-summary"></div>
-              <div class="bk-margin" id="st-margin"></div>
-            </div>
-            <div class="section">
-              <h3>Net Greeks (position)</h3>
-              <div class="summary" id="st-greeks"></div>
-            </div>
-            <div class="section" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center">
-              <select class="field" id="st-product" style="width:auto"><option>NRML</option><option>MIS</option></select>
-              <select class="field" id="st-otype" style="width:auto"><option value="MARKET">Market</option><option value="LIMIT">Limit @ entry price</option></select>
+            <div class="templates" id="st-templates"></div>
+            <div class="st-saved">
+              <select class="field" id="st-saved" style="width:auto" title="Load a saved strategy"></select>
+              <button class="btn small" id="st-save" title="Save the legs as a strategy">Save</button>
+              <button class="btn small" id="st-del" title="Delete the selected saved strategy">Delete</button>
+              <button class="btn small" id="st-compare" title="Payoffs and figures of saved strategies side by side">Compare</button>
+              <button class="btn small" id="st-portfolio" title="Saved strategies with their P&amp;L at market prices">Portfolio</button>
               <div class="spacer"></div>
-              <button class="btn" id="st-save-basket">Save to basket</button>
-              <button class="btn primary" id="st-place">Place basket</button>
-            </div>
+              <button class="btn small" id="st-positions" title="Load open F&amp;O positions as legs, at their average price">From positions</button>
             </div>
           </div>
-          <div class="splitter" data-split="strategy" data-var="--st-left" data-cap="0.68" data-min="300" data-min-after="280"></div>
-          <div class="splitter h" data-split="strategy-h" data-var="--st-top" data-cap="0.75" data-min="120" data-min-after="160"></div>
-          <div class="strat-right">
-            <div class="sliders">
-              <div class="seg" id="st-views"><button data-v="payoff" class="on">Payoff</button><button data-v="table">Table</button><button data-v="premium" title="Combined premium of the open legs through the last session">Premium</button></div>
-              <label class="st-pos">Graph <span class="seg" id="st-layout"><button data-l="side">Side</button><button data-l="bottom">Bottom</button></span></label>
-              <label>Target date <input type="range" id="st-days" min="0" max="0" value="0"> <span class="num" id="st-days-v">T+0</span></label>
-              <label>IV shift <input type="range" id="st-ivshift" min="-50" max="50" value="0"> <span class="num" id="st-ivshift-v">+0%</span></label>
-              <label>Range <input type="range" id="st-range" min="2" max="20" value="6"> <span class="num" id="st-range-v">±6%</span></label>
+          <div class="section" style="padding:0">
+            <div class="legs-scroll"><table class="grid legs" id="st-legs"></table></div>
+            <div style="padding:8px 14px; display:flex; flex-wrap:wrap; gap:8px">
+              <button class="btn small" id="st-add-ce">+ CE leg</button>
+              <button class="btn small" id="st-add-pe">+ PE leg</button>
+              <button class="btn small" id="st-add-fut">+ Future</button>
+              <button class="btn small" id="st-shift-dn" title="Every open option leg one strike lower">Strikes −</button>
+              <button class="btn small" id="st-shift-up" title="Every open option leg one strike higher">Strikes +</button>
+              <label class="st-chk" title="Each leg's Greeks (position)"><input type="checkbox" id="st-leggreeks"> Leg Greeks</label>
+              <div class="spacer"></div>
+              <button class="btn small" id="st-clear">Clear</button>
             </div>
-            <div class="legend" id="st-legend"></div>
-            <div class="payoff-wrap"><canvas id="payoff"></canvas><div class="st-ptable hidden" id="st-ptable"></div><div class="tooltip hidden" id="payoff-tip"></div></div>
           </div>
+          <div class="section">
+            <h3>Summary</h3>
+            <div class="summary" id="st-summary"></div>
+            <div class="bk-margin" id="st-margin"></div>
+          </div>
+          <div class="section">
+            <h3>Net Greeks (position)</h3>
+            <div class="summary" id="st-greeks"></div>
+          </div>
+          <div class="section" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center">
+            <select class="field" id="st-product" style="width:auto"><option>NRML</option><option>MIS</option></select>
+            <select class="field" id="st-otype" style="width:auto"><option value="LTP">Limit @ LTP</option><option value="LIMIT">Limit @ entry price</option><option value="MARKET">Market</option></select>
+            <div class="spacer"></div>
+            <button class="btn" id="st-save-basket">Save to basket</button>
+            <button class="btn primary" id="st-place">Place basket</button>
+          </div>
+          <div class="sliders">
+            <div class="seg" id="st-views"><button data-v="payoff" class="on">Payoff</button><button data-v="table">Table</button><button data-v="premium" title="Combined premium of the open legs through the last session">Premium</button></div>
+            <label>Target date <input type="range" id="st-days" min="0" max="0" value="0"> <span class="num" id="st-days-v">T+0</span></label>
+            <label>IV shift <input type="range" id="st-ivshift" min="-50" max="50" value="0"> <span class="num" id="st-ivshift-v">+0%</span></label>
+            <label>Range <input type="range" id="st-range" min="2" max="20" value="6"> <span class="num" id="st-range-v">±6%</span></label>
+          </div>
+          <div class="legend" id="st-legend"></div>
+          <div class="payoff-wrap"><canvas id="payoff"></canvas><div class="st-ptable hidden" id="st-ptable"></div><div class="tooltip hidden" id="payoff-tip"></div></div>
         </div>
       </section>
 

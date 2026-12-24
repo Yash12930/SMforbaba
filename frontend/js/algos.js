@@ -1,7 +1,7 @@
 // Algos: legs plus entry / exit rules (custom formulas, joined by AND or OR); the server monitors and acts on them.
 // Alerts: the same rules and formulas in their own tab, but a TRUE rule only notifies (the server's "watch" mode, which
 // never sends an order). Both tabs are a makePanel(): one editor and one list each, with ids al-* / at-*.
-import { api, Feed } from "./api.js";
+import { api, Feed, ltpLimit } from "./api.js";
 import { px, int, cls, signed, el, toast, notifyFor, instLabel, expiryLabel, pick, isWhole, isLotQty, pxProblem, orderPxProblem } from "./fmt.js";
 import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort, basketDirty, saveBasketEdits } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
@@ -220,10 +220,22 @@ function makePanel(isAlerts) {
     }
     const side = held ? (leg.qty > 0 ? "BUY" : "SELL") : leg.side || "BUY";
     const lots = Math.max(1, Math.round(Math.abs(Number(leg.qty) || lot) / lot));
-    f.legs.push({ token: inst.token, symbol: inst.symbol, side, lots, lot_size: lot, kind: inst.kind, exchange: inst.exchange,
+    pushLeg(f, inst, { token: inst.token, symbol: inst.symbol, side, lots, lot_size: lot, kind: inst.kind, exchange: inst.exchange,
       multiplier: inst.multiplier || 1, tick_size: inst.tick_size || null, ...(held ? { held: true } : {}) });
     touch(); renderDetail();
     toast(`Added ${held ? "held " : ""}${side} ${int(lots * lot)} ${instLabel(inst)} to ${noun} "${f.name}"`, "ok");
+  }
+
+  // a new leg of the form f: its entry order is a LIMIT at the LTP (an alert sends nothing)
+  function pushLeg(f, inst, l) {
+    if (!isAlerts) {
+      l.order_type = "LIMIT";
+      l.price = ltpLimit(inst, l.side, (p) => {
+        if (!p || Number(l.price) || A.form !== f || !f.legs.includes(l)) return;
+        l.price = p; touch(); renderDetail();
+      });
+    }
+    f.legs.push(l);
   }
 
   const touch = () => { A.dirty = true; const b = $("save"); if (b) b.disabled = false; paintDraftLegs(); };
@@ -673,7 +685,7 @@ function makePanel(isAlerts) {
         if (isLeg(p)) { skipped.push(p.symbol); continue; }  // checked again after the wait
         (A.posAvg ||= new Map()).set(Number(p.token), Number(p.avg_price));
         (A.posQty ||= new Map()).set(Number(p.token), Number(p.qty));
-        f.legs.push({ token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
+        pushLeg(f, inst, { token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
           lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange,
           multiplier: inst.multiplier || 1, tick_size: inst.tick_size || null, held: true });
       }
@@ -721,7 +733,7 @@ function makePanel(isAlerts) {
     if (q.value) run();
     function add(i, side) {
       if (f.legs.some((l) => Number(l.token) === i.token && !l.held)) { toast(`${instLabel(i)} is already a leg`, "err"); return; }
-      f.legs.push({ token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1, tick_size: i.tick_size || null });
+      pushLeg(f, i, { token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1, tick_size: i.tick_size || null });
       touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
     }
     setTimeout(() => q.focus(), 0);

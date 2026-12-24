@@ -1,8 +1,8 @@
 // Order ticket, and the Positions / Orders tabs.
-import { api, Feed, emit, showChart } from "./api.js";
-import { px, int, cls, signed, el, instLabel, toast, flash, icon, isWhole } from "./fmt.js";
+import { api, Feed, emit, showChart, ltpLimit } from "./api.js";
+import { px, int, cls, signed, el, instLabel, toast, flash, icon, isWhole, orderPxProblem, toTick } from "./fmt.js";
 import { addToAlgo } from "./algos.js";
-import { addToBasket } from "./baskets.js";
+import { addToBasket, marginFor, marginShort } from "./baskets.js";
 import { getShown, showButton, signedPx } from "./show.js";
 
 let mode = { order_mode: "paper", broker: "paper" };
@@ -26,9 +26,14 @@ function modeNote() {
 }
 
 // ---- order ticket ----
+// Opens as LIMIT at the LTP. Choosing LIMIT again with no price typed takes the LTP then. Once filled, the price stays
+// put while the LTP moves.
+let closeTicket = null;  // the one on screen
 export function openTicket(inst, side = "BUY", opts = {}) {
   if (!inst || !inst.tradable) { toast("Indices are not tradable. Trade the future or options.", "err"); return; }
+  closeTicket?.();
   document.querySelector(".modal-bg")?.remove();
+  const streamed = Feed.tokens.has(inst.token);  // else the last price here may be old: the next one replaces it
   Feed.subscribe([inst.token]);
   const isFO = ["NFO", "BFO", "MCX"].includes(inst.exchange);
   const mult = inst.multiplier || 1;
@@ -46,7 +51,18 @@ export function openTicket(inst, side = "BUY", opts = {}) {
   const pxNote = el("span", { class: "muted", style: "font-size:11px" });  // a LIMIT / SL price beside the last price
   const err = el("div", { class: "err" });
   const submit = el("button", { class: `btn ${s === "BUY" ? "buy" : "sell"}`, style: "flex:1" });
-  if (opts.price) otype.value = "LIMIT";
+  const marginBox = el("div", { class: "tk-margin" });
+  otype.value = "LIMIT";
+  let typed = !!opts.price, preset = "", settled = streamed;  // typed: the price box is the user's own
+
+  // the price box follows the order type until something is typed in it
+  const presetPx = (again = false) => {
+    if (typed) return;
+    if (otype.value === "SL") { price.value = preset = ""; return; }  // a stop's limit is the user's to give
+    const ltp = Feed.get(inst.token)?.ltp;
+    if (otype.value !== "LIMIT" || !(ltp > 0) || (preset && !again)) return;
+    price.value = preset = String(toTick(ltp, inst.tick_size, s));
+  };
 
   const paintHead = () => {
     head.className = `mh ${s}`;
@@ -63,8 +79,10 @@ export function openTicket(inst, side = "BUY", opts = {}) {
     lots.classList.toggle("bad", !isWhole(lots.value));
     qtyNote.textContent = !isWhole(lots.value) ? `${isFO ? "lots" : "quantity"}: a whole number, 1 or more`
       : !isFO ? "" : mult > 1 ? `= ${int(q)} qty · ₹${int(mult)} per point per lot` : `= ${int(q)} qty (lot ${inst.lot_size})`;
+    presetPx();
     paintHead();
     paintPxNote();
+    refreshMargin();
   };
   const paintPxNote = () => {
     const ltp = Feed.get(inst.token)?.ltp, p = Number(price.value);
@@ -73,19 +91,64 @@ export function openTicket(inst, side = "BUY", opts = {}) {
     pxNote.textContent = ltp ? `LTP ${px(ltp)}${through ? " ⚠ limit is through the market: fills at about the LTP" : ""}` : "no LTP yet";
     pxNote.className = through ? "down" : "muted";
   };
+  // Kite's margin for this order beside the available funds; asked again when the order changes
+  let marginTimer = null, marginSeq = 0, marginSig = null;
+  const paintMargin = (m, note = "") => {
+    const v = (k, text, c = "") => el("div", {}, el("div", { class: "k" }, k), el("div", { class: `v num ${c}` }, text));
+    const short = marginShort(m), ok = m && !m.error, wait = !m && !note;
+    marginBox.replaceChildren(
+      v("Required margin", ok ? `₹${px(m.final)}` : wait ? "…" : "-", short ? "down" : ""),
+      v("Available margin", ok && m.available != null ? `₹${px(m.available)}` : wait ? "…" : "-"),
+      el("div", { class: `note ${short ? "down" : "muted"}` }, short ? `Not enough margin: short by ₹${px(short)}`
+        : note || (m?.error ? m.error : !ok ? "" : m.available != null ? "" : m.live ? "Available margin couldn't be read" : "Paper desk: no funds to compare with")));
+  };
+  const refreshMargin = () => {
+    const body = orderBody();
+    const bad = !isWhole(lots.value) || orderPxProblem(body, inst.tick_size);
+    const sig = bad ? "" : JSON.stringify(body);
+    if (sig === marginSig) return;
+    marginSig = sig;
+    clearTimeout(marginTimer);
+    const seq = ++marginSeq;
+    if (bad) { paintMargin(null, "Shown once the order is complete"); return; }
+    paintMargin(null);
+    marginTimer = setTimeout(async () => {
+      const m = await marginFor([body]);
+      if (seq === marginSeq) paintMargin(m);
+    }, 400);
+  };
   const paintQuote = () => {
     const t = Feed.get(inst.token);
     quote.innerHTML = t ? `LTP <b class="${cls(t.change)}">${px(t.ltp)}</b> Bid ${px(t.bid)} Ask ${px(t.ask)}` : "waiting for price…";
   };
   sideBtn.addEventListener("click", () => { s = s === "BUY" ? "SELL" : "BUY"; sync(); });
-  [lots, otype].forEach((n) => n.addEventListener("input", sync));
-  price.addEventListener("input", paintPxNote);
-  const off = Feed.onTicks((b) => { if (b.some((t) => t.token === inst.token)) { paintQuote(); paintPxNote(); } });
+  lots.addEventListener("input", sync);
+  otype.addEventListener("input", () => { if (price.value === "") typed = false; presetPx(true); sync(); });
+  price.addEventListener("input", () => { typed = true; paintPxNote(); refreshMargin(); });
+  trig.addEventListener("input", () => refreshMargin());
+  product.addEventListener("input", () => refreshMargin());
+  const off = Feed.onTicks((b) => {
+    if (!b.some((t) => t.token === inst.token)) return;
+    presetPx(!settled);
+    settled = true;
+    paintQuote();
+    paintPxNote();
+    refreshMargin();
+  });
+  // the live feed has a token limit: an instrument it leaves out is quoted here instead
+  const quoteNow = async () => { try { Feed.seed(await api(`/api/quotes?tokens=${inst.token}`)); } catch { /* the next one */ } };
+  const poll = setInterval(quoteNow, 3000);
 
-  const close = () => { off(); bg.remove(); };
+  const esc = (e) => { if (e.key === "Escape") close(); };
+  const close = () => {
+    off(); clearInterval(poll); clearTimeout(marginTimer); marginSeq++;
+    document.removeEventListener("keydown", esc);
+    if (closeTicket === close) closeTicket = null;
+    bg.remove();
+  };
   const orderBody = () => ({
     token: inst.token, side: s, qty: (Number(lots.value) || 0) * (isFO ? inst.lot_size : 1),
-    order_type: otype.value, price: Number(price.value) || 0, trigger_price: Number(trig.value) || 0, product: product.value,
+    order_type: otype.value, price: price.disabled ? 0 : Number(price.value) || 0, trigger_price: trig.disabled ? 0 : Number(trig.value) || 0, product: product.value,
   });
   // the same order, kept in a basket instead of sent now
   // lots as typed: 2.5 is refused, never rounded
@@ -118,12 +181,14 @@ export function openTicket(inst, side = "BUY", opts = {}) {
           el("label", {}, "Order type", otype),
           el("label", {}, "Price", price, pxNote)),
         el("div", { class: "row2" }, el("label", {}, "Trigger price", trig), el("span")),
-        modeNote(), err),
+        marginBox, modeNote(), err),
       el("div", { class: "mf" }, el("button", { class: "btn", onclick: close }, "Cancel"), toBasket, submit)));
   document.body.append(bg);
-  document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+  document.addEventListener("keydown", esc);
+  closeTicket = close;
   sync();
   paintQuote();
+  quoteNow();
   lots.focus();
 }
 
@@ -144,9 +209,12 @@ export function rowButtons(token, { product, algo } = {}) {
   ];
 }
 export const basketButton = (onclick) => el("button", { class: "act w", title: "Add to basket", onclick: (e) => { e.stopPropagation(); onclick(e); } }, "Basket");
-// one order for a basket: 1 lot (1 share) unless given; product by exchange
-export const basketItem = (i, side = "BUY", qty = 0, extra = {}) => ({ token: i.token, side, qty: qty || i.lot_size || 1,
-  product: ["NSE", "BSE"].includes(i.exchange) ? "CNC" : "NRML", order_type: "MARKET", ...extra });
+// one order for a basket: 1 lot (1 share) unless given; product by exchange; LIMIT at the LTP unless given
+export async function basketItem(i, side = "BUY", qty = 0, extra = {}) {
+  const price = extra.order_type ? 0 : await new Promise((done) => { const p = ltpLimit(i, side, done); if (p) done(p); });
+  return { token: i.token, side, qty: qty || i.lot_size || 1, product: ["NSE", "BSE"].includes(i.exchange) ? "CNC" : "NRML",
+    order_type: "LIMIT", price, ...extra };
+}
 export const chartButton = (inst) => el("button", { class: "act ico-btn", title: "Open chart", onclick: (e) => { e.stopPropagation(); showChart(inst); } }, icon("chart"));
 export const algoButton = (onclick) => el("button", { class: "act w", title: "Add to algo", onclick: (e) => { e.stopPropagation(); onclick(e); } }, "Algo");
 
@@ -194,7 +262,7 @@ function orderActions(o, tok) {
     ...(tok ? rowButtons(tok, { product: o.product }) : []),
     isOpen(o) ? el("button", { class: "act w", title: "Cancel order", onclick: (e) => { e.stopPropagation(); cancel(o.id); } }, "Cancel") : null,
     tok ? algoButton(withInst(tok, (i) => addToAlgo(i, { side: o.side, qty: o.qty }))) : null,
-    tok ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, o.side, o.qty, { product: o.product, order_type: o.order_type,
+    tok ? basketButton(withInst(tok, async (i) => addToBasket([await basketItem(i, o.side, o.qty, { product: o.product, order_type: o.order_type,
       price: o.price || 0, trigger_price: o.trigger_price || 0 })], `${o.side} ${o.symbol}`))) : null,
   ];
 }
@@ -277,7 +345,7 @@ function positionActions(p, tok) {
     p.qty ? el("button", { class: "act w", title: "Exit at market: the open quantity as the broker has it now", disabled: exiting.has(posKey(p)),
       onclick: (e) => { e.stopPropagation(); exit(p); } }, exiting.has(posKey(p)) ? "Exiting…" : "Exit") : null,
     tok && p.qty ? algoButton(withInst(tok, (i) => addToAlgo(i, { held: true, qty: p.qty, avg_price: p.avg_price }))) : null,
-    tok && p.qty ? basketButton(withInst(tok, (i) => addToBasket([basketItem(i, p.qty > 0 ? "BUY" : "SELL", Math.abs(p.qty), { product: p.product })],
+    tok && p.qty ? basketButton(withInst(tok, async (i) => addToBasket([await basketItem(i, p.qty > 0 ? "BUY" : "SELL", Math.abs(p.qty), { product: p.product })],
       `${p.qty > 0 ? "BUY" : "SELL"} ${int(Math.abs(p.qty))} ${p.symbol}`))) : null,
   ];
 }
