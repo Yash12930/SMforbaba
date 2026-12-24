@@ -498,7 +498,7 @@ function makePanel(isAlerts) {
       el("div", { class: "ad-head" }, name, el("span", { class: `st ${state}`, "data-live": "state" }, a ? stateText(a) : "unsaved"), el("div", { class: "spacer" }), ...btns),
     ];
     if (a && state !== "draft") parts.push(el("div", { class: "live", id: `${P}-live` }));
-    if (isAlerts) parts.push(secRules(f, "rules"), secLegs(f, a));
+    if (isAlerts) parts.push(secLegs(f, a), secRules(f, "rules"));
     else parts.push(secMode(f, a), secLegs(f, a), secRules(f, "entry_rules"), secRules(f, "rules"));
     if (a) parts.push(el("div", { class: "ad-sec" }, el("h3", {}, "Activity"), el("div", { class: "alog", id: `${P}-log` })));
     box.replaceChildren(...parts);
