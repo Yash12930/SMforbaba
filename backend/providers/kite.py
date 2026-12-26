@@ -30,7 +30,8 @@ if config.KITE_IPV4_ONLY:
     import urllib3.util.connection as _u3conn
     _u3conn.allowed_gai_family = lambda: socket.AF_INET
 
-KITE_INTERVAL = {"1m": "minute", "5m": "5minute", "15m": "15minute", "1h": "60minute", "1D": "day"}
+KITE_INTERVAL = {"1m": "minute", "3m": "3minute", "5m": "5minute", "10m": "10minute", "15m": "15minute",
+                 "30m": "30minute", "1h": "60minute", "1D": "day"}
 ORDER_TYPE = {"MARKET": "MARKET", "LIMIT": "LIMIT", "SL": "SL", "SL-M": "SL-M"}
 
 

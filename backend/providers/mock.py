@@ -298,7 +298,8 @@ class MockProvider(Provider):
         return out
 
     def candles(self, inst: Instrument, interval: str, start: datetime, end: datetime) -> list[dict]:
-        step = {"1m": timedelta(minutes=1), "5m": timedelta(minutes=5), "15m": timedelta(minutes=15),
+        step = {"1m": timedelta(minutes=1), "3m": timedelta(minutes=3), "5m": timedelta(minutes=5),
+                "10m": timedelta(minutes=10), "15m": timedelta(minutes=15), "30m": timedelta(minutes=30),
                 "1h": timedelta(hours=1), "1D": timedelta(days=1)}[interval]
         daily = interval == "1D"
         times = _bar_times(start.astimezone(IST), end.astimezone(IST), step, daily)[-3000:]

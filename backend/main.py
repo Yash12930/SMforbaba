@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from . import baskets, config, strategies, watchlists
 from . import forward as fwdmod
 from .analytics import Analytics
+from .batch import Batch, NothingSent, Refused, Unclear
 from .forward import current_rate, forward, parity_tokens
 from .greeks import IST, expiry_close, greeks, implied_vol, market_now, years_to_expiry
 from .hub import Client, TickHub
@@ -60,7 +61,7 @@ class Desk:
     def __init__(self, name: str, brk: Provider, algo_file) -> None:
         self.name, self.broker = name, brk
         self.evaluator = Evaluator(lambda: data, lambda: brk, hub)
-        self.algos = AlgoEngine(lambda: data, lambda: brk, self._algo_place, hub, self.evaluator,
+        self.algos = AlgoEngine(lambda: data, lambda: brk, self._algo_place, self._algo_batch, hub, self.evaluator,
                                 config.ALGO_INTERVAL, state_file=algo_file, desk=name)
 
     @property
@@ -71,6 +72,11 @@ class Desk:
                     trigger_price: float = 0, go=None) -> list[str]:
         return _place(OrderIn(token=token, side=side, qty=qty, order_type=order_type, price=price,
                               trigger_price=trigger_price, product=product), self, go)
+
+    def _algo_batch(self, orders: list[dict], **hooks) -> dict:
+        """An algo's orders sent together: {token, side, qty, order_type, price, trigger_price, product, reprice}."""
+        return _send_together([(OrderIn(**{k: v for k, v in o.items() if k != "reprice"}), o.get("reprice")) for o in orders],
+                              self, **hooks)
 
 
 desks = {"main": Desk("main", broker, config.DATA_DIR / "algos.json")}
@@ -647,6 +653,10 @@ def _validate(o: OrderIn, desk: Desk, cache: Optional[dict] = None) -> dict:
 UNKNOWN = "order status unknown: check Orders before retrying"
 
 
+def _find_tag(broker, tag: str) -> Optional[str]:
+    return next((str(r["id"]) for r in broker.orders() if r.get("tag") == tag), None)
+
+
 def _by_tag(broker, tag: str) -> Optional[str]:
     """The id of today's order sent with this tag, if the order book shows one (read a few times: an order
     accepted just before a timeout can take a moment to appear)."""
@@ -654,9 +664,9 @@ def _by_tag(broker, tag: str) -> Optional[str]:
         if i:
             time.sleep(1)
         try:
-            for r in broker.orders():
-                if r.get("tag") == tag:
-                    return str(r["id"])
+            oid = _find_tag(broker, tag)
+            if oid:
+                return oid
         except Exception as e:
             log.warning("order book read after a failed placement: %s", e)
     return None
@@ -702,20 +712,30 @@ def _send(v: dict, desk: Desk, go=None) -> list[str]:
 
 
 def _send_one(v: dict, desk: Desk) -> str:
-    """Send one order (one slice). Each order carries a unique tag, so an error that leaves its fate unclear
-    (a timeout after the broker accepted it) is settled from the order book, never by sending it again."""
+    """Send one order (one slice)."""
+    try:
+        return _place_tagged(v, desk)
+    except Refused as e:
+        raise HTTPException(400, str(e))
+    except Unclear as e:
+        raise HTTPException(502, str(e))
+
+
+def _place_tagged(v: dict, desk: Desk) -> str:
+    """Each order carries a unique tag, so an error that leaves its fate unclear (a timeout after the broker accepted
+    it) is settled from the order book, never by sending it again. Raises Refused (nothing was placed) or Unclear."""
     broker = desk.broker
     tag = "GD" + uuid.uuid4().hex[:18]  # Kite: alphanumeric, at most 20 characters
     try:
         oid = broker.place_order(v["target"], v["side"], v["qty"], v["order_type"], v["price"], v["trigger_price"],
                                  v["product"], tag=tag)
-    except ProviderError as e:  # refused: nothing was placed
-        raise HTTPException(400, str(e))
+    except ProviderError as e:
+        raise Refused(str(e))
     except Exception as e:
         log.exception("order placement failed; looking it up by tag %s", tag)
         oid = _by_tag(broker, tag)
         if not oid:
-            raise HTTPException(502, f"{UNKNOWN} ({broker.name}: {e})")
+            raise Unclear(f"{UNKNOWN} ({broker.name}: {e})", tag)
         log.warning("order %s (tag %s) was placed despite the error", oid, tag)
     hub.event({"type": "orders"})
     return str(oid)
@@ -732,94 +752,75 @@ def place_order(o: OrderIn, request: Request):
     return {"order_id": ids[0], "order_ids": ids}
 
 
-BUY_SETTLE = 3.0                       # seconds a basket waits for its buys' first status before the sells
-DEAD = ("REJECTED", "CANCELLED")
-
-
 def _label(o: OrderIn) -> str:
     inst = data.instruments.get(o.token)
     return f"{o.side.upper()} {o.qty} {inst.symbol if inst else o.token}"
 
 
-def _dead_buys(broker, ids: dict) -> dict:
-    """{order id: reason} for the basket's buys the broker rejected or cancelled after accepting them (a hedge
-    refused for margin comes back this way), read until each has a status past validation or BUY_SETTLE ends."""
-    out, end = {}, time.time() + BUY_SETTLE
-    while True:
+class _DeskIO:
+    """A desk's broker, as a Batch uses it."""
+
+    def __init__(self, desk: Desk) -> None:
+        self.desk, self.last = desk, 0.0
+
+    def place(self, v: dict, qty: int) -> str:
+        if not self.desk.paper:
+            time.sleep(max(0.0, self.last + SLICE_GAP - time.time()))
         try:
-            book = {str(r["id"]): r for r in broker.orders()}
-        except Exception as e:
-            log.warning("basket: order book read failed: %s", e)
-            book = {}
-        pending = False
-        for oid in ids:
-            r = book.get(oid)
-            st = str((r or {}).get("status") or "").upper()
-            if st in DEAD:
-                out[oid] = f"{st.lower()}: {(r or {}).get('message') or ''}".rstrip(": ")
-            elif not st or ("PENDING" in st and st != "TRIGGER PENDING") or "REQ" in st:
-                pending = True
-        if not pending or time.time() >= end:
-            return out
-        time.sleep(0.4)
+            return _place_tagged({**v, "qty": qty}, self.desk)
+        finally:
+            self.last = time.time()
+
+    def find(self, tag: str) -> Optional[str]:
+        return _find_tag(self.desk.broker, tag)
+
+    def book(self) -> dict:
+        return {str(r["id"]): r for r in self.desk.broker.orders()}
+
+    def cancel(self, oid: str) -> None:
+        self.desk.broker.cancel_order(oid)
+        hub.event({"type": "orders"})
+
+    def held(self) -> dict:
+        return _held(self.desk, {})
+
+    @staticmethod
+    def slices(v: dict) -> list[int]:
+        return order_slices(v["inst"], v["qty"])
+
+
+def _send_together(orders: list[tuple], desk: Desk, **hooks) -> dict:
+    """Orders [(OrderIn, reprice or None)] as one Batch (see batch.py). Every one is checked first; if any can't go,
+    nothing is sent (NothingSent, listing each problem)."""
+    cache, checked, problems = {}, [], []
+    for o, reprice in orders:
+        try:
+            checked.append({**_validate(o, desk, cache), "reprice": reprice})
+        except HTTPException as e:
+            if e.status_code in (401, 403, 502, 503):  # the desk, not the order: same for every order
+                raise NothingSent(str(e.detail))
+            problems.append(f"{_label(o)}: {e.detail}")
+    if problems:
+        raise NothingSent("; ".join(problems))
+    res = Batch(_DeskIO(desk), checked, config.HEDGE_WAIT, **hooks).run()
+    hub.event({"type": "orders"})
+    return res
 
 
 @app.post("/api/orders/basket")
 def place_basket(b: BasketIn, request: Request):
-    """Every order is checked first; if any can't go, nothing is sent (400 listing each problem). Then buys go
-    first, so hedges are in place before short legs. A buy that isn't placed (or is rejected right after) holds
-    back every sell: no short goes out without its hedge. results[].status: placed | failed | rejected | not sent |
-    partly sent (an order above the freeze quantity whose later slices failed). order_ids: one per slice."""
+    """Orders sent as one (batch.py): hedges first, a failed one tried 3 times, else all taken back. Answers once it is
+    settled: {outcome: placed | undone | stuck, why, results: a row per order (Batch.rows)}. 400: nothing was sent."""
     desk = _desk(request)
     _require_ready()
     if not b.orders:
         raise HTTPException(400, "no orders")
-    cache, checked, problems = {}, [], []
-    for o in b.orders:
-        try:
-            checked.append((o, _validate(o, desk, cache)))
-        except HTTPException as e:
-            if e.status_code in (401, 403, 502, 503):  # the desk, not the order: same for every order
-                raise HTTPException(e.status_code, f"Nothing sent: {e.detail}")
-            problems.append(f"{_label(o)}: {e.detail}")
-    if problems:
-        raise HTTPException(400, "Nothing sent. " + "; ".join(problems))
-    results, failed, buys = [], None, {}
-    checked.sort(key=lambda x: x[1]["side"] != "BUY")
-    for o, v in checked:
-        row = {"token": o.token, "symbol": v["inst"].symbol, "side": v["side"], "qty": v["qty"]}
-        if v["side"] == "SELL" and failed is None and buys:
-            dead = _dead_buys(desk.broker, buys)
-            if dead:
-                for r in results:
-                    ids = r.get("order_ids") or []
-                    why = next((dead[i] if len(ids) == 1 else f"order {i} (slice {n + 1} of {len(ids)}) {dead[i]}"
-                                for n, i in enumerate(ids) if i in dead), None)
-                    if why:  # a sliced buy: one slice rejected is the hedge not (fully) in place
-                        r.update(ok=False, status="rejected", error=why)
-                failed = next(r["symbol"] for r in results if r["status"] == "rejected")
-            buys = {}
-        if v["side"] == "SELL" and failed is not None:
-            results.append({**row, "ok": False, "status": "not sent", "error": f"BUY {failed} failed"})
-            continue
-        try:
-            ids = _send(v, desk)
-            results.append({**row, "ok": True, "status": "placed", "order_id": ids[0], "order_ids": ids})
-            if v["side"] == "BUY":
-                buys.update(dict.fromkeys(ids, True))
-        except PartlySent as e:  # some slices out: not the order as asked, so like a failed one (holds back sells)
-            results.append({**row, "ok": False, "status": "partly sent", "error": e.detail,
-                            "order_id": e.order_ids[0], "order_ids": e.order_ids})
-            if v["side"] == "BUY" and failed is None:
-                failed = row["symbol"]
-        except HTTPException as e:
-            results.append({**row, "ok": False, "status": "failed", "error": e.detail})
-            if v["side"] == "BUY" and failed is None:
-                failed = row["symbol"]
-    count = lambda st: sum(r["status"] == st for r in results)
-    return {"results": results, "placed": count("placed"),
-            "failed": count("failed") + count("rejected") + count("partly sent"),
-            "not_sent": count("not sent")}
+    tell = lambda msg, level="info", kind=None: log.log(logging.INFO if level == "info" else logging.WARNING, "basket: %s", msg)
+    try:
+        res = _send_together([(o, None) for o in b.orders], desk, say=tell)
+    except NothingSent as e:
+        raise HTTPException(400, f"Nothing sent. {e}")
+    return {"outcome": res["outcome"], "why": res["why"], "results": res["rows"]}
 
 
 class MarginIn(BaseModel):
@@ -941,7 +942,7 @@ def delete_basket(basket_id: str):
 
 @app.post("/api/baskets/{basket_id}/execute")
 def execute_basket(basket_id: str, request: Request):
-    """Place every order of the basket on this desk, buys first."""
+    """Send the basket's orders on this desk, as place_basket does."""
     _require_ready()
     b = baskets.get(basket_id)
     if not b:

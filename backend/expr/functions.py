@@ -12,6 +12,7 @@ from typing import Any, Callable
 from .. import config
 from ..greeks import IST, greeks, implied_vol, now_ist, years_to_expiry
 from ..forward import current_rate, forward, parity_tokens
+from . import bars
 from .formula import SheetError, to_bool, to_num, to_str
 
 FUNCS: dict[str, dict] = {}
@@ -45,17 +46,14 @@ def nums(args: list) -> list[float]:
     return out
 
 
-def _interval(v: Any) -> str:
-    iv = to_str(v).strip()
-    aliases = {"1": "1m", "1M": "1m", "1MIN": "1m", "5": "5m", "5MIN": "5m", "15": "15m", "15MIN": "15m",
-               "60": "1h", "1H": "1h", "60M": "1h", "D": "1D", "1D": "1D", "DAY": "1D"}
-    iv = aliases.get(iv.upper(), iv)
-    if iv not in ("1m", "5m", "15m", "1h", "1D"):
-        raise SheetError("#VALUE!", f"interval must be 1m, 5m, 15m, 1h or 1D (got {iv})")
-    return iv
+def _interval(v: Any) -> bars.Interval:
+    try:
+        return bars.parse(f"{v:g}" if isinstance(v, float) else to_str(v))
+    except ValueError as e:
+        raise SheetError("#VALUE!", f"{e} (got {to_str(v)})")
 
 
-def _period(v: Any, lo: int = 1, hi: int = 500) -> int:
+def _period(v: Any, lo: int = 1, hi: int = 2000) -> int:
     n = int(to_num(v))
     if not lo <= n <= hi:
         raise SheetError("#VALUE!", f"period must be between {lo} and {hi}")
@@ -188,10 +186,10 @@ for _g, _d in [("IV", "Implied volatility (%)"), ("DELTA", "Delta"), ("GAMMA", "
 
 
 # ---------------------------------------------------------------- indicators
-@fn("SMA", "SMA(symbol, interval, period)", "Simple moving average of closes. interval: 1m 5m 15m 1h 1D", "Indicators", (3, 3))
+@fn("SMA", "SMA(symbol, interval, period)", "Simple moving average of closes. interval: any number of m, h, D, W or mo (minutes, hours, days, weeks, months)", "Indicators", (3, 3))
 def _sma(ctx, a):
-    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]))]
     n = _period(a[2])
+    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]), n)]
     if len(closes) < n:
         raise SheetError("#N/A", f"need {n} candles, have {len(closes)}")
     return sum(closes[-n:]) / n
@@ -207,8 +205,8 @@ def ema_series(values: list[float], n: int) -> list[float]:
 
 @fn("EMA", "EMA(symbol, interval, period)", "Exponential moving average of closes", "Indicators", (3, 3))
 def _ema(ctx, a):
-    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]))]
     n = _period(a[2])
+    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]), 4 * n)]
     if len(closes) < n:
         raise SheetError("#N/A", f"need {n} candles, have {len(closes)}")
     return ema_series(closes, n)[-1]
@@ -216,8 +214,8 @@ def _ema(ctx, a):
 
 @fn("RSI", "RSI(symbol, interval, [period=14])", "Wilder's RSI of closes (0-100)", "Indicators", (2, 3))
 def _rsi(ctx, a):
-    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]))]
     n = _period(a[2]) if len(a) > 2 else 14
+    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]), 4 * n)]
     if len(closes) <= n:
         raise SheetError("#N/A", f"need {n + 1} candles, have {len(closes)}")
     gains = [max(closes[i] - closes[i - 1], 0) for i in range(1, len(closes))]
@@ -228,10 +226,21 @@ def _rsi(ctx, a):
     return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
 
 
+@fn("ROC", "ROC(symbol, interval, [period=9])", "Rate of change (%): the close against the close period candles earlier", "Indicators", (2, 3))
+def _roc(ctx, a):
+    n = _period(a[2]) if len(a) > 2 else 9
+    closes = [c["close"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]), n + 1)]
+    if len(closes) <= n:
+        raise SheetError("#N/A", f"need {n + 1} candles, have {len(closes)}")
+    if not closes[-1 - n]:
+        raise SheetError("#DIV/0!", "the earlier close is 0")
+    return (closes[-1] / closes[-1 - n] - 1) * 100
+
+
 @fn("ATR", "ATR(symbol, interval, [period=14])", "Wilder's Average True Range", "Indicators", (2, 3))
 def _atr(ctx, a):
-    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]))
     n = _period(a[2]) if len(a) > 2 else 14
+    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]), 4 * n)
     if len(cs) <= n:
         raise SheetError("#N/A", f"need {n + 1} candles, have {len(cs)}")
     trs = [max(c["high"] - c["low"], abs(c["high"] - p["close"]), abs(c["low"] - p["close"])) for p, c in zip(cs, cs[1:])]
@@ -243,7 +252,7 @@ def _atr(ctx, a):
 
 @fn("VWAP", "VWAP(symbol, [interval=1m])", "Today's volume-weighted average price (needs volume, so not for indices)", "Indicators", (1, 2))
 def _vwap(ctx, a):
-    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]) if len(a) > 1 else "1m")
+    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1] if len(a) > 1 else "1m"))
     today = now_ist().date()
     pv = vol = 0.0
     for c in cs:
@@ -257,25 +266,25 @@ def _vwap(ctx, a):
 
 @fn("HHV", "HHV(symbol, interval, period)", "Highest high of the last N candles (including the current one)", "Indicators", (3, 3))
 def _hhv(ctx, a):
-    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]))
-    return max(c["high"] for c in cs[-_period(a[2]):])
+    n = _period(a[2])
+    return max(c["high"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]), n)[-n:])
 
 
 @fn("LLV", "LLV(symbol, interval, period)", "Lowest low of the last N candles (including the current one)", "Indicators", (3, 3))
 def _llv(ctx, a):
-    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]))
-    return min(c["low"] for c in cs[-_period(a[2]):])
+    n = _period(a[2])
+    return min(c["low"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]), n)[-n:])
 
 
 @fn("CANDLE", "CANDLE(symbol, interval, \"open\"|\"high\"|\"low\"|\"close\"|\"volume\", [back=0])",
     "A field of a candle; back 0 = current (forming) candle, 1 = previous. CANDLE(\"NIFTY\",\"1D\",\"high\",1) = yesterday's high",
     "Indicators", (3, 4))
 def _candle(ctx, a):
-    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]))
     field = to_str(a[2]).lower()
     if field not in ("open", "high", "low", "close", "volume"):
         raise SheetError("#VALUE!", "field must be open, high, low, close or volume")
     back = int(to_num(a[3])) if len(a) > 3 else 0
+    cs = ctx.candles(ctx.inst(a[0]), _interval(a[1]), max(back, 0) + 1)
     if not 0 <= back < len(cs):
         raise SheetError("#N/A", f"only {len(cs)} candles available")
     return float(cs[-1 - back].get(field) or 0)

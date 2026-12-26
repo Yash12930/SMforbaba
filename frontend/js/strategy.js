@@ -3,7 +3,7 @@ import { api, Feed, on } from "./api.js";
 import { px, money, signed, el, expiryLabel, toast, fixed, pick, isWhole, toTick } from "./fmt.js";
 import * as BS from "./bs.js";
 import { fetchChain, getChain } from "./chain.js";
-import { addToBasket, marginFor, paintMargin, showBasketError, showBasketResult } from "./baskets.js";
+import { addToBasket, marginFor, paintMargin, sendTogether, showBasketError, showBasketResult, TOGETHER } from "./baskets.js";
 import { Chart, PALETTE, istTime } from "./charts.js";
 import { css, onTheme, alpha } from "./theme.js";
 
@@ -875,8 +875,8 @@ async function placeBasket() {
       const ltp = ltpOf(l), p = orders[i].price;
       return `${l.side} ${l.lots} x ${l.symbol} LMT ${px(p)} (LTP ${ltp != null ? px(ltp) : "-"}${otypeOf() === "LIMIT" && Math.abs(p - Number(l.entry)) > 1e-9 ? `; Entry ${fixed(l.entry)} put on the tick` : ""})`;
     }).join("\n");
-    if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}`)) return;
-    showBasketResult(await api("/api/orders/basket", { method: "POST", body: { orders } }), "Strategy");
+    if (!confirm(`Place ${legs.length} order(s)?\n\n${lines}${legs.length > 1 ? `\n\n${TOGETHER}` : ""}`)) return;
+    showBasketResult(await sendTogether("/api/orders/basket", { body: { orders } }, "Strategy"), "Strategy");
   } catch (e) { showBasketError(e); } finally { busy = false; btn.disabled = false; }
 }
 

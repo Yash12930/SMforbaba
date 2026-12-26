@@ -67,16 +67,30 @@ function refreshMargin(delay = 600) {
 }
 
 // ---------------------------------------------------------------- placing
-// what placing a basket did: a toast when every order was placed, else a dialog with each order's outcome
+export const TOGETHER = "Hedges go first; sells wait until the buys fill. If an order fails 3 times or a buy doesn't fill in time, all are cancelled and what filled is reversed at market.";
+
+// send orders together; a note stays up until the server has settled them
+export async function sendTogether(path, opts, what) {
+  const note = el("div", { class: "toast" }, `${what}: sending the orders…`);
+  document.getElementById("toasts").append(note);
+  try { return await api(path, { method: "POST", ...opts }); } finally { note.remove(); }
+}
+
+const OUTCOME = { filled: "FILLED", "partly filled": "PARTLY FILLED", waiting: "PLACED, not filled yet", failed: "FAILED", cancelled: "CANCELLED",
+  reversed: "FILLED, THEN REVERSED", "partly reversed": "PARTLY REVERSED", open: "STILL OPEN", unknown: "UNKNOWN, check Orders", "not sent": "NOT SENT" };
+// what placing a basket did: a toast when every order went in, else a dialog with each order's outcome
 export function showBasketResult(res, what) {
-  const n = res.results.length;
-  if (res.placed === n) { toast(`${what}: ${n} order(s) placed`, "ok"); return; }
-  const head = `${what}: ${res.placed} placed, ${res.failed} failed, ${res.not_sent} not sent`;
-  const lines = res.results.map((r) => `${r.status.toUpperCase()}  ${r.side} ${int(r.qty)} ${r.symbol}` +
-    (r.order_ids?.length > 1 ? ` · orders ${r.order_ids.join(", ")}` : r.order_id ? ` · order ${r.order_id}` : "") +
-    (r.error ? ` · ${r.error}` : ""));
+  const n = res.results.length, count = (s) => res.results.filter((r) => r.status === s).length;
+  if (res.outcome === "placed" && count("filled") + count("waiting") === n) {
+    toast(`${what}: ${n} order(s) placed` + (count("waiting") ? `, ${count("waiting")} not filled yet` : ", all filled"), "ok");
+    return;
+  }
+  const head = res.outcome === "stuck" ? `${what}: FAILED, and not everything could be taken back. Check Orders and Positions`
+    : res.outcome === "undone" ? `${what}: taken back` : `${what}: not every order went in`;
+  const lines = res.results.map((r) => `${r.side} ${int(r.qty)} ${r.symbol}: ${OUTCOME[r.status] || r.status}` +
+    (r.avg_price ? ` @ ${px(r.avg_price)}` : "") + (r.reversed ? ` → ${px(r.reversed_price)}` : "") + (r.error ? ` · ${r.error}` : ""));
   toast(head, "err");
-  alert(`${head}\n\n${lines.join("\n")}`);
+  alert(`${head}${res.why ? `\n${res.why}` : ""}\n\n${lines.join("\n")}`);
 }
 // a basket refused before anything was sent lists every problem: shown in a dialog, the rest as a toast
 export const showBasketError = (e) => (e.message.startsWith("Nothing sent") ? alert(e.message) : toast(e.message, "err"));
@@ -236,11 +250,11 @@ async function execute() {
   const lines = [...f.items].sort((a, b) => (a.side !== "BUY") - (b.side !== "BUY")).map((it) => `  ${it.side} ${int(it.qty)} ${it.inst.symbol} · ${priceText(it)}${ltpText(it)} · ${it.product}`);
   const m = await marginFor(f.items);
   paintMargin(m);
-  if (!confirm(`Execute basket "${f.name}"?\n\n${lines.join("\n")}\n\n${marginText(m)}\n\nBuys first; if a buy fails, no sells are sent. Using ${where}.`)) return;
+  if (!confirm(`Execute basket "${f.name}"?\n\n${lines.join("\n")}\n\n${marginText(m)}\n\n${TOGETHER}\n\nUsing ${where}.`)) return;
   // the server executes the saved basket: one changed meanwhile (orders added from elsewhere) isn't what was confirmed
   if (B.sel !== f.id || B.dirty || JSON.stringify(current()?.items || []) !== snap) { toast("Basket changed while confirming: not executed. Press Execute again.", "err"); return; }
   try {
-    showBasketResult(await api(`/api/baskets/${f.id}/execute`, { method: "POST" }), `Basket "${f.name}"`);
+    showBasketResult(await sendTogether(`/api/baskets/${f.id}/execute`, {}, `Basket "${f.name}"`), `Basket "${f.name}"`);
   } catch (e) { showBasketError(e); }
 }
 
@@ -266,7 +280,7 @@ function renderDetail() {
       el("tbody", {}, ...rows)) : el("div", { class: "help" }, "No orders yet."),
     el("div", { class: "block-warn", id: "bk-block", hidden: true }),
     el("div", { class: "bk-margin", id: "bk-margin" }),
-    el("div", { class: "help", style: "margin-top:8px" }, "Execute checks every order first and sends nothing if one is invalid. Buys go first; if a buy fails, no sells are sent. Margin is Kite's, with the hedge benefit; on the live desk it counts your open positions."),
+    el("div", { class: "help", style: "margin-top:8px" }, `Execute checks every order first and sends nothing if one is invalid. ${TOGETHER} Margin is Kite's, with the hedge benefit; on the live desk it counts your open positions.`),
     searchBox(f));
   box.replaceChildren(head, sec);
   paintProblems();

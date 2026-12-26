@@ -3,7 +3,7 @@
 // never sends an order). Both tabs are a makePanel(): one editor and one list each, with ids al-* / at-*.
 import { api, Feed, ltpLimit } from "./api.js";
 import { px, int, cls, signed, el, toast, notifyFor, instLabel, expiryLabel, pick, isWhole, isLotQty, toTick, pxProblem, orderPxProblem } from "./fmt.js";
-import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort, basketDirty, saveBasketEdits } from "./baskets.js";
+import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort, basketDirty, saveBasketEdits, TOGETHER } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
 import { showPanel } from "./layout.js";
@@ -97,7 +97,7 @@ function makePanel(isAlerts) {
   const $ = (id) => document.getElementById(`${P}-${id}`);
   const MODE = isAlerts ? "watch" : "enter", noun = isAlerts ? "alert" : "algo", Noun = isAlerts ? "Alert" : "Algo", tab = isAlerts ? "Alerts" : "Algos";
   const mine = (list) => list.filter((a) => (a.mode === "watch") === isAlerts);
-  const stateText = (a) => (isAlerts && a.state === "running" ? "active" : STATE_TEXT[a.state] || a.state);
+  const stateText = (a) => (a.sending ? "sending orders" : isAlerts && a.state === "running" ? "active" : STATE_TEXT[a.state] || a.state);
 
   async function init() {
     $("new").addEventListener("click", newAlgo);
@@ -434,7 +434,7 @@ function makePanel(isAlerts) {
       const rules = [...await ruleLines("Entry rule", f.entry_rules), ...await ruleLines("Exit rule", f.rules)];
       const lines = [
         `Entry: ${f.entry_rules.length ? `when ${joinText(f.entry_rules, f.entry_join, "entry")} TRUE` : "now, at Start"}`,
-        f.legs.length ? `Legs' orders at entry, buys first:\n  ${orders.join("\n  ")}` : "No legs",
+        f.legs.length ? `Legs' orders at entry, buys first:\n  ${orders.join("\n  ")}${orders.length > 1 ? `\n${TOGETHER} The algo then stops.` : ""}` : "No legs",
         `Exit: ${f.rules.length ? `when ${joinText(f.rules, f.exit_join, "exit")} TRUE` : "none; done once the orders fill, positions left as they are"}`,
       ];
       text = `Start "${f.name}"?\n\n${lines.join("\n")}${rules.length ? `\n\n${rules.join("\n")}` : ""}\n\nUsing ${where()}.`;

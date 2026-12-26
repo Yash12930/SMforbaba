@@ -127,6 +127,10 @@ FREEZE_QTY = _freeze()
 RISK_FREE_RATE = float(_env("RISK_FREE_RATE", "0.055"))  # discounting only: options are priced off the market forward
 OPTION_CHAIN_STRIKES = int(_env("OPTION_CHAIN_STRIKES", "20"))  # strikes each side of ATM
 
+# Several orders sent together: seconds a SELL waits for the BUYs before it (its hedge) to fill, before the lot is
+# cancelled and what filled is reversed
+HEDGE_WAIT = min(max(1.0, float(_env("HEDGE_WAIT") or 60)), 240.0)
+
 # Algos: seconds between checks of entry / exit rules
 ALGO_INTERVAL = float(_env("ALGO_INTERVAL", "1"))
 # Movers scanner: seconds between price samples, and the longest look-back window kept

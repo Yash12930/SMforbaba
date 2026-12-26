@@ -12,14 +12,15 @@ from typing import Any, Callable, Optional
 
 from ..greeks import IST
 from ..models import Instrument
+from . import bars
 from .formula import SheetError, compare, literal, parse_formula, to_bool, to_num, to_str
 from .functions import FUNCS, LAZY
 
 log = logging.getLogger("expr")
 
-CANDLE_LOOKBACK_DAYS = {"1m": 4, "5m": 20, "15m": 50, "1h": 150, "1D": 900}
-CANDLE_REFRESH_S = {"1m": 30, "5m": 90, "15m": 180, "1h": 600, "1D": 1800}
-STEP_S = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "1D": 86400}
+# how often the broker's candles are read again (the bar being formed follows the live price meanwhile)
+CANDLE_REFRESH_S = {"1m": 30, "3m": 60, "5m": 90, "10m": 120, "15m": 180, "30m": 300, "1h": 600, "1D": 1800}
+CANDLE_RETRY_S = 15
 LOADING = "#LOADING"
 
 ExprError = SheetError
@@ -60,8 +61,8 @@ class Ctx:
     def tick(self, inst: Instrument) -> dict:
         return self.ev.tick(inst)
 
-    def candles(self, inst: Instrument, interval: str) -> list[dict]:
-        return self.ev.candles(inst, interval)
+    def candles(self, inst: Instrument, interval: bars.Interval, need: int = 0) -> list[dict]:
+        return self.ev.candles(inst, interval, need)
 
     def position(self, inst: Instrument) -> Optional[dict]:
         return self.ev.position(inst)
@@ -141,15 +142,17 @@ class Evaluator:
             raise SheetError(LOADING, f"waiting for {inst.symbol} price")
         return t
 
-    def candles(self, inst: Instrument, interval: str) -> list[dict]:
-        key = (inst.token, interval)
+    def candles(self, inst: Instrument, iv: bars.Interval, need: int = 0) -> list[dict]:
+        """Bars of any interval, oldest first, the last one following the live price. need: bars the caller wants."""
+        key = (inst.token, iv.text)
         entry = self._candles.get(key)
-        now = time.time()
-        if (not entry or now - entry["at"] > CANDLE_REFRESH_S[interval]) and key not in self._fetching:
+        now, days = time.time(), bars.lookback_days(iv, need, inst.exchange)
+        stale = not entry or now - entry["at"] > (CANDLE_RETRY_S if entry.get("error") else CANDLE_REFRESH_S[iv.base])
+        if (stale or days > entry["days"]) and key not in self._fetching:
             self._fetching.add(key)
-            self._pool.submit(self._fetch_candles, inst, interval)
-        if not entry:
-            raise SheetError(LOADING, f"loading {interval} candles for {inst.symbol}")
+            self._pool.submit(self._fetch_candles, inst, iv, days)
+        if not entry or days > entry["days"]:
+            raise SheetError(LOADING, f"loading {iv.text} candles for {inst.symbol}")
         if entry.get("error"):
             raise SheetError("#N/A", entry["error"])
         rows = entry["rows"]
@@ -158,27 +161,46 @@ class Evaluator:
             return rows
         rows = list(rows)
         last = dict(rows[-1])
-        ts, px, step = t.get("ts", now), t["ltp"], STEP_S[interval]
-        if ts < last["time"] + step:
+        ts, px = t.get("ts", now), t["ltp"]
+        at = bars.start_of(iv, ts, inst.exchange)
+        clock = datetime.fromtimestamp(ts, IST)
+        first, end = bars.session(inst.exchange, clock.date())
+        trading = clock.weekday() < 5 and first <= clock.hour * 60 + clock.minute < end
+        if at <= bars.start_of(iv, last["time"], inst.exchange) or not trading:  # after hours no new bar begins
             last.update(close=px, high=max(last["high"], px), low=min(last["low"], px))
             rows[-1] = last
         else:
-            start = last["time"] + step * int((ts - last["time"]) // step)
-            rows.append({"time": start, "open": px, "high": px, "low": px, "close": px, "volume": 0})
+            rows.append({"time": at, "open": px, "high": px, "low": px, "close": px, "volume": 0})
         return rows
 
-    def _fetch_candles(self, inst: Instrument, interval: str) -> None:
-        key = (inst.token, interval)
+    def _fetch_candles(self, inst: Instrument, iv: bars.Interval, days: int) -> None:
+        """In as many requests as the broker's days-per-request limit asks; later reads only fetch the last days."""
+        key = (inst.token, iv.text)
+        old = self._candles.get(key)
         try:
             end = datetime.now(IST)
-            rows = self.data.candles(inst, interval, end - timedelta(days=CANDLE_LOOKBACK_DAYS[interval]), end)
-            self._candles[key] = {"rows": rows, "at": time.time()}
+            raw, start = [], end - timedelta(days=days)
+            if old and not old.get("error") and old["raw"] and old["days"] >= days and old["on"] == end.date():
+                since = datetime.fromtimestamp(old["raw"][-1]["time"], IST).replace(hour=0, minute=0, second=0, microsecond=0)
+                raw, start, days = [r for r in old["raw"] if r["time"] < since.timestamp()], since, old["days"]
+            step = timedelta(days=bars.MAX_DAYS[iv.base])
+            while start < end:
+                upto = min(start + step, end)
+                got = self.data.candles(inst, iv.base, start, upto)
+                done = raw[-1]["time"] if raw else -1
+                raw += [r for r in got if r["time"] > done]
+                start = upto
+                time.sleep(0.35)  # stay under Kite's 3 requests/second historical limit
+            self._candles[key] = {"raw": raw, "rows": bars.join(raw, iv, inst.exchange), "at": time.time(), "days": days, "on": end.date()}
         except Exception as e:
-            log.warning("candles %s %s: %s", inst.symbol, interval, e)
-            self._candles[key] = {"rows": [], "at": time.time(), "error": f"candles unavailable: {e}"}
+            log.warning("candles %s %s: %s", inst.symbol, iv.text, e)
+            if old and not old.get("error") and old["days"] >= days:  # the last good ones, tried again soon
+                self._candles[key] = {**old, "at": time.time() - CANDLE_REFRESH_S[iv.base] + CANDLE_RETRY_S}
+            else:
+                self._candles[key] = {"raw": [], "rows": [], "at": time.time(), "days": days, "on": None, "error": f"candles unavailable: {e}"}
+            time.sleep(0.35)
         finally:
             self._fetching.discard(key)
-            time.sleep(0.35)  # stay under Kite's 3 requests/second historical limit
 
     def positions(self, max_age: float = 3.0, strict: bool = False) -> list[dict]:
         """Positions, re-read when older than max_age. A failed read keeps the last list, unless strict: then it

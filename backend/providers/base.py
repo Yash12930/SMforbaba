@@ -15,7 +15,7 @@ from ..models import Instrument
 
 log = logging.getLogger("provider")
 
-INTERVALS = ("1m", "5m", "15m", "1h", "1D")
+INTERVALS = ("1m", "3m", "5m", "10m", "15m", "30m", "1h", "1D")
 
 
 class ProviderError(Exception):
