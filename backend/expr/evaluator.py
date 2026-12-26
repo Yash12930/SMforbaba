@@ -45,6 +45,15 @@ class Ctx:
             raise SheetError(LOADING, "waiting for prices")
         return float(v[key])
 
+    def leg(self, n: int) -> str:
+        """The contract the n-th leg (from 1) of the algo whose rule this is has now."""
+        legs = (self.ev.algo_vars.get(self.owner.split(":")[0]) or {}).get("legs")
+        if legs is None:
+            raise SheetError("#N/A", "only in an algo's rules")
+        if not 1 <= n <= len(legs) or not legs[n - 1]:
+            raise SheetError("#N/A", f"there is no leg {n}")
+        return legs[n - 1]
+
     def inst(self, v: Any) -> Instrument:
         return self.ev.resolve(v)
 
@@ -76,7 +85,7 @@ class Evaluator:
         self._last_rest = 0.0
         self._positions: list[dict] = []
         self._positions_at = 0.0
-        self.algo_vars: dict[str, dict] = {}  # algo id -> {"pnl", "peak"} for ALGOPNL() / ALGOPEAK()
+        self.algo_vars: dict[str, dict] = {}  # algo id -> {"pnl", "peak", "legs"} for ALGOPNL() / ALGOPEAK() / LEG()
 
     @property
     def data(self):

@@ -2,7 +2,7 @@
 // Alerts: the same rules and formulas in their own tab, but a TRUE rule only notifies (the server's "watch" mode, which
 // never sends an order). Both tabs are a makePanel(): one editor and one list each, with ids al-* / at-*.
 import { api, Feed, ltpLimit } from "./api.js";
-import { px, int, cls, signed, el, toast, notifyFor, instLabel, expiryLabel, pick, isWhole, isLotQty, pxProblem, orderPxProblem } from "./fmt.js";
+import { px, int, cls, signed, el, toast, notifyFor, instLabel, expiryLabel, pick, isWhole, isLotQty, toTick, pxProblem, orderPxProblem } from "./fmt.js";
 import { addToBasket, getBaskets, loadBaskets, marginFor, marginShort, basketDirty, saveBasketEdits } from "./baskets.js";
 import { getOrderMode } from "./orders.js";
 import { play, soundOn, setSoundOn } from "./sound.js";
@@ -12,11 +12,27 @@ const ACTIVE = ["waiting", "entering", "running", "exiting"];
 const ORDER_TYPES = ["MARKET", "LIMIT", "SL", "SL-M"];
 const needPrice = (t) => t === "LIMIT" || t === "SL", needTrig = (t) => t === "SL" || t === "SL-M";
 // a leg's entry order type as short text: MKT, LMT 120.50, SL 120.50 trg 118, SL-M trg 118
-const typeText = (l) => !l.order_type || l.order_type === "MARKET" ? "MKT" : l.order_type === "LIMIT" ? `LMT ${px(l.price)}`
+const typeText = (l) => !l.order_type || l.order_type === "MARKET" ? "MKT" : l.order_type === "LIMIT" ? (Number(l.price) ? `LMT ${px(l.price)}` : "LMT at LTP")
   : l.order_type === "SL" ? `SL ${px(l.price)} trg ${px(l.trigger_price)}` : `SL-M trg ${px(l.trigger_price)}`;
 // a leg as the server wants it: as typed (checkForm refuses a bad box first; nothing is rounded)
 const legBody = (l) => ({ token: l.token, side: l.side, lots: Number(l.lots), held: !!l.held, order_type: l.order_type || "MARKET",
-  price: Number(l.price) || 0, trigger_price: Number(l.trigger_price) || 0 });
+  price: l.atm ? 0 : Number(l.price) || 0, trigger_price: l.atm ? 0 : Number(l.trigger_price) || 0, atm: l.atm || null });
+// an ATM leg: { name, kind, steps, expiry ("" nearest) }; its contract follows the underlying until entry
+const atmKey = (x) => `${x.name}|${x.kind}|${x.steps}|${x.expiry}`;
+const atmText = (x) => `${x.name} ATM${x.steps ? `${x.steps > 0 ? "+" : ""}${x.steps}` : ""} ${x.kind}`;
+const legText = (l) => (l.atm ? atmText(l.atm) : l.symbol);
+const LEG_REF = /\bLEG\(\s*(\d+)\s*\)/gi;
+
+// what can be picked for a name (and an expiry's strikes), kept for the day
+const picks = new Map();
+function kept(url) {
+  const key = `${new Date().toDateString()} ${url}`;
+  if (!picks.has(key)) picks.set(key, api(url).catch((e) => { picks.delete(key); throw e; }));
+  return picks.get(key);
+}
+const contracts = (name, expiry = "") => kept(`/api/contracts?name=${encodeURIComponent(name)}${expiry ? `&expiry=${expiry}` : ""}`);
+const underlyings = () => kept("/api/underlyings");
+const functions = () => kept("/api/expr/functions");
 // Square off sets the entry / exit rules TRUE while an Enter algo checks them (as the server's force_options)
 const forceOptions = (a) => {
   if (!a || a.mode !== "enter" || !["waiting", "running"].includes(a.state)) return [];
@@ -76,7 +92,7 @@ export async function initAlgos() {
 export const addToAlgo = (inst, leg = {}) => (inst.tradable ? algos : alerts)?.add(inst, leg);
 
 function makePanel(isAlerts) {
-  const A = { list: [], sel: null, form: null, dirty: false, picker: null, functions: null, busy: false };
+  const A = { list: [], sel: null, form: null, dirty: false, picker: null, busy: false };
   const P = isAlerts ? "at" : "al";
   const $ = (id) => document.getElementById(`${P}-${id}`);
   const MODE = isAlerts ? "watch" : "enter", noun = isAlerts ? "alert" : "algo", Noun = isAlerts ? "Alert" : "Algo", tab = isAlerts ? "Alerts" : "Algos";
@@ -105,7 +121,6 @@ function makePanel(isAlerts) {
   const update = (list) => { A.list = mine(list); renderList(); patchLive(); };
 
   const current = () => A.list.find((a) => a.id === A.sel);
-  const legKey = (l) => `${l.token}:${l.held ? "h" : "n"}`;
   const legsEditable = (a) => !a || (["draft", "done", "stopped"].includes(a.state) && !a.legs.some((l) => l.status === "open"));
   // type and product: fixed while it runs or holds legs (its exits go by them)
   const typeLocked = (a) => !!a && (ACTIVE.includes(a.state) || a.legs.some((l) => ["open", "entering", "exiting"].includes(l.status)));
@@ -163,7 +178,7 @@ function makePanel(isAlerts) {
   // a LIMIT / SL leg's price beside the last price, flagged when it is through the market (fills at market now)
   const vsLtp = (l, side) => {
     const ltp = Feed.get(Number(l.token))?.ltp;
-    if (!needPrice(l.order_type)) return "";
+    if (!needPrice(l.order_type) || l.atm || l.leg != null) return "";
     if (!ltp) return " (no LTP yet)";
     const through = l.order_type === "LIMIT" && (side === "BUY" ? l.price > ltp * 1.1 : l.price < ltp * 0.9);
     return ` (LTP ${px(ltp)}${through ? ` ⚠ limit is through the market: fills at about ${px(ltp)}` : ""})`;
@@ -176,7 +191,8 @@ function makePanel(isAlerts) {
   function toForm(a) {
     return {
       id: a.id, name: a.name, mode: a.mode, product: a.product,
-      legs: a.legs.map((l) => ({ token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held, max_qty: l.max_qty || null, tick_size: l.tick_size || null,
+      // srv: its place in the saved algo
+      legs: a.legs.map((l, srv) => ({ srv, atm: l.atm ? { ...l.atm } : null, atm_strike: l.atm_strike ?? null, name: l.name, expiry: l.expiry, strike: l.strike, token: l.token, symbol: l.symbol, side: l.side, lots: l.lots, lot_size: l.lot_size, kind: l.kind, exchange: l.exchange, multiplier: l.multiplier || 1, held: !!l.held, max_qty: l.max_qty || null, tick_size: l.tick_size || null,
         order_type: l.order_type || "MARKET", price: l.price || 0, trigger_price: l.trigger_price || 0 })),
       rules: (a.rules || []).map(ruleForm), entry_rules: (a.entry_rules || []).map(ruleForm),
       entry_join: a.entry_join || "or", exit_join: a.exit_join || "or",
@@ -212,7 +228,7 @@ function makePanel(isAlerts) {
     }
     const f = A.form;
     const held = !!leg.held;
-    if (f.legs.some((l) => Number(l.token) === inst.token && !!l.held === held)) { toast(`${instLabel(inst)} is already a leg`, "err"); return; }
+    if (f.legs.some((l) => !l.atm && Number(l.token) === inst.token && !!l.held === held)) { toast(`${instLabel(inst)} is already a leg`, "err"); return; }
     const lot = inst.lot_size || 1;
     if (held) {
       (A.posAvg ||= new Map()).set(inst.token, Number(leg.avg_price) || 0);
@@ -221,6 +237,7 @@ function makePanel(isAlerts) {
     const side = held ? (leg.qty > 0 ? "BUY" : "SELL") : leg.side || "BUY";
     const lots = Math.max(1, Math.round(Math.abs(Number(leg.qty) || lot) / lot));
     pushLeg(f, inst, { token: inst.token, symbol: inst.symbol, side, lots, lot_size: lot, kind: inst.kind, exchange: inst.exchange,
+      name: inst.name, expiry: inst.expiry, strike: inst.strike,
       multiplier: inst.multiplier || 1, tick_size: inst.tick_size || null, ...(held ? { held: true } : {}) });
     touch(); renderDetail();
     toast(`Added ${held ? "held " : ""}${side} ${int(lots * lot)} ${instLabel(inst)} to ${noun} "${f.name}"`, "ok");
@@ -230,12 +247,15 @@ function makePanel(isAlerts) {
   function pushLeg(f, inst, l) {
     if (!isAlerts) {
       l.order_type = "LIMIT";
-      l.price = ltpLimit(inst, l.side, (p) => {
-        if (!p || Number(l.price) || A.form !== f || !f.legs.includes(l)) return;
-        l.price = p; touch(); renderDetail();
-      });
+      atLtp(f, l, inst);
     }
     f.legs.push(l);
+  }
+  function atLtp(f, l, inst) {
+    l.price = ltpLimit(inst, l.side, (p) => {
+      if (!p || Number(l.price) || l.atm || Number(l.token) !== inst.token || A.form !== f || !f.legs.includes(l)) return;
+      l.price = p; touch(); renderDetail();
+    });
   }
 
   const touch = () => { A.dirty = true; const b = $("save"); if (b) b.disabled = false; paintDraftLegs(); };
@@ -246,22 +266,31 @@ function makePanel(isAlerts) {
     if (isAlerts && l.held) return "";  // follows whatever is held
     if (l.qtyBad != null) return `qty must be a positive multiple of the lot size (${l.lot_size || 1})`;
     if (!isWhole(l.lots)) return "lots must be a whole number, 1 or more";
-    return mode === "enter" ? orderPxProblem(l, l.tick_size) : "";
+    if (l.err) return l.err;
+    if (!l.token) return "pick its instrument";
+    return mode === "enter" && !l.atm ? orderPxProblem(l, l.tick_size) : "";
   }
+  // two rows for one contract (an ATM leg and a strike that meet are only told apart at entry)
+  const twice = (f, l) => !l.held && f.legs.find((x) => x !== l && !x.held && !x.atm === !l.atm && (l.atm ? atmKey(x.atm) === atmKey(l.atm) || Number(x.token) === Number(l.token) : Number(x.token) === Number(l.token)));
   // a rule order's boxes
   function actionProblem(x) {
     if (!x.token) return "pick the instrument";
     if (x.side !== "CLOSE" && !isLotQty(x.qty, x.lot_size)) return `qty must be a positive multiple of the lot size (${x.lot_size || 1})`;
-    return orderPxProblem(x, x.tick_size);
+    return x.leg == null ? orderPxProblem(x, x.tick_size) : "";
   }
   // every bad box of the form, naming its leg / rule
   function formProblems(f) {
     const out = [];
-    f.legs.forEach((l, i) => { const p = legProblem(l, f.mode); if (p) out.push(`Leg ${i + 1} ${l.symbol}: ${p}`); });
+    f.legs.forEach((l, i) => {
+      const p = legProblem(l, f.mode), same = !p && twice(f, l);
+      if (p) out.push(`Leg ${i + 1} ${legText(l)}: ${p}`);
+      else if (same && f.legs.indexOf(same) < i) out.push(`Leg ${i + 1} ${legText(l)}: the same as leg ${f.legs.indexOf(same) + 1}`);
+    });
     for (const key of f.mode === "enter" ? ["entry_rules", "rules"] : ["rules"]) {
       const label = key === "entry_rules" ? "Entry rule" : f.mode === "watch" ? "Rule" : "Exit rule";
       f[key].forEach((r, n) => {
         if (!isWhole(r.times) || Number(r.times) > 100) out.push(`${label} ${n + 1}: fire 1 to 100 times`);
+        if (/\bLEG\(0\)/i.test(r.when)) out.push(`${label} ${n + 1}: LEG(0) is a leg that was removed`);
         if (r.then === "orders") r.actions.forEach((x) => { const p = actionProblem(x); if (p) out.push(`${label} ${n + 1} ${x.symbol || "order"}: ${p}`); });
       });
     }
@@ -294,7 +323,7 @@ function makePanel(isAlerts) {
     const body = { name: f.name, mode: f.mode, product: f.product };
     if (!ACTIVE.includes(current()?.state)) {
       const out = (r, then) => ({ name: r.name, when: r.when, then, times: Number(r.times), stop: !!r.stop, basket: then === "basket" ? r.basket : "",
-        actions: then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), side: x.side, qty: x.side === "CLOSE" ? 0 : Number(x.qty),
+        actions: then === "orders" ? r.actions.map((x) => ({ token: Number(x.token), leg: x.leg ?? null, side: x.side, qty: x.side === "CLOSE" ? 0 : Number(x.qty),
           order_type: x.order_type || "MARKET", price: Number(x.price) || 0, trigger_price: Number(x.trigger_price) || 0 })) : [] });
       body.rules = f.rules.map((r) => out(r, r.then));
       body.entry_rules = f.mode === "enter" ? f.entry_rules.map((r) => out(r, r.then)) : [];
@@ -313,6 +342,7 @@ function makePanel(isAlerts) {
         : await api("/api/algos", { method: "POST", body });
       // the order types as the server kept them: a server still running older code drops them
       const lost = (body.legs || []).flatMap((l, i) => ((a.legs[i]?.order_type || "MARKET") !== l.order_type ? [a.legs[i]?.symbol || `leg ${i + 1}`] : []));
+      if ((body.legs || []).some((l, i) => l.atm && !a.legs[i]?.atm)) toast("Saved, but the server didn't keep ATM. Restart the server: it is running older code.", "err");
       if (lost.length) toast(`Saved, but the server didn't keep the order type of ${lost.join(", ")}. Restart the server: it is running older code.`, "err");
       upsert(a);
       A.sel = a.id; A.form = toForm(a); A.dirty = false;
@@ -391,7 +421,8 @@ function makePanel(isAlerts) {
       // above the exchange freeze quantity an order goes out as several orders
       const sliced = (l, q) => (l.max_qty && q > l.max_qty ? `, as ${Math.ceil(q / l.max_qty)} orders of up to ${int(l.max_qty)}` : "");
       const legLine = (l) => {
-        const q = Number(l.lots) * (l.lot_size || 1), base = `${l.side} ${int(q)} ${l.symbol} ${typeText(l)}`, ltp = vsLtp(l, l.side);
+        const q = Number(l.lots) * (l.lot_size || 1), what = l.atm ? `${atmText(l.atm)}${l.atm.expiry ? ` ${expiryLabel(l.atm.expiry)}` : ""} (now ${l.symbol})` : l.symbol;
+        const base = `${l.side} ${int(q)} ${what} ${typeText(l)}`, ltp = vsLtp(l, l.side);
         if (!l.held) return `${base} ${f.product}${ltp} (new trade${sliced(l, q)})`;
         if (!posOk) return `${base}${ltp} (held leg: positions unavailable${sliced(l, q)})`;
         const held = A.posQty?.get(Number(l.token)) || 0;
@@ -526,12 +557,11 @@ function makePanel(isAlerts) {
         el("select", { disabled: locked, title: locked ? "Fixed while it runs or holds legs" : "", onchange: (e) => { f.product = e.target.value; touch(); } },
           ...["NRML", "MIS", "CNC"].map((p) => el("option", { selected: p === f.product }, p)))),
       el("div", { class: "help", style: "margin:8px 0 0" },
-        "Sends the legs' orders at entry, then exits by the exit rules. Every leg's order is sent exactly as typed. Held legs (+ From my positions) also count what you hold."));
+        "Sends the legs' orders at entry, then exits by the exit rules. Every leg's order is sent exactly as typed; an ATM leg's strike is worked out at entry. Held legs (+ From my positions) also count what you hold."));
   }
 
   function secLegs(f, a) {
     const editable = legsEditable(a);
-    const live = new Map((a ? a.legs : []).map((l) => [legKey(l), l]));
     const typed = !isAlerts;  // an alert sends no orders: no order type
     const cols = ["Instrument", "Side", ...(typed ? ["Type"] : []), "Lots", "Qty", "Entry", "LTP", "P&L", "Status", ""];
     const head = el("tr", {}, ...cols.map((h) => el("th", { class: ["Instrument", "Side", "Type", "Status"].includes(h) ? "l" : "",
@@ -563,8 +593,10 @@ function makePanel(isAlerts) {
             touch();
           } });
       }
-      const row = el("tr", { dataset: { token: l.token, key: legKey(l) } },
-        el("td", { class: "l" }, l.symbol), el("td", { class: "l" }, side),
+      const row = el("tr", { dataset: { i } },
+        el("td", { class: "l" }, el("div", { class: "lg-what" }, el("span", { class: "muted" }, String(i + 1)),
+          editable && !l.held ? whatCell(f, l) : el("div", {}, el("span", { class: "lg-sym" }, l.symbol), l.atm ? el("div", { class: "muted lg-atm" }, atmText(l.atm)) : null))),
+        el("td", { class: "l" }, side),
         typed ? el("td", { class: "l" }, editable ? typeCell(l) : el("span", { class: "muted" }, typeText(l))) : null,
         el("td", {}, own ? lotsIn : String(l.lots)),
         el("td", { class: "num q" }, own ? qtyIn : int(Number(l.lots) * lot)),
@@ -572,28 +604,240 @@ function makePanel(isAlerts) {
         el("td", { class: "num", "data-c": "ltp" }, "-"),
         el("td", { class: "num", "data-c": "pnl" }, "-"),
         el("td", { class: "l lst", "data-c": "status" }, "-"),
-        el("td", {}, editable ? el("button", { class: "act", title: "Remove", onclick: () => { f.legs.splice(i, 1); touch(); renderDetail(); } }, "×") : null));
+        el("td", {}, editable ? el("button", { class: "act", title: "Remove", onclick: () => removeLeg(f, i) }, "×") : null));
       return row;
     });
     const tools = editable ? el("div", { style: "display:flex; gap:8px; margin-top:10px" },
+      el("button", { class: "btn small", onclick: () => guarded(() => addLeg(f)) }, "+ Add leg"),
       el("button", { class: "btn small", onclick: () => openPicker("positions") }, "+ From my positions"),
-      el("button", { class: "btn small", onclick: () => openPicker("search") }, "+ Add instrument"),
       el("button", { class: "btn small", onclick: () => openPicker("basket") }, "+ From basket"),
       el("span", { class: "spacer" }),
       f.legs.length ? el("button", { class: "btn small", title: "Every leg as written, as orders in a basket", onclick: () => guarded(() => legsToBasket(f)) }, "Save to basket") : null) : null;
     const sec = el("div", { class: "ad-sec" },
       el("h3", {}, isAlerts ? "Legs (optional)" : "Legs", el("span", { class: "muted", style: "text-transform:none; letter-spacing:0; font-weight:400" }, f.legs.length ? `${f.legs.length} leg(s)` : "")),
-      f.legs.length ? el("table", { class: "grid legs2", id: `${P}-legs` }, el("thead", {}, head), el("tbody", {}, ...rows))
+      f.legs.length ? el("table", { class: "grid legs2 lg", id: `${P}-legs` }, el("thead", {}, head), el("tbody", {}, ...rows))
         : el("div", { class: "help" }, isAlerts ? "For ALGOPNL() / ALGOPEAK(): the P&L of positions you hold, or of any instruments from their price at Start." : "No legs: optional when a rule sends orders or executes a basket."),
       el("div", { class: "block-warn", id: `${P}-block`, hidden: true }),  // why Start would be refused (paintDraftLegs)
       tools);
-    if (A.picker && editable) sec.append(A.picker === "positions" ? positionsPicker(f) : A.picker === "basket" ? basketPicker(f) : searchPicker(f));
+    if (A.picker && editable) sec.append(A.picker === "positions" ? positionsPicker(f) : basketPicker(f));
     return sec;
+  }
+
+  // ---------------------------------------------------------------- a leg's instrument, chosen in its row
+  const KINDS = { CE: "CE", PE: "PE", FUT: "FUT", EQ: "Stock", IDX: "Index" };
+
+  // where a leg is as saved on the server, if it is still that leg
+  function serverLeg(l, a) {
+    const s = a && A.form?.id === a.id && l.srv != null ? a.legs[l.srv] : null;
+    if (!s || !!s.held !== !!l.held || !s.atm !== !l.atm) return null;
+    return (l.atm ? atmKey(s.atm) === atmKey(l.atm) : Number(s.token) === Number(l.token)) ? s : null;
+  }
+
+  // the leg (and the rule orders on it) is on this contract now
+  function putContract(f, l, i) {
+    Object.assign(l, { token: i.token, symbol: i.symbol, name: i.name, kind: i.kind, exchange: i.exchange, expiry: i.expiry, strike: i.strike,
+      lot_size: i.lot_size || 1, multiplier: i.multiplier || 1, tick_size: i.tick_size || null, max_qty: i.max_qty || null, atm_strike: i.atm_strike ?? null });
+    l.qtyBad = null;
+    const n = f.legs.indexOf(l);
+    for (const r of [...f.rules, ...f.entry_rules]) for (const x of r.actions) if (x.leg === n) Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: l.lot_size, tick_size: l.tick_size });
+    Feed.subscribe([Number(l.token)]);
+  }
+
+  function setExact(f, l, i) {
+    if (f.legs.some((x) => x !== l && !x.held && !x.atm && Number(x.token) === i.token)) { toast(`${instLabel(i)} is already a leg`, "err"); renderDetail(); return; }
+    l.atm = null; l.err = ""; delete l.srv;
+    putContract(f, l, i);
+    const n = f.legs.indexOf(l);
+    for (const r of [...f.rules, ...f.entry_rules]) for (const x of r.actions) if (x.leg === n) x.leg = null;
+    l.price = 0; l.trigger_price = 0;
+    if (l.order_type === "LIMIT") atLtp(f, l, i);
+    touch(); renderDetail();
+  }
+
+  // ATM: the server says which contract that is now (and works it out again at entry)
+  function setAtm(f, l, atm) {
+    const was = l.token, n = f.legs.indexOf(l);
+    if (!l.atm && was) for (const r of f.rules) for (const x of r.actions) if (x.leg == null && Number(x.token) === Number(was)) x.leg = n;
+    Object.assign(l, { atm, name: atm.name, kind: atm.kind }); delete l.srv;
+    for (const x of [l, ...f.rules.flatMap((r) => r.actions.filter((y) => y.leg === n))]) {
+      if (needTrig(x.order_type)) x.order_type = "LIMIT";
+      x.price = 0; x.trigger_price = 0;
+    }
+    touch(); renderDetail();
+    return refreshAtm(f, l, true);
+  }
+
+  async function refreshAtm(f, l, redraw = false) {
+    const key = atmKey(l.atm), q = new URLSearchParams(l.atm);
+    let i = null, err = "";
+    try { i = await api(`/api/atm?${q}`); } catch (e) { err = e.message; }
+    if (!l.atm || atmKey(l.atm) !== key || A.form !== f || !f.legs.includes(l)) return;
+    const lot = l.lot_size, moved = i && Number(i.token) !== Number(l.token);
+    l.err = err;
+    if (i) putContract(f, l, i);
+    if (redraw || lot !== l.lot_size) renderDetail();
+    else { if (moved) paintContract(f, l); paintDraftLegs(); }
+  }
+
+  const contractText = (l) => (l.err ? "-" : `${l.symbol || "-"}${l.kind === "EQ" && l.exchange === "BSE" ? " · BSE" : ""}`);
+  function paintContract(f, l) {
+    const s = $("legs")?.querySelector(`tr[data-i="${f.legs.indexOf(l)}"] .lg-sym`);
+    if (s) s.textContent = contractText(l);
+  }
+
+  // ATM legs follow the underlying: the server sends a saved one's contract; an edited one is asked for
+  function followAtm(a) {
+    const f = A.form;
+    if (!f?.legs.some((l) => l.atm)) return;
+    const ask = !ACTIVE.includes(a?.state) && $("detail").offsetParent && Date.now() - (A.atmAt || 0) > 3000;
+    if (ask) A.atmAt = Date.now();
+    for (const l of f.legs.filter((x) => x.atm)) {
+      const s = serverLeg(l, a);
+      if (!s) { if (ask) refreshAtm(f, l); continue; }
+      if (Number(s.token) === Number(l.token)) continue;
+      putContract(f, l, s);
+      paintContract(f, l);
+    }
+  }
+
+  // take a leg out; rules that name legs by number keep naming the same ones
+  function removeLeg(f, i) {
+    f.legs.splice(i, 1);
+    for (const r of [...f.rules, ...f.entry_rules]) {
+      r.when = r.when.replace(LEG_REF, (m, n) => (Number(n) === i + 1 ? "LEG(0)" : Number(n) > i + 1 ? `LEG(${n - 1})` : m));
+      for (const x of r.actions) {
+        if (x.leg === i) Object.assign(x, { leg: null, token: 0, symbol: "" });
+        else if (x.leg > i) x.leg -= 1;
+      }
+    }
+    touch(); renderDetail();
+  }
+
+  // a new row: the last leg's name and expiry (else the first underlying), at the first ATM strike not taken yet
+  async function addLeg(f) {
+    const last = [...f.legs].reverse().find((l) => !l.held && l.name && ["CE", "PE"].includes(l.kind));
+    let name = last?.name;
+    try { name ||= (await underlyings())[0]; } catch (e) { toast(e.message, "err"); return; }
+    if (!name) { toast("No options listed", "err"); return; }
+    const expiry = last ? (last.atm ? last.atm.expiry : last.expiry) : "";
+    const taken = new Set(f.legs.filter((l) => l.atm).map((l) => atmKey(l.atm)));
+    let atm = null;
+    for (let s = 0; !atm; s++) atm = [{ name, kind: "CE", steps: s, expiry }, { name, kind: "PE", steps: -s || 0, expiry }].find((x) => !taken.has(atmKey(x)));
+    const l = { token: 0, symbol: "", side: "BUY", lots: 1, lot_size: 1, held: false, order_type: isAlerts ? "MARKET" : "LIMIT", price: 0, trigger_price: 0 };
+    f.legs.push(l);
+    await setAtm(f, l, atm);
+  }
+
+  // instrument · CE / PE / FUT / Stock · ATM or a strike · steps; below: the expiry, and the contract it comes to
+  function whatCell(f, l) {
+    const box = el("div", { class: "lg-pick" }, nameIn(f, l)), more = el("div", { class: "lg-pick lg-more" });
+    const opt = l.kind === "CE" || l.kind === "PE";
+    const kind = l.atm ? l.atm.kind : l.kind, expiry = l.atm ? l.atm.expiry : l.expiry;
+    const sel = (cls, title, list, value, onpick) => el("select", { class: cls, title, onchange: (e) => onpick(e.target.value) },
+      ...list.map(([v, text]) => el("option", { value: v, selected: String(v) === String(value) }, text)));
+    const failed = (e) => toast(e.message, "err");
+    const exact = async (token) => setExact(f, l, await api(`/api/instrument/${token}`));
+    // the strike's contract in that expiry, or the closest one listed there
+    const strikeAt = async (exp, strike, k) => {
+      const rows = ((await contracts(l.name, exp)).strikes || []).filter((r) => r[k === "CE" ? 1 : 2]);
+      if (!rows.length) throw new Error(`no ${l.name} ${k} for ${expiryLabel(exp)}`);
+      const r = rows.reduce((m, x) => (Math.abs(x[0] - strike) < Math.abs(m[0] - strike) ? x : m));
+      await exact(r[k === "CE" ? 1 : 2]);
+    };
+    const draw = async () => {
+      const c = await contracts(l.name);
+      const kinds = [...(c.expiries.length ? ["CE", "PE"] : []), ...(c.futures.length ? ["FUT"] : []), ...(c.spot && (isAlerts || c.spot.tradable) ? [c.spot.kind] : [])];
+      if (kind && !kinds.includes(kind)) kinds.push(kind);
+      const onKind = (k) => {
+        if (k === "FUT") setExact(f, l, c.futures[0]);
+        else if (k === "EQ" || k === "IDX") setExact(f, l, c.spot);
+        else if (l.atm) setAtm(f, l, { ...l.atm, kind: k });
+        else if (opt) strikeAt(l.expiry, l.strike, k).catch(failed);
+        else setAtm(f, l, { name: l.name, kind: k, steps: 0, expiry: "" });
+      };
+      const out = [sel("", "CE / PE, future or stock", kinds.map((k) => [k, KINDS[k]]), kind, onKind)];
+      if (kind === "FUT") {
+        out.push(sel("", "Expiry", c.futures.map((i) => [i.token, expiryLabel(i.expiry)]), l.token,
+          (t) => setExact(f, l, c.futures.find((i) => String(i.token) === t))));
+      } else if (kind === "CE" || kind === "PE") {
+        const exps = c.expiries.map((d) => [d, expiryLabel(d)]);
+        if (expiry && !c.expiries.includes(expiry)) exps.unshift([expiry, `${expiryLabel(expiry)} (over)`]);
+        if (l.atm) exps.unshift(["", "Nearest"]);
+        more.prepend(sel("", l.atm ? "Expiry; Nearest: the nearest one at entry" : "Expiry", exps, expiry,
+          (v) => (l.atm ? setAtm(f, l, { ...l.atm, expiry: v }) : strikeAt(v, l.strike, kind).catch(failed))));
+        const on = l.expiry || expiry || c.expiries[0];
+        const rows = on ? ((await contracts(l.name, on)).strikes || []).filter((r) => r[kind === "CE" ? 1 : 2]) : [];
+        const strikes = rows.map((r) => [r[0], String(r[0])]);
+        if (!l.atm && !strikes.some(([k]) => k === l.strike)) strikes.unshift([l.strike, String(l.strike)]);
+        // ATM is listed at its place among the strikes, so the list opens there
+        const at = l.atm ? strikes.findIndex(([k]) => k >= l.atm_strike) : 0;
+        strikes.splice(Math.max(at, 0), 0, ["ATM", "ATM"]);
+        out.push(sel("", "ATM: follows the price until entry. A strike: that contract", strikes, l.atm ? "ATM" : l.strike, (v) => {
+          if (v === "ATM") { setAtm(f, l, { name: l.name, kind, steps: 0, expiry: l.expiry || "" }); return; }
+          const r = rows.find((x) => String(x[0]) === v);
+          if (r) exact(r[kind === "CE" ? 1 : 2]).catch(failed);
+        }));
+        if (l.atm) {
+          const steps = [];
+          for (let s = Math.max(20, l.atm.steps); s >= Math.min(-20, l.atm.steps); s--)
+            steps.push([s, s ? `${s > 0 ? "+" : ""}${s} ${(s > 0) === (kind === "CE") ? "OTM" : "ITM"}` : "0 steps"]);
+          out.push(sel("", "Strikes above (+) or below (-) ATM", steps, l.atm.steps, (v) => setAtm(f, l, { ...l.atm, steps: Number(v) })));
+        }
+      }
+      box.append(...out);
+    };
+    if (l.name) draw().catch((e) => box.append(el("span", { class: "down", style: "font-size:11px" }, e.message)));
+    more.append(el("span", { class: "lg-sym muted" }, contractText(l)));
+    return el("div", {}, box, more);
+  }
+
+  // the instrument box: type a name, or a whole contract (NIFTY 26000 CE, 5 JAN, a trading symbol), and pick it
+  function nameIn(f, l) {
+    const shown = l.name || l.symbol || "";
+    const input = el("input", { type: "text", class: "lg-name", value: shown, placeholder: "Instrument", title: "Name, or a whole contract: name, strike, CE / PE, expiry", spellcheck: "false" });
+    const list = el("div", { class: "xp-results hidden" });
+    let t = null, hits = [], at = 0, seq = 0;
+    const close = () => { clearTimeout(t); seq++; list.classList.add("hidden"); };
+    const take = (h) => {
+      close();
+      if (h.inst) setExact(f, l, h.inst);
+      else setAtm(f, l, { name: h.name, kind: l.kind === "PE" ? "PE" : "CE", steps: l.atm ? l.atm.steps : 0, expiry: "" });
+    };
+    const mark = () => [...list.children].forEach((n, k) => { n.classList.toggle("on", k === at); if (k === at) n.scrollIntoView({ block: "nearest" }); });
+    const run = async () => {
+      const q = input.value.trim().toUpperCase(), me = ++seq;
+      if (!q) { close(); return; }
+      let names = [], res = [];
+      try { [names, res] = await Promise.all([underlyings(), api(`/api/search?q=${encodeURIComponent(q)}&limit=60&options=true`)]); } catch (e) { toast(e.message, "err"); return; }
+      if (me !== seq) return;
+      const one = !/\s/.test(q);
+      const opts = one ? names.filter((n) => n.includes(q)).sort((x, y) => (x !== q) - (y !== q) || !x.startsWith(q) - !y.startsWith(q)) : [];
+      // a bare name: its options are picked in the row, so only what isn't an option is listed beside it
+      hits = [...opts.map((name) => ({ name, text: name, note: "options" })),
+        ...res.filter((i) => (isAlerts || i.tradable) && !(one && opts.includes(i.name) && (i.kind === "CE" || i.kind === "PE")))
+          .map((i) => ({ inst: i, text: instLabel(i), note: `${KINDS[i.kind]} · ${i.exchange}` }))].slice(0, 60);
+      at = 0;
+      list.replaceChildren(...(hits.length ? hits.map((h) => el("div", { class: "xp-hit", onmousedown: (e) => { e.preventDefault(); take(h); } },
+        el("span", {}, h.text), el("span", { class: "muted" }, h.note))) : [el("div", { class: "muted", style: "padding:6px 10px" }, "No match")]));
+      mark();
+      list.classList.remove("hidden");
+    };
+    input.addEventListener("focus", () => input.select());
+    input.addEventListener("input", () => { clearTimeout(t); t = setTimeout(run, 150); });
+    input.addEventListener("blur", () => { close(); input.value = shown; });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { input.blur(); return; }
+      if (list.classList.contains("hidden") || !hits.length) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); at = (at + (e.key === "ArrowDown" ? 1 : hits.length - 1)) % hits.length; mark(); }
+      else if (e.key === "Enter") { e.preventDefault(); take(hits[at]); }
+    });
+    return el("div", { class: "lg-namebox" }, input, list);
   }
 
   // a leg's entry order type, and its price / trigger when the type needs them
   function typeCell(l) {
     l.order_type ||= "MARKET";
+    const floats = l.atm || l.leg != null;  // an ATM leg's order: at the LTP when it goes out
     const tick = l.tick_size || 0.05;
     const bad = (key) => !!pxProblem(l[key], tick);
     const num = (key, title) => el("input", { type: "number", class: `px-in ${l[key] && bad(key) ? "bad" : ""}`, min: "0", step: String(tick),
@@ -601,9 +845,10 @@ function makePanel(isAlerts) {
       value: l[key] || "", oninput: (e) => { l[key] = e.target.value === "" ? 0 : Number(e.target.value); e.target.classList.toggle("bad", bad(key)); touch(); } });
     return el("span", { class: "otype" },
       el("select", { onchange: (e) => { l.order_type = e.target.value; touch(); renderDetail(); } },
-        ...ORDER_TYPES.map((t) => el("option", { selected: t === l.order_type }, t))),
-      needPrice(l.order_type) ? num("price", "Limit price") : null,
-      needTrig(l.order_type) ? num("trigger_price", "Trigger price") : null);
+        ...(floats ? ["MARKET", "LIMIT"] : ORDER_TYPES).map((t) => el("option", { selected: t === l.order_type }, t))),
+      floats ? (l.order_type === "LIMIT" ? el("span", { class: "muted", title: "At the contract's LTP when the order is sent" }, "at LTP") : null)
+        : needPrice(l.order_type) ? num("price", "Limit price") : null,
+      !floats && needTrig(l.order_type) ? num("trigger_price", "Trigger price") : null);
   }
 
   const basketName = (id) => getBaskets().find((b) => b.id === id)?.name || "?";
@@ -612,14 +857,17 @@ function makePanel(isAlerts) {
   async function legsToBasket(f) {
     const bad = f.legs.map((l, i) => [l, i, legProblem(l, f.mode)]).filter(([, , p]) => p);
     if (bad.length) { toast(`Not added: ${bad.map(([l, i, p]) => `Leg ${i + 1} ${l.symbol}: ${p}`).join("; ")}`, "err"); return; }
+    // a basket holds contracts: an ATM leg goes in as the one it is on now, its LIMIT at the LTP
+    const price = (l) => (l.atm && l.order_type === "LIMIT" ? toTick(Feed.get(Number(l.token))?.ltp || 0, l.tick_size, l.side) : Number(l.price) || 0);
+    const none = f.legs.find((l) => l.atm && l.order_type === "LIMIT" && !price(l));
+    if (none && f.mode === "enter") { toast(`Not added: no price for ${none.symbol} yet`, "err"); return; }
     const items = f.legs.map((l) => ({ token: Number(l.token), side: l.side, qty: l.lots * (l.lot_size || 1), product: f.product,
-      order_type: f.mode === "enter" ? l.order_type || "MARKET" : "MARKET", price: Number(l.price) || 0, trigger_price: Number(l.trigger_price) || 0 }));
+      order_type: f.mode === "enter" ? l.order_type || "MARKET" : "MARKET", price: price(l), trigger_price: Number(l.trigger_price) || 0 }));
     await addToBasket(items, `${items.length} leg(s)`);
   }
 
   function openPicker(kind) {
     A.picker = A.picker === kind ? null : kind;
-    A.searchQ = ""; A.searchExp = "";
     renderDetail();
   }
 
@@ -640,7 +888,7 @@ function makePanel(isAlerts) {
         if (!i) continue;
         const lot = i.lot_size || 1;
         if (it.qty % lot) { toast(`${i.symbol}: ${it.qty} isn't a whole number of lots; skipped`, "err"); continue; }
-        f.legs.push({ token: i.token, symbol: i.symbol, side: it.side, lots: it.qty / lot, lot_size: lot, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1,
+        f.legs.push({ token: i.token, symbol: i.symbol, side: it.side, lots: it.qty / lot, lot_size: lot, kind: i.kind, exchange: i.exchange, name: i.name, expiry: i.expiry, strike: i.strike, multiplier: i.multiplier || 1,
           tick_size: i.tick_size || null, order_type: it.order_type || "MARKET", price: it.price || 0, trigger_price: it.trigger_price || 0 });
         n++;
       }
@@ -687,59 +935,12 @@ function makePanel(isAlerts) {
         (A.posQty ||= new Map()).set(Number(p.token), Number(p.qty));
         pushLeg(f, inst, { token: inst.token, symbol: inst.symbol, side: p.qty > 0 ? "BUY" : "SELL",
           lots: Math.max(1, Math.round(Math.abs(p.qty) / inst.lot_size)), lot_size: inst.lot_size, kind: inst.kind, exchange: inst.exchange,
-          multiplier: inst.multiplier || 1, tick_size: inst.tick_size || null, held: true });
+          name: inst.name, expiry: inst.expiry, strike: inst.strike, multiplier: inst.multiplier || 1, tick_size: inst.tick_size || null, held: true });
       }
       if (skipped.length) toast(`Already a leg: ${[...new Set(skipped)].join(", ")}`, "err");
       A.picker = null; touch(); renderDetail();
     }
     return box;
-  }
-
-  function searchPicker(f) {
-    const out = el("div", { class: "pl" });
-    const q = el("input", { type: "text", class: "in", placeholder: "NIFTY 26000 CE · SENSEX 5 JAN · RELIANCE", style: "flex:1", value: A.searchQ || "" });
-    // the typed name's expiries; picking one lists that expiry's contracts (default: nearest first)
-    const exp = el("select", { class: "in", style: "width:auto", title: "Expiry", onchange: () => { A.searchExp = exp.value; run(); } },
-      el("option", { value: "" }, "Nearest expiry"));
-    let t = null, expFor = null;
-    const loadExpiries = async (name) => {
-      if (name === expFor) return;
-      expFor = name;
-      let list = [];
-      try { if (name) list = await api(`/api/expiries?underlying=${encodeURIComponent(name)}`); } catch { /* not an F&O name */ }
-      if (expFor !== name) return;
-      if (!list.includes(A.searchExp)) A.searchExp = "";
-      exp.replaceChildren(el("option", { value: "" }, list.length ? "Nearest expiry" : "No expiries"),
-        ...list.map((d) => el("option", { value: d, selected: d === A.searchExp }, expiryLabel(d))));
-      exp.disabled = !list.length;
-    };
-    const run = () => {
-      A.searchQ = q.value;
-      clearTimeout(t);
-      t = setTimeout(async () => {
-        if (!q.value.trim()) { out.replaceChildren(); loadExpiries(""); return; }
-        await loadExpiries(q.value.trim().split(/\s+/)[0].toUpperCase());
-        try {
-          const e = A.searchExp ? `&expiry=${A.searchExp}` : "";
-          const res = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=60&options=true${e}`)).filter((i) => isAlerts || i.tradable);
-          out.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "pr", style: "grid-template-columns:1fr auto auto" },
-            el("span", {}, instLabel(i)),
-            el("button", { class: "act b", title: "Add as BUY", onclick: () => add(i, "BUY") }, "B"),
-            el("button", { class: "act s", title: "Add as SELL", onclick: () => add(i, "SELL") }, "S"))) : [el("div", { class: "empty" }, "No match")]));
-        } catch (e) { out.replaceChildren(el("div", { class: "empty" }, e.message)); }
-      }, 150);
-    };
-    q.addEventListener("input", run);
-    if (q.value) run();
-    function add(i, side) {
-      if (f.legs.some((l) => Number(l.token) === i.token && !l.held)) { toast(`${instLabel(i)} is already a leg`, "err"); return; }
-      pushLeg(f, i, { token: i.token, symbol: i.symbol, side, lots: 1, lot_size: i.lot_size, kind: i.kind, exchange: i.exchange, multiplier: i.multiplier || 1, tick_size: i.tick_size || null });
-      touch(); renderDetail(); toast(`Added ${side} ${instLabel(i)}`, "ok");
-    }
-    setTimeout(() => q.focus(), 0);
-    return el("div", { class: "picker" }, el("div", { class: "ph" }, q, exp, el("button", { class: "btn small", onclick: () => openPicker(null) }, "Close")),
-      el("div", { class: "help", style: "margin:6px 10px 0" }, "Name: futures, then options near the money for the chosen expiry. Add strike / CE / PE to narrow, or type the expiry (5 JAN)."),
-      out);
   }
 
   function numIn(obj, key, attrs = {}) {
@@ -776,6 +977,17 @@ function makePanel(isAlerts) {
   };
   const OPERATORS = ["+", "-", "*", "/", ">", "<", ">=", "<=", "=", "(", ")", "AND(", "OR(", ","];
 
+  // the name of the function whose brackets position pos is in (none inside text)
+  function fnAt(text, pos) {
+    const before = text.slice(0, pos).replace(/"[^"]*("|$)/g, (m) => " ".repeat(m.length));
+    let depth = 0;
+    for (let i = before.length - 1; i >= 0; i--) {
+      if (before[i] === ")") depth++;
+      else if (before[i] === "(" && depth-- === 0) return (/[A-Za-z][A-Za-z0-9]*$/.exec(before.slice(0, i))?.[0] || "").toUpperCase();
+    }
+    return "";
+  }
+
   function exprBox(obj, key, legs = []) {
     const out = el("span", { class: "test-out muted" });
     const input = textIn(obj, key, { class: "expr", placeholder: "Formula" });
@@ -800,8 +1012,71 @@ function makePanel(isAlerts) {
       ...INSERT_FNS.map(([v, label]) => el("option", { value: v }, label)));
     const wrap = (ref) => (fnSel.value ? `${fnSel.value}(${ref})` : ref);
 
-    const legChips = legs.map((l, n) => el("button", { class: "chip", title: `${l.symbol}: inserts ${fnSel.value || "the name"}`,
-      onclick: () => insert(wrap(instRef(l))) }, `Leg ${n + 1}`, el("span", { class: "muted" }, l.symbol)));
+    // inside the brackets of a function just inserted, an instrument goes in as it is, and the cursor moves past it
+    const insertInst = (ref) => {
+      const at = caret ? caret[0] : input.value.length, before = input.value.slice(0, at);
+      if (!/[A-Za-z]\(\s*$/.test(before)) { insert(wrap(ref)); return; }
+      insert(ref);
+      const fn = fnAt(input.value, caret[0]);
+      if (input.value[caret[0]] === ")" && fn && A.fns?.find((x) => x.name === fn)?.sig.split(",").length === 1) go(caret[0] + 1);
+    };
+    const go = (pos) => { input.focus(); input.setSelectionRange(pos, pos); caret = [pos, pos]; hint(); };
+    // a function, in place of the n letters typed before the cursor
+    const insertFn = (fn, typed = 0) => {
+      const [s, e] = caret || [input.value.length, input.value.length];
+      caret = [s - typed, e];
+      const open = input.value[e] === "(", none = /\(\)$/.test(fn.sig);
+      insert(fn.name + (open ? "" : "()"));
+      go(caret[0] + (open ? 1 : none ? 0 : -1));
+    };
+    // the function whose brackets the cursor is in, and what it takes
+    const tip = el("div", { class: "fn-tip muted" });
+    const hint = () => {
+      const fn = document.activeElement === input && A.fns?.find((x) => x.name === fnAt(input.value, input.selectionStart));
+      tip.replaceChildren(...(fn ? [el("code", {}, fn.sig), ` · ${fn.desc}`] : []));
+    };
+
+    // typing: the functions that match the word at the cursor
+    const menu = el("div", { class: "xp-results fn-menu hidden" });
+    let found = [], at = 0, word = "";
+    const shut = () => { found = []; menu.classList.add("hidden"); };
+    const mark = () => [...menu.children].forEach((n, k) => { n.classList.toggle("on", k === at); if (k === at) n.scrollIntoView({ block: "nearest" }); });
+    const suggest = () => {
+      const before = input.value.slice(0, input.selectionStart);
+      word = (before.split('"').length % 2 ? /[A-Za-z][A-Za-z0-9]*$/.exec(before)?.[0] : "") || "";
+      const w = word.toUpperCase(), rank = (f) => (f.name === w ? 0 : f.name.startsWith(w) ? 1 : f.name.includes(w) ? 2 : f.desc.toUpperCase().includes(w) && w.length > 2 ? 3 : 9);
+      found = w && A.fns ? A.fns.filter((f) => rank(f) < 9).sort((x, y) => rank(x) - rank(y) || x.name.length - y.name.length).slice(0, 12) : [];
+      if (!found.length) { shut(); return; }
+      at = 0;
+      menu.replaceChildren(...found.map((f) => el("div", { class: "xp-hit", onmousedown: (e) => { e.preventDefault(); accept(f); } },
+        el("code", {}, f.sig), el("span", { class: "muted" }, f.desc))));
+      menu.classList.remove("hidden"); mark();
+    };
+    const accept = (f) => { const n = word.length; remember(); shut(); insertFn(f, n); };
+    input.addEventListener("input", () => { suggest(); hint(); });
+    ["keyup", "click", "focus"].forEach((ev) => input.addEventListener(ev, () => hint()));
+    input.addEventListener("blur", () => { shut(); tip.replaceChildren(); });
+    input.addEventListener("keydown", (e) => {
+      if (!found.length) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); at = (at + (e.key === "ArrowDown" ? 1 : found.length - 1)) % found.length; mark(); }
+      else if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); accept(found[at]); }
+      else if (e.key === "Escape") { e.preventDefault(); shut(); }
+      else if (e.key === "ArrowLeft" || e.key === "ArrowRight") shut();
+    });
+
+    // every function by group, inserted by a click
+    const groups = el("div", { class: "xp-row fn-groups" }), chips = el("div", { class: "xp-row fn-chips" });
+    const drawFns = () => {
+      const cats = [...new Set(A.fns.map((f) => f.cat))];
+      if (!cats.includes(A.fnCat)) A.fnCat = cats[0];
+      groups.replaceChildren(el("span", { class: "muted" }, "Functions"), ...cats.map((c) => el("button", { class: `fn-cat ${c === A.fnCat ? "on" : ""}`, onclick: () => { A.fnCat = c; drawFns(); } }, c)));
+      chips.replaceChildren(...A.fns.filter((f) => f.cat === A.fnCat).map((f) => el("button", { class: "chip", title: `${f.sig}\n${f.desc}`, onclick: () => insertFn(f) }, f.name)));
+    };
+    functions().then((list) => { A.fns = list; drawFns(); }).catch((e) => groups.replaceChildren(el("span", { class: "down" }, e.message)));
+
+    // an ATM leg goes in as LEG(n), whatever its contract is by then
+    const legChips = legs.map((l, n) => el("button", { class: "chip", title: l.atm ? "Its contract at that moment" : l.symbol,
+      onclick: () => insertInst(l.atm ? `LEG(${n + 1})` : instRef(l)) }, `Leg ${n + 1}`, el("span", { class: "muted" }, legText(l))));
     const algoChips = ALGO_FNS.map(([fn, title]) => el("button", { class: "chip", title, onclick: () => insert(fn) }, fn));
 
     const results = el("div", { class: "xp-results hidden" });
@@ -813,7 +1088,7 @@ function makePanel(isAlerts) {
         if (!search.value.trim()) { results.classList.add("hidden"); return; }
         try {
           const res = await api(`/api/search?q=${encodeURIComponent(search.value)}&limit=30&options=true`);
-          results.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "xp-hit", onclick: () => { insert(wrap(instRef(i))); search.value = ""; results.classList.add("hidden"); } },
+          results.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "xp-hit", onclick: () => { insertInst(instRef(i)); search.value = ""; results.classList.add("hidden"); } },
             el("span", {}, instLabel(i)), el("span", { class: "muted" }, `${i.exchange} · ${i.symbol}`))) : [el("div", { class: "muted", style: "padding:6px 10px" }, "No match")]));
           results.classList.remove("hidden");
         } catch (e) { results.replaceChildren(el("div", { class: "muted" }, e.message)); }
@@ -823,6 +1098,7 @@ function makePanel(isAlerts) {
     const ops = el("div", { class: "xp-ops" }, ...OPERATORS.map((o) => el("button", { class: "chip op", onclick: () => insert(o) }, o)),
       el("button", { class: "chip op", title: "Clear the formula", onclick: () => { input.value = ""; obj[key] = ""; touch(); caret = null; input.focus(); } }, "clear"));
     const tools = el("div", { class: "xp-tools" },
+      groups, chips,
       el("div", { class: "xp-row" }, el("span", { class: "muted" }, "Insert"), fnSel, el("span", { class: "muted" }, "of"),
         el("div", { class: "xp-search" }, search, results)),
       el("div", { class: "xp-row" }, el("span", { class: "muted" }, `This ${noun}`), ...algoChips, ...legChips),
@@ -834,19 +1110,13 @@ function makePanel(isAlerts) {
         out.textContent = r.ok ? `now: ${typeof r.value === "number" ? r.value.toFixed(2) : String(r.value).toUpperCase()}` : `${r.error} ${r.message}`;
       } catch (e) { out.textContent = e.message; }
     };
-    const ref = el("details", { class: "fn-ref" }, el("summary", {}, "Available functions"));
-    ref.addEventListener("toggle", async () => {
-      if (!ref.open || ref.dataset.loaded) return;
-      ref.dataset.loaded = "1";
-      A.functions = A.functions || await api("/api/expr/functions");
-      ref.append(...A.functions.map((fn) => el("div", {}, el("code", {}, fn.sig), ` · ${fn.desc}`)));
-    });
     return el("div", { style: "display:grid; gap:6px; width:100%" },
-      el("div", { style: "display:flex; gap:8px; align-items:center" }, input, el("button", { class: "btn small", onclick: test }, "Test"), out), tools, ref);
+      el("div", { style: "display:flex; gap:8px; align-items:center" }, el("div", { class: "xp-search" }, input, menu), el("button", { class: "btn small", onclick: test }, "Test"), out), tip, tools);
   }
 
   // ---------------------------------------------------------------- custom rules: when <formula> is TRUE, then <what you choose>
-  const actionText = (x) => (x.side === "CLOSE" ? `close ${x.symbol || "?"}` : `${x.side} ${int(x.qty || 0)} ${x.symbol || "?"}`)
+  const actionText = (x) => (x.side === "CLOSE" ? "close" : `${x.side} ${int(x.qty || 0)}`)
+    + ` ${x.leg != null ? `leg ${x.leg + 1} (now ${x.symbol})` : x.symbol || "?"}`
     + (x.order_type && x.order_type !== "MARKET" ? ` ${typeText(x)}` : "");
 
   // One rule list as a section: key "entry_rules" (an Enter algo's entry) or "rules" (exit). Joined by OR: each rule
@@ -859,12 +1129,14 @@ function makePanel(isAlerts) {
     const join = entry ? "entry_join" : "exit_join";
     const rules = f[key];
     const live = a && a.id === f.id ? a[key] || [] : [];
-    const legInsts = [...new Map(f.legs.map((l) => [Number(l.token), l])).values()];
+    // legs a rule's order can be on; before entry an ATM leg has no contract of its own yet
+    const legInsts = f.legs.map((l, n) => ({ l, n })).filter(({ l }) => l.token && !(entry && l.atm));
+    const onLeg = ({ l, n }) => ({ leg: l.atm ? n : null, token: l.token, symbol: l.symbol, lot_size: l.lot_size, tick_size: l.tick_size });
     const cards = rules.map((r, n) => {
       const thenSel = el("select", { onchange: (e) => {
         r.then = e.target.value;
         if (r.then === "basket" && !r.basket) r.basket = getBaskets()[0]?.id || "";
-        if (r.then === "orders" && !r.actions.length && legInsts[0]) r.actions.push({ token: legInsts[0].token, symbol: legInsts[0].symbol, lot_size: legInsts[0].lot_size, tick_size: legInsts[0].tick_size, side: "BUY", qty: legInsts[0].lot_size });
+        if (r.then === "orders" && !r.actions.length && legInsts[0]) r.actions.push({ ...onLeg(legInsts[0]), side: "BUY", qty: legInsts[0].l.lot_size });
         touch(); renderDetail();
       } },
         el("option", { value: act, selected: r.then === act }, isAlerts ? "notify" : entry ? "enter: place the legs' orders" : "exit: square off every leg"),
@@ -881,9 +1153,9 @@ function makePanel(isAlerts) {
           : el("div", { class: "help" }, "No baskets yet: make one in the Baskets tab."));
       }
       if (isAlerts || r.then === "orders" || r.then === "basket") {
-        if (r.then === "orders") body.push(...r.actions.map((x, k) => actionRow(r, x, k, legInsts)));
+        if (r.then === "orders") body.push(...r.actions.map((x, k) => actionRow(r, x, k, legInsts, onLeg)));
         body.push(el("div", { class: "rc-opts" },
-          r.then === "orders" ? el("button", { class: "btn small", onclick: () => { const i = legInsts[0]; r.actions.push(i ? { token: i.token, symbol: i.symbol, lot_size: i.lot_size, tick_size: i.tick_size, side: "BUY", qty: i.lot_size } : { token: 0, side: "BUY", qty: 0 }); touch(); renderDetail(); } }, "+ Add order") : null,
+          r.then === "orders" ? el("button", { class: "btn small", onclick: () => { const i = legInsts[0]; r.actions.push(i ? { ...onLeg(i), side: "BUY", qty: i.l.lot_size } : { token: 0, side: "BUY", qty: 0 }); touch(); renderDetail(); } }, "+ Add order") : null,
           el("span", { class: "spacer" }),
           el("label", { title: "Re-arms after the condition goes FALSE" }, isAlerts ? "notify up to " : "fire up to ", numIn(r, "times", { min: "1", max: "100", step: "1", class: "w60" }), " time(s)"),
           el("label", { title: isAlerts ? "Ends the alert, other rules included" : "Stops the algo after its orders are sent" },
@@ -915,7 +1187,7 @@ function makePanel(isAlerts) {
   }
 
   // one order of a custom rule: instrument (a leg, or any other), BUY / SELL / close, quantity in units
-  function actionRow(r, x, k, legInsts) {
+  function actionRow(r, x, k, legInsts, onLeg) {
     const hint = el("span", { class: "muted", style: "font-size:11px" });
     // as typed: a quantity off a lot multiple stays red and blocks Save / Start
     const qty = el("input", { type: "number", class: "qty-in", min: "1", value: x.qty || "", placeholder: "qty", oninput: (e) => { x.qty = e.target.value; check(); touch(); } });
@@ -926,17 +1198,20 @@ function makePanel(isAlerts) {
       qty.classList.toggle("bad", !ok && !!x.qty);
       hint.textContent = x.side === "CLOSE" ? "all held at that moment" : !x.qty ? "" : ok ? (lot > 1 ? `= ${x.qty / lot} lot(s)` : "") : `multiple of ${lot}`;
     };
-    const others = x.token && !legInsts.some((l) => Number(l.token) === Number(x.token)) ? [x] : [];
+    const isOn = ({ l, n }) => (l.atm ? x.leg === n : x.leg == null && Number(l.token) === Number(x.token));
+    const mine = legInsts.find(isOn), others = x.token && !mine ? [x] : [];
     const search = el("div", { class: "xp-search", hidden: true });
     const inst = el("select", { onchange: (e) => {
       if (e.target.value === "other") { search.hidden = false; search.querySelector("input").focus(); return; }
-      const i = [...legInsts, ...others].find((y) => String(y.token) === e.target.value);
-      Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: i.lot_size, tick_size: i.tick_size });
+      if (e.target.value === "same") return;
+      const i = onLeg(legInsts.find(({ n }) => String(n) === e.target.value));
+      Object.assign(x, i);
+      if (i.leg != null) { x.price = 0; x.trigger_price = 0; if (needTrig(x.order_type)) x.order_type = "LIMIT"; }
       if (!x.qty) { x.qty = i.lot_size; qty.value = x.qty; }  // a typed quantity is kept (red if not a lot multiple)
       check(); touch(); renderDetail();
     } },
-      ...legInsts.map((l, n) => el("option", { value: l.token, selected: Number(l.token) === Number(x.token) }, `Leg ${n + 1} · ${l.symbol}`)),
-      ...others.map((o) => el("option", { value: o.token, selected: true }, o.symbol)),
+      ...legInsts.map((i) => el("option", { value: i.n, selected: i === mine }, `Leg ${i.n + 1} · ${legText(i.l)}`)),
+      ...others.map((o) => el("option", { value: "same", selected: true }, o.symbol)),
       el("option", { value: "other", selected: !x.token }, "other instrument…"));
     // search any tradable instrument
     const q = el("input", { type: "text", class: "in", placeholder: "Search: NIFTY 26000 CE, RELIANCE…", style: "width:260px" });
@@ -948,7 +1223,7 @@ function makePanel(isAlerts) {
         if (!q.value.trim()) { res.classList.add("hidden"); return; }
         const hits = (await api(`/api/search?q=${encodeURIComponent(q.value)}&limit=30&options=true`)).filter((i) => i.tradable);
         res.replaceChildren(...(hits.length ? hits.map((i) => el("div", { class: "xp-hit", onclick: () => {
-          Object.assign(x, { token: i.token, symbol: i.symbol, lot_size: i.lot_size, tick_size: i.tick_size }); if (!x.qty) x.qty = i.lot_size; touch(); renderDetail();
+          Object.assign(x, { leg: null, token: i.token, symbol: i.symbol, lot_size: i.lot_size, tick_size: i.tick_size }); if (!x.qty) x.qty = i.lot_size; touch(); renderDetail();
         } }, el("span", {}, instLabel(i)), el("span", { class: "muted" }, `${i.exchange} · ${i.symbol}`))) : [el("div", { class: "muted", style: "padding:6px 10px" }, "No match")]));
         res.classList.remove("hidden");
       }, 150);
@@ -975,21 +1250,22 @@ function makePanel(isAlerts) {
   // ---------------------------------------------------------------- live patching
   function patchLive() {
     const a = current();
-    if (!a || !A.form || A.form.id !== a.id) return;
+    if (!a || !A.form || A.form.id !== a.id) { followAtm(null); return; }
     const stEl = $("detail").querySelector('[data-live="state"]');
     if (stEl && stEl.textContent !== stateText(a)) {
       // state changed under us (fill, exit, stop): rebuild so buttons match, unless the user is mid-edit
       if (!A.dirty) { A.form = toForm(a); renderDetail(); return; }
       stEl.textContent = stateText(a); stEl.className = `st ${a.state}`;
     }
+    followAtm(a);
     const live = $("live");
     if (live) paintLive(live, a);
     for (const key of ["rules", "entry_rules"])
       (a[key] || []).forEach((r, n) => { const s = $("detail").querySelector(`.rstat[data-rule="${key}:${n}"]`); if (s) s.textContent = ruleStateText(r, a); });
     const legs = $("legs");
-    if (legs) for (const l of a.legs) {
-      const tr = legs.querySelector(`tr[data-key="${legKey(l)}"]`);
-      if (!tr || l.status === "pending") continue;  // not started: paintDraftLegs shows live prices
+    if (legs) for (const [i, fl] of A.form.legs.entries()) {
+      const l = serverLeg(fl, a), tr = legs.querySelector(`tr[data-i="${i}"]`);
+      if (!l || !tr || l.status === "pending") continue;  // not started: paintDraftLegs shows live prices
       tr.querySelector('[data-c="entry"]').textContent = l.entry_price != null ? px(l.entry_price) : "-";
       tr.querySelector('[data-c="ltp"]').textContent = px(l.status === "closed" ? l.exit_price : l.ltp);
       const p = tr.querySelector('[data-c="pnl"]');
@@ -1043,14 +1319,13 @@ function makePanel(isAlerts) {
     const f = A.form, box = $("legs");
     if (!f) return;
     const a = current();
-    const server = new Map((a && A.form.id === a.id ? a.legs : []).map((l) => [legKey(l), l]));
     // boxes that can't go out as typed: Save and Start refuse them
     const problems = ACTIVE.includes(a?.state) ? [] : formProblems(f);
     const blocked = [];
-    for (const l of box ? f.legs : []) {
-      const sv = server.get(legKey(l));
+    for (const [i, l] of (box ? f.legs : []).entries()) {
+      const sv = serverLeg(l, a);
       if (sv && sv.status !== "pending") continue;  // running: the server's numbers win (patchLive)
-      const tr = box.querySelector(`tr[data-key="${legKey(l)}"]`);
+      const tr = box.querySelector(`tr[data-i="${i}"]`);
       if (!tr) continue;
       const ltp = Feed.get(l.token)?.ltp;
       const fromPosition = l.held;
@@ -1114,7 +1389,7 @@ function makePanel(isAlerts) {
 
   // Before the start: what will happen to this leg when you press Start.
   function draftStatus(l) {
-    if (!l.held) return isAlerts ? ["from Start", "P&L counts from its price at Start", "muted"] : ["new · not entered", "Ordered when the entry condition is met", "muted"];
+    if (!l.held) return isAlerts ? ["from Start", "P&L counts from its price at Start", "muted"] : ["new", l.atm ? "ATM is worked out again at entry, then ordered" : "Ordered when the entry condition is met", "muted"];
     if (!A.posQty) return ["checking…", "Looking up your positions", "muted"];
     const held = A.posQty.get(Number(l.token)) || 0;
     if (isAlerts) return held ? [`held ${signedQty(held)}`, "Kite's P&L for this contract", "up"] : ["not held", "P&L counts from its price at Start", "warn"];

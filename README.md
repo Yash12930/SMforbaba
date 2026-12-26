@@ -121,18 +121,20 @@ Kite accepts orders only from the static IP registered for the account.
 The **Algos** tab is where you automate entries and exits. An algo is a set of legs plus entry and exit rules. The server runs it every second from the live Kite feed. It keeps running when the browser tab is closed, and an active algo resumes after a server restart.
 
 1. **+ New algo**:
-   - Add legs with **+ Add instrument** (search, then B or S). The algo places the legs' orders itself at entry. **+ From basket** adds a basket's orders as legs (at market, in the algo's product). You can also add positions you already hold with **+ From my positions**; they are adopted at Start, and their P&L is Kite's P&L column for those contracts (today's closed trades in them plus what is open), live. Every leg's order is sent at entry exactly as typed, held or not; a held leg also counts what you already hold in the algo's P&L. Legs are optional when a rule sends orders or executes a basket.
+   - **+ Add leg** adds a row, and the instrument is chosen in the row: name, CE / PE (or FUT, stock), ATM or a strike, steps, expiry. The algo places the legs' orders itself at entry. **+ From basket** adds a basket's orders as legs (at market, in the algo's product). You can also add positions you already hold with **+ From my positions**; they are adopted at Start, and their P&L is Kite's P&L column for those contracts (today's closed trades in them plus what is open), live. Every leg's order is sent at entry exactly as typed, held or not; a held leg also counts what you already hold in the algo's P&L. Legs are optional when a rule sends orders or executes a basket.
 
      Each leg has its own product: a new leg the algo's, a held leg the product of the position it adopts (held in several: the algo's product, else the largest; the log says which). Its entry order, exit and a rule's order on it go in that product. Product can't change while the algo runs or holds legs. Leg orders go out buys first; if a BUY can't be placed, the SELL legs are not sent and the algo stops. The same contract can't be a leg twice (one held leg and one new leg is allowed).
 
-     The Status column shows the plan for each leg before you start, and the Start confirmation lists every order it will send. A leg added with **+ Add instrument** is always a *new trade*, even if you already hold that instrument.
+     The Status column shows the plan for each leg before you start, and the Start confirmation lists every order it will send. A leg added with **+ Add leg** is always a *new trade*, even if you already hold that instrument.
 
-   In **+ Add instrument**, a name alone (NIFTY, SENSEX, CRUDEOIL) lists the futures, then options closest to the money for the expiry picked in the dropdown (nearest by default). Add a strike or CE/PE to narrow it (`NIFTY 26000 PE`). An expiry can also be typed, here and in the sidebar search: `JAN`, `5 JAN`, `05JAN`.
-2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. Boxes are kept as typed, never rounded: lots that aren't a whole number (1.9), a Qty that isn't a whole number of lots, or a LIMIT / SL price or trigger that is empty, 0 or off the instrument's tick turn red and block Save and Start, naming the leg (rule orders and basket items too). A new leg's entry order is a LIMIT at the LTP when it was added; exits are at market.
+   **ATM legs**: with **ATM** picked, the leg follows the underlying until entry. When the entry rules come TRUE its strike is worked out again from the price at that moment, and that contract is ordered and kept from then on; the log says which. *Steps* are listed strikes above (+) or below (-) ATM. *Nearest* expiry is the nearest one at entry. A commodity's ATM goes by the future its options are on. The order is MARKET, or LIMIT at the contract's LTP when it is sent. If a strike or its price can't be worked out, or two new legs come out as the same contract, no leg's order is sent and the algo stops. Each fresh Start works it out again; Resume keeps the contracts.
+
+   **A fixed contract**: pick its strike in the list where ATM is, or type the whole contract in the name box (`NIFTY 26000 PE`, an expiry as `JAN`, `5 JAN`, `05JAN`, or a trading symbol). The sidebar search takes the same.
+2. Set the quantity in **Lots** or **Qty**: they stay in step, so typing 130 in Qty for a 65-lot option gives 2 lots. Boxes are kept as typed, never rounded: lots that aren't a whole number (1.9), a Qty that isn't a whole number of lots, or a LIMIT / SL price or trigger that is empty, 0 or off the instrument's tick turn red and block Save and Start, naming the leg (rule orders and basket items too). A new leg's entry order is a LIMIT at the LTP when it was added (an ATM leg's: at entry); exits are at market.
 3. Add **entry rules** and **exit rules**. Each rule is *when this formula is TRUE, then …*:
    - **enter** (entry rules): place the legs' orders.
    - **exit** (exit rules): square off every open leg at market, shorts first.
-   - **send these orders**: the orders you list, buys first; if a BUY can't be placed, the rule's SELLs are not sent. Each order is an instrument (one of the legs, or *other instrument…* to search any), BUY or SELL a quantity in units (a whole number of lots), or *close position* (whatever you hold of it at that moment: a leg's in its product, another instrument's in the algo's product, else its largest). An order on a leg goes in the leg's product, any other in the algo's. The orders go to Kite as they are and Kite nets them into your positions. An order on one of the algo's legs also updates that leg when it fills (its size and average price), so a later exit closes the right amount.
+   - **send these orders**: the orders you list, buys first; if a BUY can't be placed, the rule's SELLs are not sent. Each order is an instrument (one of the legs, or *other instrument…* to search any), BUY or SELL a quantity in units (a whole number of lots), or *close position* (whatever you hold of it at that moment: a leg's in its product, another instrument's in the algo's product, else its largest). In an exit rule, an order on an ATM leg goes by the contract it entered. An order on a leg goes in the leg's product, any other in the algo's. The orders go to Kite as they are and Kite nets them into your positions. An order on one of the algo's legs also updates that leg when it fills (its size and average price), so a later exit closes the right amount.
    - **execute a basket**: places the basket's orders as they are in the Baskets tab at that moment (each with its own type, price and product), buys first. If one of its instruments is no longer listed, none is sent; if a BUY can't be placed, its SELLs are not sent.
 
    With two or more rules in a list, **Act when** joins them: **ANY is TRUE (OR)**, so each rule acts on its own, or **ALL are TRUE (AND)**, so they act together only when every one is TRUE.
@@ -164,9 +166,11 @@ A rule must come out TRUE or FALSE: `ALGOPNL() -2000` is an error (#VALUE!), not
 `ALGOPNL()` is the algo's combined P&L: held legs count Kite's P&L column for their contracts; legs the algo opened count from their fills, plus P&L booked by its exits. `ALGOPEAK()` is the highest ALGOPNL() since entry. Beside the P&L the page shows this **Peak** and the **Max loss** (the lowest P&L since entry, 0 if it was never in loss). Both work only in an algo's rules. Before Start, **Test** shows what they would be if it started now: held legs at Kite's P&L column, new trades at 0.
 
 You don't have to type instrument names. Under the formula box:
-- **Insert [LTP ▾] of [search]** writes, for example, `LTP("BFO:SENSEX26D1885000CE")` at the cursor, the way clicking a cell works in Excel. Choose the function first: LTP, CHGPCT, HIGH, IV, DELTA, POS, PNL … or *name only*.
-- **This algo** inserts `ALGOPNL()`, `ALGOPEAK()`, `TIME()` or a leg in one click.
-- The operator buttons (`+ - * / > < >= <= ( ) AND( OR(`) finish the formula. **Test** shows its current value, and **Available functions** lists everything:
+- **Functions**: every function by group; a click inserts it with the cursor inside its brackets, and the instrument picked next goes there. A line under the box says what the function at the cursor takes.
+- Typing lists the matching functions: Enter, Tab or a click takes one, the arrow keys move, Esc closes the list.
+- **Insert [LTP ▾] of [search]** writes a function of the instrument picked at the cursor, or *name only*.
+- **This algo** inserts `ALGOPNL()`, `ALGOPEAK()`, `TIME()` or a leg. An ATM leg goes in as `LEG(n)`: the contract leg n is on at that moment.
+- The operator buttons (`+ - * / > < >= <= ( ) AND( OR(`) finish the formula. **Test** shows its current value. All functions:
 
 | Group | Functions |
 |---|---|
@@ -175,7 +179,7 @@ You don't have to type instrument names. Under the formula box:
 | Indicators | `SMA EMA RSI ATR VWAP HHV LLV CANDLE`, all taking an interval: `1m 5m 15m 1h 1D` |
 | Signals | `CROSSUP CROSSDOWN ABOVE BELOW LATCH PREV HOLD` |
 | Positions | `POS(symbol)`, `AVGPRICE(symbol)`, `PNL([symbol])` |
-| Algo | `ALGOPNL()`, `ALGOPEAK()` |
+| Algo | `ALGOPNL()`, `ALGOPEAK()`, `LEG(n)` |
 | Time | `TIME()` (compared with `"H:MM"` or `"H:MM:SS"` text as a time), `TODAY WEEKDAY MARKETOPEN` |
 | Logic / math | `IF IFERROR ISERROR AND OR NOT SUM AVERAGE MIN MAX COUNT ABS ROUND MROUND FLOOR CEILING MOD SQRT LN EXP CONCAT TEXT` |
 

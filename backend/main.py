@@ -28,7 +28,7 @@ from .models import order_product, order_slices, price_error
 from .pairs import Pairs
 from .paper import PaperBroker
 from .providers import Provider, ProviderError, make_provider
-from .algos import AlgoEngine, AlgoError
+from .algos import AlgoEngine, AlgoError, clean_atm, live_expiries
 from .scanner import MAX_DAYS, MAX_MINUTES, UNIVERSES, Scanner
 from .expr.evaluator import Evaluator
 from .expr.functions import reference as function_reference
@@ -316,6 +316,38 @@ def underlyings():
 def expiries(underlying: str = config.UNDERLYING):
     _require_ready()
     return [e.isoformat() for e in data.instruments.expiries(underlying)]
+
+
+@app.get("/api/contracts")
+def contracts(name: str, expiry: Optional[str] = None):
+    """What can be picked for a name: its spot, futures and live option expiries; with expiry, also that expiry's
+    strikes, [strike, CE token, PE token]. No prices."""
+    _require_ready()
+    store, name = data.instruments, name.strip().upper()
+    spot, futs, exps = store.spot(name), store.futures(name), live_expiries(store, name)
+    if not (spot or futs or exps):
+        raise HTTPException(404, f"no instrument called {name}")
+    out = {"name": name, "spot": spot.to_dict() if spot else None, "futures": [f.to_dict() for f in futs],
+           "expiries": [e.isoformat() for e in exps]}
+    if expiry:
+        try:
+            chain = store.chain(name, date.fromisoformat(expiry))
+        except ValueError:
+            raise HTTPException(400, "expiry must be YYYY-MM-DD")
+        out["strikes"] = [[k, *(chain[k][s].token if s in chain[k] else None for s in ("CE", "PE"))] for k in sorted(chain)]
+    return out
+
+
+@app.get("/api/atm")
+def atm(request: Request, name: str, kind: str, steps: int = 0, expiry: str = ""):
+    """The contract an ATM leg is on now (expiry empty: the nearest), with the ATM strike."""
+    _require_ready()
+    try:
+        x = clean_atm(data.instruments, {"name": name, "kind": kind, "steps": steps, "expiry": expiry})
+        inst, strike = _desk(request).algos.atm_contract(x)
+    except AlgoError as e:
+        raise HTTPException(400, str(e))
+    return {**inst.to_dict(), "atm_strike": strike}
 
 
 def _leg(inst, spot: float, t: float, r: float) -> dict:

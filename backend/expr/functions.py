@@ -313,6 +313,12 @@ def _algopeak(ctx, a):
     return ctx.algo("peak")
 
 
+@fn("LEG", "LEG(n)", "The contract leg n of this algo (or alert) is on now; an ATM leg's changes until entry. Only in an algo's or alert's rules",
+    "Algo", (1, 1))
+def _leg(ctx, a):
+    return ctx.leg(int(to_num(a[0])))
+
+
 # ---------------------------------------------------------------- time
 @fn("TIME", "TIME()", "Current IST time as \"HH:MM:SS\"; compared with \"H:MM\" or \"H:MM:SS\" text as a time", "Time", (0, 0))
 def _time(ctx, a):
@@ -527,7 +533,7 @@ LAZY = {"IF", "IFERROR", "ISERROR"}
 
 
 def reference() -> list[dict]:
-    order = ["Market data", "Options", "Indicators", "Signals", "Positions", "Time", "Logic", "Math", "Text"]
+    order = ["Market data", "Options", "Indicators", "Signals", "Positions", "Time", "Logic", "Math", "Text", "Algo"]
     rows = [{"name": k, "sig": v["sig"], "desc": v["desc"], "cat": v["cat"]} for k, v in FUNCS.items()]
     rows.sort(key=lambda r: (order.index(r["cat"]) if r["cat"] in order else 99, r["name"]))
     return rows

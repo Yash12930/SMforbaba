@@ -93,6 +93,10 @@ class Provider:
     def start_feed(self) -> None:
         raise NotImplementedError
 
+    def is_streaming(self, token: int) -> bool:
+        with self._sub_lock:
+            return int(token) in self._subscribed
+
     def subscribe(self, tokens: list[int]) -> list[int]:
         """Stream these tokens. Returns the ones left out because the feed is at its token limit (quote them by REST)."""
         with self._sub_lock:
