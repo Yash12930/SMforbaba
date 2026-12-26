@@ -427,8 +427,16 @@ td > .lg-what .lg-sym:not(.muted) { font-size: inherit; }
 .fn-menu .xp-hit { justify-content: flex-start; font-size: 12px; }
 .fn-menu code { color: var(--text); font-family: var(--mono); white-space: nowrap; }
 .fn-menu .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fn-tip { font-size: 11px; min-height: 15px; }
-.fn-tip code { color: var(--text); font-family: var(--mono); }
+.fn-boxes { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; padding: 8px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel-2); }
+.fn-boxes[hidden] { display: none; }
+.fn-boxes > code { font-family: var(--mono); padding-bottom: 6px; color: var(--text); }
+.fb { display: grid; gap: 3px; font-size: 11px; color: var(--muted); }
+.fb-in { position: relative; display: flex; gap: 4px; }
+.fb-in input { width: 110px; }
+.fb-in input[type="text"] { min-width: 0; }
+.fb-in .fn-menu { right: auto; min-width: 340px; }
+.fb-in input.wide { width: 220px; }
+.fb-desc { flex-basis: 100%; font-size: 11px; }
 .fn-cat { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 1px 4px; font-size: 11px; border-bottom: 2px solid transparent; }
 .fn-cat.on { color: var(--text); border-color: var(--accent); }
 .fn-chips .chip { font-family: var(--mono); border-radius: 4px; }

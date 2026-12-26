@@ -16,7 +16,7 @@ A browser-based trading terminal for NSE, BSE and MCX (NIFTY, SENSEX, BANKEX, st
 - **Strategy builder**: 14 templates (spreads, straddles, strangles, condors and more), multi-expiry legs, a payoff chart at expiry and at a target date, IV shift, net Greeks, breakevens, max profit/loss, probability of profit, Kite's margin for the legs, and one-click basket orders. Orders go as *Limit @ LTP* unless changed: the LTP when you place them, on the tick. *Limit @ entry price* puts each leg's Entry on the tick (BUY down, SELL up); an empty or 0 Entry, or lots that aren't a whole number, block the order, and the confirmation shows each limit beside its LTP. **From positions** loads your open F&O positions as legs at their average price. Strategies can be saved, loaded and **compared** (up to 4: payoffs on one chart, figures side by side). While the market is shut, time stands at the last close (or the exchange's last tick, on a holiday), so the payoff and Greeks don't decay over a weekend. Open legs are valued at LTP and closed legs at their exit price, two ways: **P&L at entry** counts from each leg's Entry price (as if traded there); **Since saved** counts from each leg's LTP when the strategy was first saved (a leg keeps that price when saved again; a new leg gets the LTP then). Per leg: a what-if IV (empty = the market's), P&L, optional Greeks (**Leg Greeks**), ▶ to place that leg alone, ✓ to close it at an exit price (booked; it leaves the payoff) and ↺ to reopen it. **Strikes − / +** moves every open option leg one strike. The chart has ±1σ/±2σ lines to the first expiry, a **Table** of P&L at each strike step (target date and expiry) and **Premium**: the open option legs' combined premium through the last session (SELL +, BUY −). The target date runs to the first open leg's expiry. **Portfolio** lists saved strategies with saved date, booked P&L, P&L at entry and Since saved, refreshed every 5 s (strategies saved before this show Since saved as - until saved again)
 - **Pairs**: two instruments and their price ratio on one time axis (5m to 1W), the ratio's rolling mean, ±2 SD and z-score, and the pair's correlation: rolling through history, and over 1M to 5Y of daily bars. **View** (or ⤢ on a chart) shows one chart over the whole area
 - **Analytics**: OI and change in OI by strike, PCR and max pain through the session, OI of chosen contracts through the session, the IV smile and ATM IV term structure, and futures long / short buildup (price change against OI change since the previous session)
-- **Algos**: a few legs (positions you already hold, or new trades) plus entry and exit rules, such as "square everything off when the combined profit reaches ₹1,000" (`ALGOPNL() >= 1000`). The server watches them and places the orders itself. Rules are formulas written with a function library, joined by AND or OR (`RSI("NIFTY","5m") > 70`, `CROSSUP(EMA("NIFTY","5m",9), EMA("NIFTY","5m",21))` …)
+- **Algos**: a few legs (positions you already hold, or new trades) plus entry and exit rules, such as "square everything off when the combined profit reaches ₹1,000" (`ALGOPNL() >= 1000`). The server watches them and places the orders itself. Rules are formulas written with a function library, joined by AND or OR (`RSI(NIFTY, 5m) > 70`, `CROSSUP(EMA(NIFTY, 5m, 9), EMA(NIFTY, 5m, 21))` …)
 - **Alerts**: the same rules and formulas, but they only notify; no order is ever sent
 - **Data provider**: **Zerodha Kite Connect** (`kiteconnect`), plus a **mock** feed that works with no keys
 - **Paper trading by default**: real orders only go out when you explicitly enable them
@@ -152,23 +152,24 @@ The **Algos** tab is where you automate entries and exits. An algo is a set of l
    A rule that sends orders fires once, or up to the number of times you set. After firing it waits for its condition to go FALSE before it can fire again, so it never repeats every second. Tick *then stop the algo* to stop everything once that rule's orders are sent. With no *enter* rule, the algo enters once every entry rule has fired.
 4. **Start**. Start saves unsaved edits first and starts only if that worked. Its confirmation reads your positions again and lists every leg's order exactly as it will be sent (side, quantity, type, price beside the LTP), buys first; a held leg adds what you hold now and after, or *positions unavailable*. The editor is locked until the start is done; an edit that gets in anyway stops it (press Start again). **Resume** (a stopped algo with open legs that had entered) sends no entry orders: it monitors those legs again and checks the exit rules, which keep their fired counts; it is refused if an exit rule is TRUE now, and with no exit rules it finishes at once. Buttons ignore a second click while the first is still going. The panel shows live combined P&L, the peak, per-leg P&L, each rule's state, and an activity log. **Square off** (on the algo and its card in the list) sets its entry or exit rules TRUE, asking which when both are set; with no rules being checked, it exits its open legs at market. While a LIMIT / SL entry waits to fill, exit rules that exit are still checked against the legs that are open: one TRUE cancels the unfilled entry orders and exits the rest. **Stop** works in every state: it cancels the algo's unfilled orders and leaves open legs as they are. Exiting, finishing or stopping cancels the algo's resting rule orders (not those of a rule set to *then stop the algo*).
 
-**Formulas** use the function library. Some exits written as formulas:
+**Formulas** use the function library; [docs/algo-functions.pdf](docs/algo-functions.pdf) describes every function. Names, intervals, times and dates need no quotes; formulas with quotes work the same. Some exits written as formulas:
 
 | Exit | Formula |
 |---|---|
 | target ₹1,500 | `ALGOPNL() >= 1500` |
 | stop loss ₹800 | `ALGOPNL() <= -800` |
 | trailing: after ₹1,000 profit, ₹300 off the peak | `AND(ALGOPEAK() >= 1000, ALGOPNL() <= ALGOPEAK() - 300)` |
-| at 15:15 | `TIME() >= "15:15"` |
-| NIFTY above 26,500 | `LTP("NIFTY") >= 26500` |
+| at 15:15 | `TIME() >= 15:15` |
+| NIFTY above 26,500 | `LTP(NIFTY) >= 26500` |
 
-A rule must come out TRUE or FALSE: `ALGOPNL() -2000` is an error (#VALUE!), not "non-zero is TRUE". Two clock times compare as times: `TIME() >= "9:20"` is TRUE from 09:20:00.
+A rule must come out TRUE or FALSE: `ALGOPNL() -2000` is an error (#VALUE!), not "non-zero is TRUE". Two clock times compare as times: `TIME() >= 9:20` is TRUE from 09:20:00.
 
 `ALGOPNL()` is the algo's combined P&L: held legs count Kite's P&L column for their contracts; legs the algo opened count from their fills, plus P&L booked by its exits. `ALGOPEAK()` is the highest ALGOPNL() since entry. Beside the P&L the page shows this **Peak** and the **Max loss** (the lowest P&L since entry, 0 if it was never in loss). Both work only in an algo's rules. Before Start, **Test** shows what they would be if it started now: held legs at Kite's P&L column, new trades at 0.
 
-You don't have to type instrument names. Under the formula box:
-- **Functions**: every function by group; a click inserts it with the cursor inside its brackets, and the instrument picked next goes there. A line under the box says what the function at the cursor takes.
-- Typing lists the matching functions: Enter, Tab or a click takes one, the arrow keys move, Esc closes the list.
+A function's inputs are typed in the formula or filled in the boxes under it:
+- **Functions**: every function by group; a click inserts it with the cursor inside its brackets, and the first input box is next.
+- **Input boxes**: one per input of the function the cursor is on: an instrument (search, or one of the legs), an interval (number and unit), a choice, a number or a formula. What is entered is written into the formula. Enter goes to the next box, then back to the formula.
+- Typing lists the matching functions and, inside one, the instruments, intervals or choices it takes there: Enter, Tab or a click takes one, the arrow keys move, Esc closes the list.
 - **Insert [LTP ▾] of [search]** writes a function of the instrument picked at the cursor, or *name only*.
 - **This algo** inserts `ALGOPNL()`, `ALGOPEAK()`, `TIME()` or a leg. An ATM leg goes in as `LEG(n)`: the contract leg n is on at that moment.
 - The operator buttons (`+ - * / > < >= <= ( ) AND( OR(`) finish the formula. **Test** shows its current value. All functions:
@@ -176,15 +177,15 @@ You don't have to type instrument names. Under the formula box:
 | Group | Functions |
 |---|---|
 | Market data | `LTP OPEN HIGH LOW CLOSE VOLUME OI BID ASK CHG CHGPCT LOTSIZE` |
-| Options | `ATM(und,[steps],[expiry_n])`, `OPT(und,strike,"CE"/"PE",[expiry_n])`, `FUT(und,[n])`, `EXPIRY`, `DTE`, `IV DELTA GAMMA THETA VEGA` |
+| Options | `ATM(und,[steps],[expiry_n])`, `OPT(und,strike,CE/PE,[expiry_n])`, `FUT(und,[n])`, `EXPIRY`, `DTE`, `IV DELTA GAMMA THETA VEGA` |
 | Indicators | `SMA EMA RSI ROC ATR VWAP HHV LLV CANDLE`, all taking an interval: any whole number of `m` `h` `D` `W` `mo` (minutes, hours, days, weeks, months; up to 1440m, 24h, 250D, 52W, 24mo). Ones Kite has no candles for are joined from smaller ones; intraday candles start at the market's open |
 | Signals | `CROSSUP CROSSDOWN ABOVE BELOW LATCH PREV HOLD` |
 | Positions | `POS(symbol)`, `AVGPRICE(symbol)`, `PNL([symbol])` |
 | Algo | `ALGOPNL()`, `ALGOPEAK()`, `LEG(n)` |
-| Time | `TIME()` (compared with `"H:MM"` or `"H:MM:SS"` text as a time), `TODAY WEEKDAY MARKETOPEN` |
+| Time | `TIME()` (compared with `H:MM` or `H:MM:SS`, 24-hour), `TODAY WEEKDAY MARKETOPEN` |
 | Logic / math | `IF IFERROR ISERROR AND OR NOT SUM AVERAGE MIN MAX COUNT ABS ROUND MROUND FLOOR CEILING MOD SQRT LN EXP CONCAT TEXT` |
 
-Instruments can be written as `"NIFTY"`, `"SENSEX"`, `"RELIANCE"` (NSE), `"BSE:RELIANCE"`, `"NIFTY FUT"`, `"SENSEX 85000 CE"` (nearest expiry) or an exact Kite symbol such as `"NFO:NIFTY26DEC26000CE"` or `"BFO:SENSEX..."`.
+Instruments can be written as `NIFTY`, `SENSEX`, `RELIANCE` (NSE), `BSE:RELIANCE`, `NIFTY FUT`, `SENSEX 85000 CE` (nearest expiry) or an exact Kite symbol such as `NFO:NIFTY26DEC26000CE` or `BFO:SENSEX...`. Any other text (in `CONCAT` or a comparison) goes in quotes.
 
 ### Alerts
 
@@ -193,7 +194,7 @@ The **Alerts** tab has the algos' rules and formulas, but a TRUE rule only notif
 - **+ New alert**, write the rule, **Start**. Rules are joined by OR (each notifies on its own) or AND (one notification when all are TRUE).
 - **notify up to N time(s)**: after notifying, a rule waits for its condition to go FALSE before it can notify again. The alert is done once every rule has used its times, or after a rule set to **then stop the alert**. **Start** arms it again.
 - **notify, naming these orders / a basket** lists them in the notification. They are not sent.
-- **Legs** are optional, for `ALGOPNL()` and `ALGOPEAK()`: a position you hold counts Kite's P&L column, any other instrument (indices too) its P&L from the price at Start. `PNL()` is the P&L of all your positions, `PNL("symbol")` of one, without legs.
+- **Legs** are optional, for `ALGOPNL()` and `ALGOPEAK()`: a position you hold counts Kite's P&L column, any other instrument (indices too) its P&L from the price at Start. `PNL()` is the P&L of all your positions, `PNL(symbol)` of one, without legs.
 
 Watch-only algos from before are in this tab.
 
@@ -267,6 +268,7 @@ frontend/          plain HTML/CSS/ES modules, no build step
   js/pairs.js      pairs tab: both charts, ratio, correlation
   js/watchlist.js  watchlists, F&O list, sidebar tabs, search
   js/algos.js      algos tab: legs, rules, live P&L, activity log
+  js/formula.js    where the functions and their inputs are in a formula being typed
   js/analytics.js  analytics tab (OI, volatility, futures buildup); js/charts.js its canvas charts
 ```
 

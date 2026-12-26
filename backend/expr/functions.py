@@ -25,6 +25,32 @@ def fn(name: str, sig: str, desc: str, cat: str, nargs: tuple[int, int]):
     return deco
 
 
+def params(sig: str) -> list[dict]:
+    """What a function takes, from its signature: name, kind (inst | underlying | interval | choice | num | formula),
+    choices, whether it is optional, its default, and whether it repeats."""
+    out = []
+    for p in filter(None, (x.strip() for x in sig[sig.index("(") + 1:-1].split(","))):
+        name, _, default = p.strip("[]").partition("=")
+        kind = ("inst" if name in ("symbol", "option_symbol") else name if name in ("underlying", "interval")
+                else "choice" if "|" in name else "num" if name in NUMBERS else "formula")
+        out.append({"name": name.rstrip("."), "kind": kind, "choices": name.split("|") if kind == "choice" else [],
+                    "optional": p[0] == "[", "default": default, "repeats": name.endswith("...")})
+    return out
+
+
+NUMBERS = ("strike", "period", "steps", "expiry_n", "n", "back", "seconds", "digits", "decimals", "step")
+
+
+def is_text(name: str, n: int) -> bool:
+    """Whether a function's n-th argument is a name, an interval or a choice, which need no quotes."""
+    spec = FUNCS.get(name)
+    if not spec:
+        return False
+    if "params" not in spec:
+        spec["params"] = params(spec["sig"])
+    return n < len(spec["params"]) and spec["params"][n]["kind"] in ("inst", "underlying", "interval", "choice")
+
+
 def flat(args: list) -> list:
     out = []
     for a in args:
@@ -100,7 +126,7 @@ def _und(v) -> str:
 
 
 @fn("ATM", "ATM(underlying, [steps=0], [expiry_n=0])",
-    "At-the-money strike; steps moves up/down the strike ladder (ATM(\"NIFTY\",2) = 2 strikes above)", "Options", (1, 3))
+    "At-the-money strike; steps moves up/down the strike ladder", "Options", (1, 3))
 def _atm(ctx, a):
     und = _und(a[0])
     steps = int(to_num(a[1])) if len(a) > 1 else 0
@@ -116,7 +142,7 @@ def _atm(ctx, a):
     return strikes[i]
 
 
-@fn("OPT", "OPT(underlying, strike, \"CE\"|\"PE\", [expiry_n=0])",
+@fn("OPT", "OPT(underlying, strike, CE|PE, [expiry_n=0])",
     "Trading symbol of an option. expiry_n 0 = nearest expiry, 1 = next ...", "Options", (3, 4))
 def _opt(ctx, a):
     und, strike, kind = _und(a[0]), to_num(a[1]), to_str(a[2]).upper()
@@ -276,8 +302,8 @@ def _llv(ctx, a):
     return min(c["low"] for c in ctx.candles(ctx.inst(a[0]), _interval(a[1]), n)[-n:])
 
 
-@fn("CANDLE", "CANDLE(symbol, interval, \"open\"|\"high\"|\"low\"|\"close\"|\"volume\", [back=0])",
-    "A field of a candle; back 0 = current (forming) candle, 1 = previous. CANDLE(\"NIFTY\",\"1D\",\"high\",1) = yesterday's high",
+@fn("CANDLE", "CANDLE(symbol, interval, open|high|low|close|volume, [back=0])",
+    "A field of a candle; back 0 = current (forming) candle, 1 = previous",
     "Indicators", (3, 4))
 def _candle(ctx, a):
     field = to_str(a[2]).lower()
@@ -329,12 +355,12 @@ def _leg(ctx, a):
 
 
 # ---------------------------------------------------------------- time
-@fn("TIME", "TIME()", "Current IST time as \"HH:MM:SS\"; compared with \"H:MM\" or \"H:MM:SS\" text as a time", "Time", (0, 0))
+@fn("TIME", "TIME()", "Current IST time; compared with H:MM or H:MM:SS (24-hour)", "Time", (0, 0))
 def _time(ctx, a):
     return now_ist().strftime("%H:%M:%S")
 
 
-@fn("TODAY", "TODAY()", "Today's date as \"YYYY-MM-DD\"", "Time", (0, 0))
+@fn("TODAY", "TODAY()", "Today's date, as YYYY-MM-DD", "Time", (0, 0))
 def _today(ctx, a):
     return now_ist().date().isoformat()
 
@@ -451,7 +477,7 @@ def _round(ctx, a):
     return round(to_num(a[0]), int(to_num(a[1])) if len(a) > 1 else 0)
 
 
-@fn("MROUND", "MROUND(x, step)", "Round to the nearest multiple of step (MROUND(LTP(\"NIFTY\"),50) = nearest strike)", "Math", (2, 2))
+@fn("MROUND", "MROUND(x, step)", "Round to the nearest multiple of step", "Math", (2, 2))
 def _mround(ctx, a):
     step = to_num(a[1])
     if step == 0:
@@ -543,6 +569,6 @@ LAZY = {"IF", "IFERROR", "ISERROR"}
 
 def reference() -> list[dict]:
     order = ["Market data", "Options", "Indicators", "Signals", "Positions", "Time", "Logic", "Math", "Text", "Algo"]
-    rows = [{"name": k, "sig": v["sig"], "desc": v["desc"], "cat": v["cat"]} for k, v in FUNCS.items()]
+    rows = [{"name": k, "sig": v["sig"], "desc": v["desc"], "cat": v["cat"], "params": params(v["sig"])} for k, v in FUNCS.items()]
     rows.sort(key=lambda r: (order.index(r["cat"]) if r["cat"] in order else 99, r["name"]))
     return rows

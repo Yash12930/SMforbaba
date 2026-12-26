@@ -2,6 +2,8 @@
 
 Supported: numbers, "strings", TRUE/FALSE, cell refs (A1), ranges (A1:B5), function calls,
 + - * / ^ & (concat), = <> < > <= >= comparisons, unary minus and postfix %.
+Text needs no quotes where a function takes a name, an interval or a choice (LTP(NIFTY FUT), SMA(NIFTY, 15m, 20)), nor
+does a clock time (15:15) or a date (2026-12-29). Quoted, all mean the same.
 """
 from __future__ import annotations
 
@@ -62,6 +64,8 @@ def expand_range(a: str, b: str) -> list[str]:
 # -- tokenizer ----------------------------------------------------------------
 TOKEN_RE = re.compile(r"""
     (?P<ws>\s+)
+  | (?P<date>\d{4}-\d\d-\d\d(?!\d))
+  | (?P<clock>(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?![\d:]))
   | (?P<num>\d+\.\d*|\.\d+|\d+)
   | (?P<str>"(?:[^"]|"")*")
   | (?P<name>[A-Za-z_][A-Za-z0-9_.]*)
@@ -69,8 +73,10 @@ TOKEN_RE = re.compile(r"""
 """, re.VERBOSE)
 
 
-def tokenize(src: str) -> list[tuple[str, Any]]:
+def tokenize(src: str, at: list[int] | None = None) -> list[tuple[str, Any]]:
+    """at: gets each token's position in src."""
     toks, pos = [], 0
+    at = [] if at is None else at
     while pos < len(src):
         m = TOKEN_RE.match(src, pos)
         if not m:
@@ -80,8 +86,11 @@ def tokenize(src: str) -> list[tuple[str, Any]]:
         text = m.group()
         if kind == "ws":
             continue
+        at.append(m.start())
         if kind == "num":
             toks.append(("num", float(text)))
+        elif kind in ("date", "clock"):
+            toks.append(("str", text))
         elif kind == "str":
             toks.append(("str", text[1:-1].replace('""', '"')))
         elif kind == "name":
@@ -89,6 +98,7 @@ def tokenize(src: str) -> list[tuple[str, Any]]:
         else:
             toks.append(("op", text))
     toks.append(("end", None))
+    at.append(len(src))
     return toks
 
 
@@ -99,8 +109,9 @@ COMPARE = ("=", "<>", "<", ">", "<=", ">=")
 
 
 class Parser:
-    def __init__(self, src: str) -> None:
-        self.toks = tokenize(src)
+    def __init__(self, src: str, is_text=lambda fn, n: False) -> None:
+        self.src, self.at, self.is_text = src, [], is_text
+        self.toks = tokenize(src, self.at)
         self.i = 0
         self.sites = 0  # numbering of call sites, used by stateful functions like CROSSUP
 
@@ -171,6 +182,18 @@ class Parser:
             node = ("pct", node)
         return node
 
+    def arg(self, fn: str, n: int):
+        """One argument. Where the function takes text, all of it up to the , or ) is that text, unless it is quoted,
+        in brackets or a function."""
+        first = self.peek()
+        if (not self.is_text(fn, n) or first[0] in ("str", "end") or first in (("op", "("), ("op", ")"), ("op", ","))
+                or (first[0] == "name" and self.peek(1) == ("op", "("))):
+            return self.compare()
+        start = self.at[self.i]
+        while self.peek()[0] != "end" and self.peek() not in (("op", "("), ("op", ")"), ("op", ",")):
+            self.take()
+        return ("str", self.src[start:self.at[self.i]].strip())
+
     def primary(self):
         kind, val = self.take()
         if kind == "end":
@@ -188,10 +211,12 @@ class Parser:
                 self.take()
                 args = []
                 if self.peek() != ("op", ")"):
-                    args.append(self.compare())
+                    args.append(self.arg(val, 0))
                     while self.peek() == ("op", ","):
                         self.take()
-                        args.append(self.compare())
+                        if self.peek() == ("op", ")"):  # a comma with nothing after it
+                            break
+                        args.append(self.arg(val, len(args)))
                 self.expect(")")
                 site = self.sites
                 self.sites += 1
@@ -206,13 +231,13 @@ class Parser:
                         raise SheetError("#SYNTAX!", "bad range")
                     return ("range", val, v2)
                 return ("cell", val)
-            raise SheetError("#NAME?", f"unknown name {val}")
+            raise SheetError("#NAME?", f"unknown name {val}; for its price write LTP({val})")
         raise SheetError("#SYNTAX!", f"unexpected '{val}'")
 
 
-def parse_formula(src: str):
-    """src without the leading '='."""
-    return Parser(src).parse()
+def parse_formula(src: str, is_text=lambda fn, n: False):
+    """src without the leading '='. is_text(function, n): whether its n-th argument (from 0) is a text."""
+    return Parser(src, is_text).parse()
 
 
 def refs(node) -> set[str]:

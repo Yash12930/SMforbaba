@@ -14,7 +14,7 @@ from ..greeks import IST
 from ..models import Instrument
 from . import bars
 from .formula import SheetError, compare, literal, parse_formula, to_bool, to_num, to_str
-from .functions import FUNCS, LAZY
+from .functions import FUNCS, LAZY, is_text
 
 log = logging.getLogger("expr")
 
@@ -102,7 +102,7 @@ class Evaluator:
             raise SheetError("#VALUE!", "empty expression")
         ast = self._ast_cache.get(src)
         if ast is None:
-            ast = parse_formula(src)
+            ast = parse_formula(src, is_text)
             self._ast_cache[src] = ast
         with self.lock:
             v = self._eval(ast, owner)
