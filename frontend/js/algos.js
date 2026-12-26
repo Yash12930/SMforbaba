@@ -957,12 +957,6 @@ function makePanel(isAlerts) {
     return /[(),"]/.test(ref) ? `"${ref}"` : ref;
   }
 
-  const ALGO_FNS = [
-    ["ALGOPNL()", `This ${noun}'s combined P&L`],
-    ["ALGOPEAK()", `Highest ALGOPNL() since ${isAlerts ? "Start" : "entry"}`],
-    ...(isAlerts ? [["PNL()", "P&L of all your positions"]] : []),
-    ["TIME()", "IST time; compared with H:MM (24-hour)"],
-  ];
   // a formula test in the algo being edited: ALGOPNL() / ALGOPEAK() of this algo, or (not started) from these legs
   const testBody = (expr) => {
     const f = A.form;
@@ -986,6 +980,7 @@ function makePanel(isAlerts) {
       return list.map((x) => ({ ref: x, label: x, note: intervalText(...x.match(/^(\d+)(.*)$/).slice(1)) }));
     }
     if (p.kind === "underlying") return (await underlyings()).filter((x) => x.toUpperCase().startsWith(w)).slice(0, 30).map((x) => ({ ref: x, label: x }));
+    // an ATM leg goes in as LEG(n), whatever its contract is by then
     const mine = legs.map((l, n) => ({ ref: l.atm ? `LEG(${n + 1})` : instRef(l), label: `Leg ${n + 1}`, note: legText(l) }))
       .filter((h) => !w || h.label.toUpperCase().replace(" ", "").startsWith(w.replace(" ", "")) || h.note.includes(w));
     if (!w) return mine;
@@ -1015,14 +1010,6 @@ function makePanel(isAlerts) {
       input.focus();
       input.setSelectionRange(pos, pos);
       caret = [pos, pos];
-    };
-    // an instrument goes in as it is where a function takes one, and the cursor moves past it; elsewhere, as its LTP
-    const insertInst = (ref) => {
-      const pos = caret ? caret[0] : input.value.length, t = inText(pos);
-      if (!t || !["inst", "underlying"].includes(t.p.kind) || input.value.slice(t.s, t.e).trim()) { insert(`LTP(${ref})`); return; }
-      insert(ref);
-      const n = callIn(input.value, caret[0]);
-      if (n?.shut && n.close === caret[0] && t.fn.params.length === 1) go(caret[0] + 1);
     };
     const go = (pos) => { input.focus(); input.setSelectionRange(pos, pos); caret = [pos, pos]; hint(); };
     const fnOf = (c) => c && A.fns?.find((x) => x.name === c.name);
@@ -1217,17 +1204,10 @@ function makePanel(isAlerts) {
     };
     functions().then((list) => { A.fns = list; drawFns(); }).catch((e) => groups.replaceChildren(el("span", { class: "down" }, e.message)));
 
-    // an ATM leg goes in as LEG(n), whatever its contract is by then
-    const legChips = legs.map((l, n) => el("button", { class: "chip", title: l.atm ? "Its contract at that moment" : l.symbol,
-      onclick: () => insertInst(l.atm ? `LEG(${n + 1})` : instRef(l)) }, `Leg ${n + 1}`, el("span", { class: "muted" }, legText(l))));
-    const algoChips = ALGO_FNS.map(([fn, title]) => el("button", { class: "chip", title, onclick: () => insert(fn) }, fn));
-
     const ops = el("div", { class: "xp-ops" }, ...OPERATORS.map((o) => el("button", { class: "chip op", onclick: () => insert(o) }, o)),
       el("button", { class: "chip op", title: "Clear the formula", onclick: () => { input.value = ""; obj[key] = ""; edited(); caret = null; input.focus(); hint(); } }, "clear"));
     const tools = el("div", { class: "xp-tools" },
-      groups, chips,
-      el("div", { class: "xp-row" }, el("span", { class: "muted" }, `This ${noun}`), ...algoChips, ...legChips),
-      ops);
+      groups, chips, ops);
     const test = async () => {
       const src = obj[key];
       try {

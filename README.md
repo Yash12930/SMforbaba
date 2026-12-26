@@ -168,9 +168,8 @@ A rule must come out TRUE or FALSE: `ALGOPNL() -2000` is an error (#VALUE!), not
 
 A function's inputs are typed in the formula or filled in the boxes under it:
 - **Functions**: every function by group; a click inserts it with the cursor inside its brackets, and the first input box is next.
-- **Input boxes**: one per input of the function the cursor is on: an instrument (search, or one of the legs), an interval (number and unit), a choice, a number or a formula. What is entered is written into the formula. Enter goes to the next box, then back to the formula.
+- **Input boxes**: one per input of the function the cursor is on: an instrument (search, or one of the legs; an ATM leg goes in as `LEG(n)`, the contract leg n is on at that moment), an interval (number and unit), a choice, a number or a formula. What is entered is written into the formula. Enter goes to the next box, then back to the formula.
 - Typing lists the matching functions and, inside one, the instruments, intervals or choices it takes there: Enter, Tab or a click takes one, the arrow keys move, Esc closes the list.
-- **This algo** inserts `ALGOPNL()`, `ALGOPEAK()`, `TIME()` or a leg. An ATM leg goes in as `LEG(n)`: the contract leg n is on at that moment.
 - The operator buttons (`+ - * / > < >= <= ( ) AND( OR(`) finish the formula. **Test** shows its current value. All functions:
 
 | Group | Functions |
