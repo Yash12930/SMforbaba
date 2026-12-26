@@ -285,15 +285,25 @@ class MockProvider(Provider):
         spread = max(inst.tick_size, round(ltp * 0.0004 / inst.tick_size) * inst.tick_size)
         oi = self._oi(inst, u["price"])
         volume = None if inst.kind == "IDX" else (int(u["volume"] * oi / 2_000_000) if inst.kind in ("CE", "PE") else u["volume"])
+        more = None
+        if inst.kind != "IDX":
+            tick, lot, r = inst.tick_size, inst.lot_size, random.Random(f"{token}:{int(time.time())}")
+            side = lambda sign: [(round(ltp + sign * (spread + i * tick), 2), r.randint(1, 40) * lot, r.randint(1, 12)) for i in range(5)]
+            more = {"buy_qty": r.randint(2000, 9000) * lot, "sell_qty": r.randint(2000, 9000) * lot, "ltq": r.randint(1, 9) * lot,
+                    "atp": round((ltp + self._price(inst, "open")) / 2, 2), "ltt": int(time.time()), "bids": side(-1), "asks": side(1),
+                    "oi_high": int(oi * 1.05), "oi_low": int(oi * 0.92)}
         return normalize_tick(
             token, round(ltp, 2), round(close, 2),
             open=round(self._price(inst, "open"), 2), high=round(max(self._price(inst, "high"), ltp), 2),
             low=round(min(self._price(inst, "low"), ltp), 2), volume=volume,
-            oi=oi or None, bid=round(ltp - spread, 2), ask=round(ltp + spread, 2),
+            oi=oi or None, bid=round(ltp - spread, 2), ask=round(ltp + spread, 2), more=more,
         )
 
     def quotes(self, tokens: list[int]) -> dict[int, dict]:
         out = {int(t): self._tick(int(t)) for t in tokens if self.instruments.get(int(t))}
+        for q in out.values():  # circuit limits: in quotes only, as Kite has them
+            if q.get("more"):
+                q["more"].update(circuit_low=round(q["close"] * 0.8, 2), circuit_high=round(q["close"] * 1.2, 2), circuit_at=time.time())
         self.hub.push_many(list(out.values()))
         return out
 

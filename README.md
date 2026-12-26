@@ -170,13 +170,12 @@ A function's inputs are typed in the formula or filled in the boxes under it:
 - **Functions**: every function by group; a click inserts it with the cursor inside its brackets, and the first input box is next.
 - **Input boxes**: one per input of the function the cursor is on: an instrument (search, or one of the legs), an interval (number and unit), a choice, a number or a formula. What is entered is written into the formula. Enter goes to the next box, then back to the formula.
 - Typing lists the matching functions and, inside one, the instruments, intervals or choices it takes there: Enter, Tab or a click takes one, the arrow keys move, Esc closes the list.
-- **Insert [LTP ▾] of [search]** writes a function of the instrument picked at the cursor, or *name only*.
 - **This algo** inserts `ALGOPNL()`, `ALGOPEAK()`, `TIME()` or a leg. An ATM leg goes in as `LEG(n)`: the contract leg n is on at that moment.
 - The operator buttons (`+ - * / > < >= <= ( ) AND( OR(`) finish the formula. **Test** shows its current value. All functions:
 
 | Group | Functions |
 |---|---|
-| Market data | `LTP OPEN HIGH LOW CLOSE VOLUME OI BID ASK CHG CHGPCT LOTSIZE` |
+| Market data | `LTP OPEN HIGH LOW CLOSE CHG CHGPCT INTRACHG INTRACHGPCT VOLUME ATP LTQ LTT TOTALBUY TOTALSELL OI OIHIGH OILOW UPPERCIRCUIT LOWERCIRCUIT LOTSIZE`; market depth, level 1 (best) to 5: `BID ASK BIDQTY ASKQTY BIDORDERS ASKORDERS`. No value (#N/A) where Kite has none: an index has no quantities or depth, an untraded contract no open, high, low or ATP. Circuit limits are read again every minute |
 | Options | `ATM(und,[steps],[expiry_n])`, `OPT(und,strike,CE/PE,[expiry_n])`, `FUT(und,[n])`, `EXPIRY`, `DTE`, `IV DELTA GAMMA THETA VEGA` |
 | Indicators | `SMA EMA RSI ROC ATR VWAP HHV LLV CANDLE`, all taking an interval: any whole number of `m` `h` `D` `W` `mo` (minutes, hours, days, weeks, months; up to 1440m, 24h, 250D, 52W, 24mo). Ones Kite has no candles for are joined from smaller ones; intraday candles start at the market's open |
 | Signals | `CROSSUP CROSSDOWN ABOVE BELOW LATCH PREV HOLD` |

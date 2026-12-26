@@ -38,7 +38,7 @@ def params(sig: str) -> list[dict]:
     return out
 
 
-NUMBERS = ("strike", "period", "steps", "expiry_n", "n", "back", "seconds", "digits", "decimals", "step")
+NUMBERS = ("strike", "period", "steps", "expiry_n", "n", "back", "seconds", "digits", "decimals", "step", "level")
 
 
 def is_text(name: str, n: int) -> bool:
@@ -93,6 +93,8 @@ def _tick_field(field: str):
         v = t.get(field)
         if v is None:
             raise SheetError("#N/A", f"no {field} for this instrument")
+        if not v and field in ("open", "high", "low"):  # sent as 0 until the first trade
+            raise SheetError("#N/A", "no trade today")
         return float(v)
     return f
 
@@ -100,10 +102,76 @@ def _tick_field(field: str):
 for _name, _field, _desc in [
     ("LTP", "ltp", "Last traded price"), ("OPEN", "open", "Today's open"), ("HIGH", "high", "Today's high"),
     ("LOW", "low", "Today's low"), ("CLOSE", "close", "Previous day's close"), ("VOLUME", "volume", "Today's volume"),
-    ("OI", "oi", "Open interest"), ("BID", "bid", "Best bid"), ("ASK", "ask", "Best ask"),
+    ("OI", "oi", "Open interest"),
     ("CHG", "change", "Change vs previous close (points)"), ("CHGPCT", "change_pct", "Change vs previous close (%)"),
 ]:
     fn(_name, f'{_name}(symbol)', _desc, "Market data", (1, 1))(_tick_field(_field))
+
+
+def _since_open(pct: bool):
+    def f(ctx, a):
+        t = ctx.tick(ctx.inst(a[0]))
+        if not t.get("open"):
+            raise SheetError("#N/A", "no trade today")
+        d = t["ltp"] - t["open"]
+        return d / t["open"] * 100 if pct else d
+    return f
+
+
+fn("INTRACHG", "INTRACHG(symbol)", "Change from today's open (points)", "Market data", (1, 1))(_since_open(False))
+fn("INTRACHGPCT", "INTRACHGPCT(symbol)", "Change from today's open (%)", "Market data", (1, 1))(_since_open(True))
+
+
+# the rest of Kite's quote. A price or an OI of 0 means there is none; a quantity of 0 is a quantity
+def _more_field(key: str, none: str):
+    def f(ctx, a):
+        v = ctx.more(ctx.inst(a[0]), key)
+        if v is None or (not v and not key.endswith("_qty")):
+            raise SheetError("#N/A", none)
+        return float(v)
+    return f
+
+
+for _name, _field, _desc, _none in [
+    ("TOTALBUY", "buy_qty", "Total buy quantity: every pending buy order in the market", "no total buy quantity"),
+    ("TOTALSELL", "sell_qty", "Total sell quantity: every pending sell order in the market", "no total sell quantity"),
+    ("LTQ", "ltq", "Quantity of the last trade", "no trade today"),
+    ("ATP", "atp", "Average traded price today, from the exchange", "no trade today"),
+    ("OIHIGH", "oi_high", "Highest open interest today", "no open interest"),
+    ("OILOW", "oi_low", "Lowest open interest today", "no open interest"),
+    ("UPPERCIRCUIT", "circuit_high", "Upper circuit limit", "no circuit limit"),
+    ("LOWERCIRCUIT", "circuit_low", "Lower circuit limit", "no circuit limit"),
+]:
+    fn(_name, f"{_name}(symbol)", _desc, "Market data", (1, 1))(_more_field(_field, _none))
+
+
+@fn("LTT", "LTT(symbol)", "Time of the last trade today (IST); compared with H:MM or H:MM:SS", "Market data", (1, 1))
+def _ltt(ctx, a):
+    at = datetime.fromtimestamp(ctx.more(ctx.inst(a[0]), "ltt") or 0, IST)
+    if at.date() != now_ist().date():
+        raise SheetError("#N/A", "no trade today")
+    return at.strftime("%H:%M:%S")
+
+
+def _depth(side: str, part: int):
+    def f(ctx, a):
+        n = int(to_num(a[1])) if len(a) > 1 else 1
+        if not 1 <= n <= 5:
+            raise SheetError("#VALUE!", "level must be 1 to 5")
+        rows = ctx.more(ctx.inst(a[0]), side) or []
+        v = rows[n - 1][part] if n <= len(rows) else 0
+        if not v and part == 0:
+            raise SheetError("#N/A", f"no {'buyer' if side == 'bids' else 'seller'} at level {n}")
+        return float(v)
+    return f
+
+
+for _name, _side, _part, _desc in [
+    ("BID", "bids", 0, "Buy price in the market depth"), ("ASK", "asks", 0, "Sell price in the market depth"),
+    ("BIDQTY", "bids", 1, "Quantity at that buy price"), ("ASKQTY", "asks", 1, "Quantity at that sell price"),
+    ("BIDORDERS", "bids", 2, "Number of orders at that buy price"), ("ASKORDERS", "asks", 2, "Number of orders at that sell price"),
+]:
+    fn(_name, f"{_name}(symbol, [level=1])", f"{_desc}; level 1 = best, to 5", "Market data", (1, 2))(_depth(_side, _part))
 
 
 @fn("LOTSIZE", "LOTSIZE(symbol)", "Lot size of an instrument", "Market data", (1, 1))
@@ -570,5 +638,5 @@ LAZY = {"IF", "IFERROR", "ISERROR"}
 def reference() -> list[dict]:
     order = ["Market data", "Options", "Indicators", "Signals", "Positions", "Time", "Logic", "Math", "Text", "Algo"]
     rows = [{"name": k, "sig": v["sig"], "desc": v["desc"], "cat": v["cat"], "params": params(v["sig"])} for k, v in FUNCS.items()]
-    rows.sort(key=lambda r: (order.index(r["cat"]) if r["cat"] in order else 99, r["name"]))
+    rows.sort(key=lambda r: (order.index(r["cat"]) if r["cat"] in order else 99, r["name"] != "LTP", r["name"]))
     return rows

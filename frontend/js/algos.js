@@ -957,14 +957,6 @@ function makePanel(isAlerts) {
     return /[(),"]/.test(ref) ? `"${ref}"` : ref;
   }
 
-  const INSERT_FNS = [
-    ["LTP", "LTP · last price"], ["CHGPCT", "CHGPCT · day change %"], ["CHG", "CHG · day change"],
-    ["OPEN", "OPEN · today's open"], ["HIGH", "HIGH · today's high"], ["LOW", "LOW · today's low"],
-    ["CLOSE", "CLOSE · previous close"], ["BID", "BID"], ["ASK", "ASK"], ["VOLUME", "VOLUME"], ["OI", "OI · open interest"],
-    ["IV", "IV · implied vol (options)"], ["DELTA", "DELTA (options)"], ["THETA", "THETA (options)"],
-    ["POS", "POS · position qty"], ["AVGPRICE", "AVGPRICE · position avg"], ["PNL", "PNL · position P&L"],
-    ["", "name only"],
-  ];
   const ALGO_FNS = [
     ["ALGOPNL()", `This ${noun}'s combined P&L`],
     ["ALGOPEAK()", `Highest ALGOPNL() since ${isAlerts ? "Start" : "entry"}`],
@@ -980,7 +972,7 @@ function makePanel(isAlerts) {
 
   // what the boxes call a function's inputs, and what an empty one means
   const INPUTS = { symbol: ["instrument"], option_symbol: ["option"], underlying: ["underlying"], expiry_n: ["expiry", "0 = nearest"], n: ["number"],
-    "CE|PE": ["CE / PE"], "open|high|low|close|volume": ["value"], back: ["candles back", "0 = current"], steps: ["strikes from ATM", "0"], period: ["period (candles)"] };
+    "CE|PE": ["CE / PE"], "open|high|low|close|volume": ["value"], back: ["candles back", "0 = current"], steps: ["strikes from ATM", "0"], level: ["depth level", "1 = best"], period: ["period (candles)"] };
   const UNITS = [["m", "minutes"], ["h", "hours"], ["D", "days"], ["W", "weeks"], ["mo", "months"]];
   const intervalText = (n, u) => `${n} ${UNITS.find((x) => x[0] === u)[1].slice(0, Number(n) === 1 ? -1 : undefined)}`;
 
@@ -1024,14 +1016,10 @@ function makePanel(isAlerts) {
       input.setSelectionRange(pos, pos);
       caret = [pos, pos];
     };
-    const fnSel = el("select", { title: "What to insert for the instrument you pick" },
-      ...INSERT_FNS.map(([v, label]) => el("option", { value: v }, label)));
-    const wrap = (ref) => (fnSel.value ? `${fnSel.value}(${ref})` : ref);
-
-    // an instrument goes in as it is where a function takes one, and the cursor moves past it; elsewhere, wrapped
+    // an instrument goes in as it is where a function takes one, and the cursor moves past it; elsewhere, as its LTP
     const insertInst = (ref) => {
       const pos = caret ? caret[0] : input.value.length, t = inText(pos);
-      if (!t || !["inst", "underlying"].includes(t.p.kind) || input.value.slice(t.s, t.e).trim()) { insert(wrap(ref)); return; }
+      if (!t || !["inst", "underlying"].includes(t.p.kind) || input.value.slice(t.s, t.e).trim()) { insert(`LTP(${ref})`); return; }
       insert(ref);
       const n = callIn(input.value, caret[0]);
       if (n?.shut && n.close === caret[0] && t.fn.params.length === 1) go(caret[0] + 1);
@@ -1099,7 +1087,7 @@ function makePanel(isAlerts) {
           ctl = [el("select", { onchange: (e) => set(n, e.target.value), onkeydown: onKey(n) },
             ...["", ...p.choices].map((x) => el("option", { value: x, selected: x.toUpperCase() === val.replace(/"/g, "").toUpperCase() }, x || "-")))];
         } else if (p.kind === "inst" || p.kind === "underlying") {
-          const f = el("input", { type: "text", value: val.replace(/^"(.*)"$/, "$1"), spellcheck: "false", placeholder: p.kind === "inst" ? "NIFTY, RELIANCE, NIFTY FUT…" : "NIFTY" });
+          const f = el("input", { type: "text", value: val.replace(/^"(.*)"$/, "$1"), spellcheck: "false", class: "inst", placeholder: p.kind === "inst" ? "NIFTY, RELIANCE, NIFTY FUT, NIFTY 26000 CE" : "NIFTY" });
           const list = hitList(f, p, () => f.value, (h) => {
             if (h.fn) { set(n, ""); fill(n); write(n); insertFn(h.fn, 0, true); return; }
             f.value = h.ref; set(n, h.ref); next(n);
@@ -1234,28 +1222,10 @@ function makePanel(isAlerts) {
       onclick: () => insertInst(l.atm ? `LEG(${n + 1})` : instRef(l)) }, `Leg ${n + 1}`, el("span", { class: "muted" }, legText(l))));
     const algoChips = ALGO_FNS.map(([fn, title]) => el("button", { class: "chip", title, onclick: () => insert(fn) }, fn));
 
-    const results = el("div", { class: "xp-results hidden" });
-    const search = el("input", { type: "text", class: "in", placeholder: "Search any instrument: SENSEX 85000 CE, CRUDEOIL FUT, RELIANCE…", style: "flex:1; min-width:220px" });
-    let t = null;
-    search.addEventListener("input", () => {
-      clearTimeout(t);
-      t = setTimeout(async () => {
-        if (!search.value.trim()) { results.classList.add("hidden"); return; }
-        try {
-          const res = await api(`/api/search?q=${encodeURIComponent(search.value)}&limit=30&options=true`);
-          results.replaceChildren(...(res.length ? res.map((i) => el("div", { class: "xp-hit", onclick: () => { insertInst(instRef(i)); search.value = ""; results.classList.add("hidden"); } },
-            el("span", {}, instLabel(i)), el("span", { class: "muted" }, `${i.exchange} · ${i.symbol}`))) : [el("div", { class: "muted", style: "padding:6px 10px" }, "No match")]));
-          results.classList.remove("hidden");
-        } catch (e) { results.replaceChildren(el("div", { class: "muted" }, e.message)); }
-      }, 150);
-    });
-    search.addEventListener("keydown", (e) => { if (e.key === "Escape") { search.value = ""; results.classList.add("hidden"); } });
     const ops = el("div", { class: "xp-ops" }, ...OPERATORS.map((o) => el("button", { class: "chip op", onclick: () => insert(o) }, o)),
       el("button", { class: "chip op", title: "Clear the formula", onclick: () => { input.value = ""; obj[key] = ""; edited(); caret = null; input.focus(); hint(); } }, "clear"));
     const tools = el("div", { class: "xp-tools" },
       groups, chips,
-      el("div", { class: "xp-row" }, el("span", { class: "muted" }, "Insert"), fnSel, el("span", { class: "muted" }, "of"),
-        el("div", { class: "xp-search" }, search, results)),
       el("div", { class: "xp-row" }, el("span", { class: "muted" }, `This ${noun}`), ...algoChips, ...legChips),
       ops);
     const test = async () => {

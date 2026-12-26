@@ -389,6 +389,7 @@ table.grid td.l, table.grid th.l { text-align: left; }
 .ad-sec input[type=number] { width: 96px; text-align: right; }
 .ad-sec input.w60 { width: 64px; }
 .ad-sec input.expr { width: 100%; }
+.rule-card input.expr[type] { font-size: 14px; padding: 6px 8px; }
 table.legs2 td, table.legs2 th { padding: 5px; }
 .ad-sec .legs2 select, .ad-sec .legs2 input { background: var(--panel-2); border: 1px solid var(--border); border-radius: 3px; padding: 2px 5px; font-family: var(--mono); font-size: 12px; }
 .ad-sec .legs2 input { width: 56px; text-align: right; }
@@ -402,7 +403,9 @@ table.legs2 td, table.legs2 th { padding: 5px; }
 .legs2.lg .lst { white-space: normal; min-width: 40px; }
 .ad-sec .legs2.lg .otype { flex-wrap: wrap; max-width: 170px; }
 .lg-namebox { position: relative; }
-.ad-sec .legs2 input.lg-name { width: 88px; text-align: left; }
+.ad-sec .legs2 input.lg-name { width: 96px; text-align: left; font-size: 13px; }
+/* larger while typed in, over what is beside it */
+.ad-sec .legs2.lg input.lg-name:focus { position: relative; z-index: 21; width: 270px; margin-right: -174px; font-size: 15px; padding: 4px 8px; margin-block: -3.5px; }
 .lg-namebox .xp-results { right: auto; min-width: 320px; }
 .lg-sym { font-size: 11px; }
 td > .lg-what .lg-sym:not(.muted) { font-size: inherit; }
@@ -433,9 +436,11 @@ td > .lg-what .lg-sym:not(.muted) { font-size: inherit; }
 .fb { display: grid; gap: 3px; font-size: 11px; color: var(--muted); }
 .fb-in { position: relative; display: flex; gap: 4px; }
 .fb-in input { width: 110px; }
+.rule-card .fb-in input[type], .rule-card .fb-in select { color: var(--text); font-size: 14px; padding: 6px 8px; }
+.rule-card .fb-in input.inst[type] { width: min(360px, 62cqw); font-size: 15px; }
 .fb-in input[type="text"] { min-width: 0; }
 .fb-in .fn-menu { right: auto; min-width: 340px; }
-.fb-in input.wide { width: 220px; }
+.fb-in input.wide { width: 260px; }
 .fb-desc { flex-basis: 100%; font-size: 11px; }
 .fn-cat { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 1px 4px; font-size: 11px; border-bottom: 2px solid transparent; }
 .fn-cat.on { color: var(--text); border-color: var(--accent); }

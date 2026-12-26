@@ -200,6 +200,21 @@ class KiteProvider(Provider):
         return items
 
     # -- live feed --------------------------------------------------------
+    @staticmethod
+    def _more(q: dict) -> dict:
+        """What hub.more keeps of a full-mode tick or a REST quote, which name some fields differently."""
+        def first(*names):
+            return next((q[n] for n in names if q.get(n) is not None), None)
+        at, depth = q.get("last_trade_time"), q.get("depth") or {}
+        levels = {k: [(x["price"], x["quantity"], x["orders"]) for x in depth[side]] for k, side in (("bids", "buy"), ("asks", "sell")) if depth.get(side)}
+        out = {"buy_qty": first("total_buy_quantity", "buy_quantity"), "sell_qty": first("total_sell_quantity", "sell_quantity"),
+               "ltq": first("last_traded_quantity", "last_quantity"), "atp": first("average_traded_price", "average_price"),
+               "ltt": (at if at.tzinfo else at.replace(tzinfo=IST)).timestamp() if isinstance(at, datetime) else None,
+               "oi_high": q.get("oi_day_high"), "oi_low": q.get("oi_day_low"), **levels}
+        if q.get("upper_circuit_limit") is not None:  # REST only
+            out.update(circuit_low=q.get("lower_circuit_limit"), circuit_high=q["upper_circuit_limit"], circuit_at=time.time())
+        return {k: v for k, v in out.items() if v is not None}
+
     def start_feed(self) -> None:
         kws = KiteTicker(config.KITE_API_KEY, self.access_token)
 
@@ -218,7 +233,7 @@ class KiteProvider(Provider):
                     t["instrument_token"], t.get("last_price", 0.0), ohlc.get("close"),
                     open=ohlc.get("open"), high=ohlc.get("high"), low=ohlc.get("low"),
                     volume=t.get("volume_traded"), oi=t.get("oi"),
-                    bid=buy[0]["price"] if buy else None, ask=sell[0]["price"] if sell else None,
+                    bid=buy[0]["price"] if buy else None, ask=sell[0]["price"] if sell else None, more=self._more(t),
                 ))
             self.hub.push_many(out)
 
@@ -338,7 +353,7 @@ class KiteProvider(Provider):
                     open=ohlc.get("open"), high=ohlc.get("high"), low=ohlc.get("low"),
                     volume=q.get("volume"), oi=q.get("oi"),
                     bid=buy[0]["price"] if buy and buy[0]["price"] else None,
-                    ask=sell[0]["price"] if sell and sell[0]["price"] else None,
+                    ask=sell[0]["price"] if sell and sell[0]["price"] else None, more=self._more(q),
                 )
         self.hub.push_many(list(out.values()))
         return out

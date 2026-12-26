@@ -37,6 +37,7 @@ class TickHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.latest: dict[int, dict] = {}
+        self.more: dict[int, dict] = {}   # the rest of a quote, for formulas only; never sent to the page (see push)
         self._pending: dict[int, dict] = {}
         self._events: list[dict] = []
         self.clients: set[Client] = set()
@@ -44,8 +45,15 @@ class TickHub:
 
     # -- called from any thread -----------------------------------------
     def push(self, tick: dict) -> None:
+        """tick["more"]: buy_qty, sell_qty, ltq, atp, ltt (epoch), oi_high, oi_low, bids / asks ([(price, qty, orders)],
+        best first), circuit_low, circuit_high, circuit_at (epoch: when they were read)."""
         tok = tick["token"]
+        more = tick.get("more")
+        if more is not None:
+            tick = {k: v for k, v in tick.items() if k != "more"}
         with self._lock:
+            if more:
+                self.more[tok] = {**self.more.get(tok, {}), **more}
             prev = self.latest.get(tok)
             if prev:
                 merged = {**prev, **tick}

@@ -21,6 +21,7 @@ log = logging.getLogger("expr")
 # how often the broker's candles are read again (the bar being formed follows the live price meanwhile)
 CANDLE_REFRESH_S = {"1m": 30, "3m": 60, "5m": 90, "10m": 120, "15m": 180, "30m": 300, "1h": 600, "1D": 1800}
 CANDLE_RETRY_S = 15
+CIRCUIT_REFRESH_S, CIRCUIT_MAX_S = 60, 600  # circuit limits come in quotes only: read again, and too old to use
 LOADING = "#LOADING"
 
 ExprError = SheetError
@@ -60,6 +61,9 @@ class Ctx:
 
     def tick(self, inst: Instrument) -> dict:
         return self.ev.tick(inst)
+
+    def more(self, inst: Instrument, key: str) -> Any:
+        return self.ev.more(inst, key)
 
     def candles(self, inst: Instrument, interval: bars.Interval, need: int = 0) -> list[dict]:
         return self.ev.candles(inst, interval, need)
@@ -104,11 +108,13 @@ class Evaluator:
         if ast is None:
             ast = parse_formula(src, is_text)
             self._ast_cache[src] = ast
-        with self.lock:
-            v = self._eval(ast, owner)
+        try:
+            with self.lock:
+                v = self._eval(ast, owner)
+        finally:
+            self.refill_missing()  # also when it failed for want of a price
         if isinstance(v, list):
             raise SheetError("#VALUE!", "a list can only be used inside a function like SUM")
-        self.refill_missing()
         return v
 
     def test(self, text: str, owner: str = "preview") -> dict:
@@ -141,6 +147,23 @@ class Evaluator:
             self._missing.add(inst.token)
             raise SheetError(LOADING, f"waiting for {inst.symbol} price")
         return t
+
+    def more(self, inst: Instrument, key: str) -> Any:
+        """A part of the quote beyond the tick (hub.more); None when the exchange gives none."""
+        if inst.kind == "IDX":
+            raise SheetError("#N/A", "an index has no orders or trades of its own")
+        self.tick(inst)
+        m = self.hub.more.get(inst.token) or {}
+        if key.startswith("circuit"):
+            age = time.time() - m.get("circuit_at", 0)
+            if age > CIRCUIT_REFRESH_S:
+                self._missing.add(inst.token)
+            if age > CIRCUIT_MAX_S:
+                raise SheetError(LOADING, f"waiting for {inst.symbol} circuit limits")
+        elif not m:
+            self._missing.add(inst.token)
+            raise SheetError(LOADING, f"waiting for {inst.symbol} quote")
+        return m.get(key)
 
     def candles(self, inst: Instrument, iv: bars.Interval, need: int = 0) -> list[dict]:
         """Bars of any interval, oldest first, the last one following the live price. need: bars the caller wants."""
