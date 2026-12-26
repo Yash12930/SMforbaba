@@ -72,15 +72,19 @@ export class Chart {
     this.draw();
   }
 
-  toggleTable() {
-    const show = this.tableBox.classList.toggle("hidden") === false;
-    if (show) this.renderTable();
-    return show;
+  // the numbers in place of the chart, or the chart again
+  setTable(on) {
+    if (on === !this.tableBox.classList.contains("hidden")) return;
+    this.tableBox.classList.toggle("hidden", !on);
+    this.wrap.classList.toggle("hidden", on);
+    this.legend.classList.toggle("hidden", on);
+    if (on) this.renderTable();
   }
 
   renderTable() {
     const o = this.o;
     if (!o) return;
+    if (!this.hasData()) { this.tableBox.replaceChildren(el("div", { class: "empty" }, o.empty || "No data")); return; }
     const xf = o.xTime ? istTime : o.xFmt || ((x) => x), yf = o.yFmt || compactNum;
     let xs, cell;
     if (o.kind === "bar") {
@@ -131,6 +135,7 @@ export class Chart {
 
   draw(hx = null) {
     const box = this.wrap.getBoundingClientRect();
+    if (!box.width) { this.L = null; return; }  // not on screen; drawn when it is
     const dpr = window.devicePixelRatio || 1;
     this.canvas.width = Math.max(1, box.width * dpr);
     this.canvas.height = Math.max(1, box.height * dpr);

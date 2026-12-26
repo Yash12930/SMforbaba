@@ -512,6 +512,23 @@ fieldset.plain { border: 0; padding: 0; margin: 0; min-width: 0; }
 .an-head h3 { margin: 0; font-size: 12px; font-weight: 600; color: var(--text); }
 .an-head .field { width: auto; padding: 2px 6px; }
 .an-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.an-view { display: inline-flex; gap: 8px; align-items: center; }
+.an-view .field { width: 140px; padding: 4px 6px; }
+.an-chart .ch-table { max-height: 280px; margin-top: 0; }
+.ch-table th { position: sticky; top: 0; background: var(--panel); }
+/* one large panel per row */
+.an-body.rows .an-cards { grid-template-columns: minmax(0, 1fr); }
+.an-body.rows .ch-wrap { height: clamp(280px, 62vh, 700px); }
+.an-body.rows .ch-table { max-height: clamp(280px, 62vh, 700px); }
+/* one panel over the whole area */
+.an-body.solo { display: flex; flex-direction: column; }
+.an-body.solo > div { flex: 1; min-height: 340px; display: flex; flex-direction: column; }
+.an-body.solo .an-cards { flex: 1; min-height: 0; display: flex; }
+.an-body.solo .an-card { flex: 1; display: flex; flex-direction: column; }
+.an-body.solo .an-card:not(.on), .an-body.solo .an-hide { display: none; }
+.an-body.solo .an-chart { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.an-body.solo .ch-wrap { flex: 1; height: auto; min-height: 0; }
+.an-body.solo .ch-table { flex: 1; max-height: none; min-height: 0; }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border: 1px solid var(--border); border-radius: 10px; font-size: 11px; cursor: default; }
 .chip input { margin: 0; }
 .chip i, .ch-legend i, .tooltip i.sw { display: inline-block; width: 14px; height: 2px; vertical-align: middle; }

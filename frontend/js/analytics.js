@@ -37,6 +37,33 @@ const PANELS = {
 const hidden = new Set(JSON.parse(localStorage.getItem("an-hidden") || "[]"));
 const panelTitle = (id) => Object.values(PANELS).flat().find(([k]) => k === id)[1];
 
+// how the panels are shown; remembered. layout: in a grid, or one per row; tables: the panels showing numbers instead
+// of their chart; solo: per view, the one panel over the whole area
+const V = { layout: "grid", tables: [], solo: {} };
+try { Object.assign(V, JSON.parse(localStorage.getItem("an-view") || "{}")); } catch { /* as at first */ }
+const tables = new Set(V.tables);
+const cards = {};  // id: { card, table, grow }: its box and buttons
+let backTo = 0;    // where the page was scrolled to when a panel was enlarged
+
+const shownIds = () => (PANELS[A.mode] || []).map(([k]) => k).filter((k) => !hidden.has(k));
+const soloId = () => (shownIds().includes(V.solo[A.mode]) ? V.solo[A.mode] : null);
+function saveView() {
+  V.tables = [...tables];
+  localStorage.setItem("an-view", JSON.stringify(V));
+  paintPanels();
+}
+function setSolo(id) {
+  const body = $("an-body"), was = soloId();
+  if (id && !was) backTo = body.scrollTop;
+  V.solo[A.mode] = id;
+  saveView();
+  if (was && !id) body.scrollTop = backTo;
+}
+function setTables(ids, on) {
+  for (const id of ids) if (on) tables.add(id); else tables.delete(id);
+  saveView();
+}
+
 function setHidden(id, on) {
   if (on) hidden.add(id); else hidden.delete(id);
   localStorage.setItem("an-hidden", JSON.stringify([...hidden]));
@@ -50,7 +77,23 @@ function paintPanels() {
     const none = $(`an-${mode}-none`);
     if (none) none.classList.toggle("hidden", !list.every(([k]) => hidden.has(k)));
   }
-  const list = PANELS[A.mode] || [];
+  const list = PANELS[A.mode] || [], shown = shownIds(), solo = soloId();
+  $("an-body").classList.toggle("solo", !!solo);
+  $("an-body").classList.toggle("rows", V.layout === "scroll");
+  for (const [id, b] of Object.entries(cards)) {
+    b.card.classList.toggle("on", id === solo);
+    b.table.textContent = tables.has(id) ? "Chart" : "Table";
+    b.table.title = tables.has(id) ? "Show the chart" : "Show the numbers";
+    b.grow.textContent = id === solo ? "⤡" : "⤢";
+    b.grow.title = id === solo ? "Show all panels" : "Enlarge";
+    charts[id]?.setTable(tables.has(id));
+  }
+  $("an-view").classList.toggle("hidden", !shown.length);
+  $("an-solo").replaceChildren(el("option", { value: "", selected: !solo }, "All panels"),
+    ...shown.map((k) => el("option", { value: k, selected: k === solo }, panelTitle(k))));
+  $("an-layout").querySelectorAll("button").forEach((b) => b.classList.toggle("on", !solo && b.dataset.v === V.layout));
+  const asked = solo ? [solo] : shown;
+  $("an-format").querySelectorAll("button").forEach((b) => b.classList.toggle("on", asked.every((k) => tables.has(k) === (b.dataset.v === "table"))));
   $("an-panels").classList.toggle("hidden", !list.length);
   $("an-panels-menu").replaceChildren(...list.map(([k, title]) => el("label", {},
     el("input", { type: "checkbox", checked: !hidden.has(k), onchange: (e) => setHidden(k, !e.target.checked) }), ` ${title}`)));
@@ -60,12 +103,13 @@ const noPanels = (mode) => el("div", { class: "empty hidden", id: `an-${mode}-no
 
 function card(id, ...controls) {
   const body = el("div", { class: "an-chart" });
-  const tbl = el("button", { class: "btn small", title: "Show the numbers" }, "Table");
-  const close = el("button", { class: "act", title: "Hide this panel", onclick: () => setHidden(id, true) }, "×");
+  const tbl = el("button", { class: "btn small", onclick: () => setTables([id], !tables.has(id)) });
+  const grow = el("button", { class: "act", onclick: () => setSolo(soloId() === id ? null : id) });
+  const close = el("button", { class: "act an-hide", title: "Hide this panel", onclick: () => setHidden(id, true) }, "×");
   const c = el("div", { class: "an-card", dataset: { panel: id } },
-    el("div", { class: "an-head" }, el("h3", {}, panelTitle(id)), ...controls, el("span", { class: "spacer" }), tbl, close), body);
+    el("div", { class: "an-head" }, el("h3", {}, panelTitle(id)), ...controls, el("span", { class: "spacer" }), tbl, grow, close), body);
   const chart = new Chart(body);
-  tbl.addEventListener("click", () => tbl.classList.toggle("on", chart.toggleTable()));
+  cards[id] = { card: c, table: tbl, grow };
   return [c, chart];
 }
 
@@ -100,6 +144,10 @@ export async function initAnalytics() {
     paintPanels();
     refresh(true);
   }));
+  // a layout shows every panel in it; a format goes to the enlarged panel, or to all
+  $("an-layout").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { V.layout = b.dataset.v; setSolo(null); }));
+  $("an-format").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => setTables(soloId() ? [soloId()] : shownIds(), b.dataset.v === "table")));
+  $("an-solo").addEventListener("change", (e) => setSolo(e.target.value || null));
   buildOi();
   buildVol();
   buildBuildup();

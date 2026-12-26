@@ -188,9 +188,14 @@
           </span>
           <div class="spacer"></div>
           <span class="muted" id="an-status" style="font-size:12px"></span>
+          <span class="an-view" id="an-view">
+            <select class="field" id="an-solo" title="Enlarge one panel"></select>
+            <span class="seg" id="an-layout"><button data-v="grid" title="Panels side by side">Grid</button><button data-v="scroll" title="One large panel per row">Scroll</button></span>
+            <span class="seg" id="an-format"><button data-v="chart">Charts</button><button data-v="table">Tables</button></span>
+          </span>
           <details class="an-panels" id="an-panels"><summary class="btn small" title="Show or hide panels">Panels</summary><div class="an-menu" id="an-panels-menu"></div></details>
         </div>
-        <div class="an-body">
+        <div class="an-body" id="an-body">
           <div id="an-oi"></div>
           <div id="an-vol" class="hidden"></div>
           <div id="an-buildup" class="hidden"></div>
